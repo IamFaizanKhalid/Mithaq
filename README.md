@@ -1,0 +1,46 @@
+# Mithaq
+
+Mithaq is an application-agnostic peer-to-peer connectivity platform for
+Android. It owns identity, contacts, on-demand discovery, transport selection,
+Noise-authenticated sessions, generic virtual streams, and routing. It does not
+parse, store, or acknowledge application data.
+
+## Modules
+
+| Module | Public | Contents |
+|---|---|---|
+| `:sdk` | yes | AIDL contract and client-facing constants |
+| `:core` | no | Identity, contacts, discovery, transports, sessions, routing |
+| `:app` | no | Compose UI and the exported bound service |
+
+Applications depend only on `com.iamfaizankhalid.mithaq:sdk`. They never link
+`:core`.
+
+## Build
+
+Requires JDK 21 and Android SDK platform 36.
+
+```sh
+./gradlew :app:assembleDebug
+./gradlew :sdk:publishToMavenLocal
+```
+
+The SDK is published as:
+
+```text
+com.iamfaizankhalid.mithaq:sdk:0.1.0-m0
+```
+
+## Platform
+
+- `minSdk` 26, `compileSdk`/`targetSdk` 36.
+- `ACCESS_LOCAL_NETWORK` is intentionally **not** declared while targeting 36;
+  it becomes mandatory at target 37.
+
+## Documentation
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Licence
+
+Apache License 2.0. See [`LICENSE`](LICENSE).
