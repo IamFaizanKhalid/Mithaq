@@ -1,5 +1,11 @@
 package com.iamfaizankhalid.mithaq.sdk
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.IBinder
+
 /**
  * Stable, application-facing entry points into Mithaq.
  *
@@ -8,9 +14,131 @@ package com.iamfaizankhalid.mithaq.sdk
  */
 object MithaqSdk {
     /** Bumped only when the AIDL contract changes incompatibly. */
-    const val API_VERSION: Int = 1
+    const val API_VERSION: Int = 2
 
     const val SERVICE_ACTION: String = "com.iamfaizankhalid.mithaq.SERVICE"
-
+    const val SERVICE_PACKAGE: String = "com.iamfaizankhalid.mithaq"
+    const val SERVICE_CLASS: String = "com.iamfaizankhalid.mithaq.service.MithaqService"
     const val PERMISSION: String = "com.iamfaizankhalid.mithaq.permission.ACCESS_SERVICE"
+
+    const val APP_STATE_REGISTERED: Int = 0
+    const val APP_STATE_UNAVAILABLE: Int = 1
+
+    const val REACHABILITY_UNKNOWN: Int = 0
+    const val REACHABILITY_UNREACHABLE: Int = 1
+    const val REACHABILITY_CONNECTING: Int = 2
+    const val REACHABILITY_REACHABLE: Int = 3
+
+    const val ADD_CONTACT_ADDED: Int = 0
+    const val ADD_CONTACT_ALREADY_PRESENT: Int = 1
+    const val ADD_CONTACT_INVALID: Int = 2
+
+    const val STREAM_UNKNOWN: Int = -1
+    const val STREAM_CLOSED: Int = -2
+}
+
+/** Callbacks delivered on a binder thread. Do not block in these methods. */
+interface MithaqEvents {
+    fun onServiceConnected(service: IMithaqService)
+    fun onServiceDisconnected()
+    fun onIncomingStream(streamId: Int, appId: String, contactId: String, streamName: String) = Unit
+    fun onStreamClosed(streamId: Int, reason: String?) = Unit
+    fun onContactChanged(contactId: String, reachability: Int) = Unit
+}
+
+/**
+ * Small binding helper. It owns the callback stub and the service connection;
+ * the caller is responsible for registering its application after connection.
+ */
+class MithaqClient(
+    context: Context,
+    private val events: MithaqEvents,
+) {
+    private val appContext = context.applicationContext
+
+    @Volatile
+    var service: IMithaqService? = null
+        private set
+
+    private val callback = object : IMithaqCallback.Stub() {
+        override fun onServiceStateChanged(state: Int) = Unit
+
+        override fun onIncomingStream(
+            streamId: Int,
+            appId: String?,
+            contactId: String?,
+            streamName: String?,
+        ) {
+            events.onIncomingStream(
+                streamId,
+                appId.orEmpty(),
+                contactId.orEmpty(),
+                streamName.orEmpty(),
+            )
+        }
+
+        override fun onStreamClosed(streamId: Int, reason: String?) {
+            events.onStreamClosed(streamId, reason)
+        }
+
+        override fun onContactChanged(contactId: String?, reachability: Int) {
+            events.onContactChanged(contactId.orEmpty(), reachability)
+        }
+    }
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val bound = IMithaqService.Stub.asInterface(binder)
+            service = bound
+            events.onServiceConnected(bound)
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            service = null
+            events.onServiceDisconnected()
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            service = null
+            bind()
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            service = null
+            events.onServiceDisconnected()
+        }
+    }
+
+    @Volatile
+    private var bound = false
+
+    fun bind(): Boolean {
+        if (bound) return true
+        val intent = Intent(MithaqSdk.SERVICE_ACTION).apply {
+            setClassName(MithaqSdk.SERVICE_PACKAGE, MithaqSdk.SERVICE_CLASS)
+        }
+        bound = runCatching {
+            appContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        }.getOrDefault(false)
+        return bound
+    }
+
+    fun unbind() {
+        if (!bound) return
+        bound = false
+        service = null
+        runCatching { appContext.unbindService(connection) }
+    }
+
+    fun register(appId: String, protocolVersion: Int, discoverable: Boolean): Boolean {
+        val boundService = service ?: return false
+        return runCatching {
+            boundService.registerApplication(appId, protocolVersion, discoverable, callback)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun unregister(appId: String) {
+        runCatching { service?.unregisterApplication(appId) }
+    }
 }

@@ -1,0 +1,89 @@
+package com.iamfaizankhalid.mithaq.core.protocol
+
+import java.io.EOFException
+import java.io.InputStream
+import java.io.OutputStream
+
+/**
+ * Mithaq connection control frames. Application payloads are opaque DATA.
+ * Nothing above this layer interprets application bytes.
+ */
+object FrameType {
+    const val HELLO = 1
+    const val OPEN = 2
+    const val OPEN_ACK = 3
+    const val OPEN_REJECT = 4
+    const val DATA = 5
+    const val CLOSE = 6
+    const val AVAILABILITY = 7
+    const val ERROR = 8
+}
+
+data class WireFrame(
+    val type: Int,
+    val streamId: Int,
+    val payload: ByteArray,
+) {
+    fun encode(): ByteArray {
+        val out = ByteArray(1 + 4 + payload.size)
+        out[0] = type.toByte()
+        out[1] = (streamId ushr 24).toByte()
+        out[2] = (streamId ushr 16).toByte()
+        out[3] = (streamId ushr 8).toByte()
+        out[4] = streamId.toByte()
+        payload.copyInto(out, 5)
+        return out
+    }
+
+    companion object {
+        const val MAX_PAYLOAD = 512 * 1024
+
+        fun decode(bytes: ByteArray): WireFrame {
+            require(bytes.size >= 5) { "short frame" }
+            val type = bytes[0].toInt() and 0xff
+            val streamId = ((bytes[1].toInt() and 0xff) shl 24) or
+                ((bytes[2].toInt() and 0xff) shl 16) or
+                ((bytes[3].toInt() and 0xff) shl 8) or
+                (bytes[4].toInt() and 0xff)
+            require(bytes.size - 5 <= MAX_PAYLOAD) { "frame too large" }
+            return WireFrame(type, streamId, bytes.copyOfRange(5, bytes.size))
+        }
+    }
+}
+
+class EncryptedFrameCodec(
+    private val channel: com.iamfaizankhalid.mithaq.core.noise.NoiseChannel,
+) {
+    fun write(output: OutputStream, frame: WireFrame) {
+        val sealed = channel.seal(frame.encode())
+        val header = ByteArray(4)
+        header[0] = (sealed.size ushr 24).toByte()
+        header[1] = (sealed.size ushr 16).toByte()
+        header[2] = (sealed.size ushr 8).toByte()
+        header[3] = sealed.size.toByte()
+        output.write(header)
+        output.write(sealed)
+        output.flush()
+    }
+
+    fun read(input: InputStream): WireFrame {
+        val header = readFully(input, 4)
+        val length = ((header[0].toInt() and 0xff) shl 24) or
+            ((header[1].toInt() and 0xff) shl 16) or
+            ((header[2].toInt() and 0xff) shl 8) or
+            (header[3].toInt() and 0xff)
+        require(length in 1..(WireFrame.MAX_PAYLOAD + 64)) { "invalid record length" }
+        return WireFrame.decode(channel.open(readFully(input, length)))
+    }
+
+    private fun readFully(input: InputStream, size: Int): ByteArray {
+        val buffer = ByteArray(size)
+        var offset = 0
+        while (offset < size) {
+            val count = input.read(buffer, offset, size - offset)
+            if (count < 0) throw EOFException("connection closed")
+            offset += count
+        }
+        return buffer
+    }
+}

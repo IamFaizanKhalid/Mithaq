@@ -1,4 +1,4 @@
-# Mithaq — Architecture (M0)
+# Mithaq — Architecture (M1)
 
 Mithaq is an application-agnostic peer-to-peer connectivity platform. It owns
 identity, contacts, discovery, connection management, transport selection,
@@ -9,75 +9,100 @@ virtual streams. It never interprets, stores, or acknowledges application data.
 
 | Module | Public | Responsibility |
 |---|---|---|
-| `:sdk` | **yes** | AIDL contract, parcelables, client helpers. Apache-2.0. |
-| `:core` | no | Identity, contacts, discovery, transports, Noise sessions, sync, routing. |
+| `:sdk` | **yes** | AIDL contract, client helper, API constants. Apache-2.0. |
+| `:core` | no | Identity, contacts, discovery, transports, Noise sessions, streams. |
 | `:app` | no | Compose UI and the exported bound service. |
 
 Applications depend only on `:sdk`. `:sdk` has no dependency on `:core`, and no
-copyleft dependency.
+copyleft dependency. The SDK is published as
+`com.iamfaizankhalid.mithaq:sdk:0.2.0-m1`.
 
-## Transport stack (planned)
-
-```
-DiscoverySource (UDP beacon / BT inquiry)  →  PeerAnnouncement
-ConnectionPlanner → Transport (LAN TCP, RFCOMM) → DuplexChannel
-DuplexChannel → Noise_IK_25519_ChaChaPoly_BLAKE2s → FrameCodec
-FrameCodec → Sync / CONNECT / stream multiplexing → app sockets (PFD)
-```
-
-`NoiseSession`, framing and multiplexing only see `DuplexChannel`; no socket or
-Bluetooth type escapes a transport adapter.
-
-### Noise provenance
-
-| Field | Value |
-|---|---|
-| Artifact | `org.signal.forks:noise-java:0.1.1` |
-| Upstream | `github.com/signalapp/noise-java` (fork of `rweather/noise-java`) |
-| Tag / commit | `noise-java-0.1.1` / `9ba25253c93ca3b0ea993efac2e3521e4a98ae33` |
-| Licence | MIT |
-| Test vectors | 480 official vectors incl. `Noise_IK_25519_ChaChaPoly_BLAKE2s` |
-| Maintenance | Last commit 2024-02-29; dormant, pinned and vector-tested |
-
-### Prologue
+## Implemented stack (M1)
 
 ```
-"MTHQ" | 0x01 (protocol) | 0x01 (suite) | initiatorContactId[16] | responderContactId[16]
+UDP 47820   LanDiscovery (passive listener + bounded on-demand probe)
+TCP 47821   TcpTransport (fallback to an ephemeral port)
+            → DuplexChannel
+            → Noise_IK_25519_ChaChaPoly_BLAKE2s (prologue: MTHQ|v1|suite1|initiator|responder)
+            → EncryptedFrameCodec (length-prefixed encrypted records)
+            → PeerConnection (HELLO / AVAILABILITY / OPEN / OPEN_ACK / OPEN_REJECT / DATA / CLOSE / ERROR)
+            → MithaqEngine stream buffers → AIDL
 ```
 
-Fixed width and explicit role ordering. Initiator is the dialing side.
+No socket or Noise type escapes a transport adapter. `MithaqEngine` is a
+process-wide singleton shared by the UI and the bound service.
 
-### Authentication
+### Identity
 
-- Initiator sets the stored contact key as the Noise remote static.
-- Responder maps the revealed static key to a stored, non-blocked contact.
-- Both verify `ContactID(pubkey)` and the prologue IDs before `split()`.
-- Application data is accepted only after `CONNECT {appId, version, nonce}`
-  authorization.
+- One long-lived X25519 key pair per installation (`identity.json`).
+- `ContactID = base32(SHA-256(publicKey)[0..16])`, 26 upper-case characters.
+- Invite codes (`MTHQ1.<base64url>`) carry `{v, id, name, key}`. Adding a contact
+  recomputes the ContactID from the key and rejects a mismatch.
 
-### Replay and duplicate policy
+### Discovery
 
-Noise nonces protect frames **within** a session; they do not prevent replay of
-an entire handshake message.
+- A passive UDP listener on 47820 answers probes **only** from contacts already
+  in the contact book; unknown peers learn nothing.
+- A probe is sent only when a specific contact is needed or the user presses
+  Scan. There is no background polling or periodic broadcast.
+- Responses are authenticated later by the Noise handshake, not by discovery.
 
-- msg1 hash cache: full 10-minute window, **no early eviction**. The cache holds
-  1,024 unexpired hashes; with the rate limit below, at most 300 handshakes can
-  arrive in a 10-minute window, so the window is never truncated. If the cache
-  is nevertheless full of unexpired entries, new handshakes are rejected
-  (`REPLAY_CACHE_FULL`) and existing sessions are unaffected.
-- Per-source token bucket (5 handshakes/min per contact, 30/min global) checked
-  before the Noise handshake, to stop cache exhaustion. Rejections are counted
-  and logged; they do not allocate cache entries.
-- msg1 carries encrypted `{initNonce, timestamp}`; msg2 carries `respNonce`.
-  The initiator's first `CONNECT` must include `H(handshakeHash || respNonce)`.
-- One active session per contact; duplicates get `BUSY` unless the existing
-  session is idle/closed. Simultaneous dials are resolved by the session layer
-  (same `handshakeHash`/contact tie-break) and the losing transport is closed.
-- `getOrConnect()` is single-flight; `openStream()` is idempotent per
-  `(contactId, appId, requestId)`.
+### Authentication and session admission
 
-## M0 status
+- The dialer writes its 16-byte ContactID, then Noise IK msg1.
+- The responder maps the ContactID to a stored, non-blocked contact and later
+  verifies the revealed static key against the stored key.
+- Both sides check `ContactID(pubkey)` and the prologue IDs before `split()`.
+- After `split()`, each side sends `HELLO` containing the handshake hash; a
+  mismatch closes the connection. This is a cheap cross-check on top of the
+  Noise transcript.
+- Application frames are accepted only after the connection is adopted, and a
+  virtual stream is opened only for a registered app ID.
 
-Project skeleton, AIDL v1 stub, exported service with a `normal` permission, and
-build/install verification only. No identity, discovery, transport, or sync code
-exists yet.
+### Replay and rate limiting
+
+A recorded Noise msg1 cannot produce a usable session because the initiator's
+ephemeral private key never leaves the device, but replaying it still costs the
+responder one DH. Mithaq therefore rejects it cheaply:
+
+- `ReplayGuard` keeps the **full 10-minute window** of msg1 hashes (capacity
+  1,024) and never evicts an unexpired entry. If the unexpired set is full the
+  handshake is refused with `REPLAY_CACHE_FULL`; existing sessions are
+  unaffected.
+- Token buckets: 5 inbound handshakes/min per contact, 30/min globally. The
+  admission check runs immediately after the ContactID header, before any Noise
+  work.
+- Rejections are logged and the socket is closed.
+
+### Virtual streams
+
+- Stream IDs are per connection; the dialer uses odd IDs, the responder even
+  IDs. `OPEN` carries `{appId, streamName}`, `OPEN_ACK`/`OPEN_REJECT` complete
+  the open, `DATA` carries opaque bytes, `CLOSE` ends the stream.
+- Each stream has a bounded (2 MiB) ordered buffer with back-pressure. Overflow
+  closes the stream instead of growing without bound.
+- `AVAILABILITY` advertises the registered app IDs to the peer.
+- Simultaneous dials are resolved deterministically: the lexicographically
+  smaller ContactID keeps its outbound connection; the other side closes its
+  outbound and adopts the inbound one.
+
+## AIDL contract (API version 2)
+
+`IMithaqService` exposes identity/profile, invite codes, contact add/remove/
+block/list, on-demand scan/list, reachability request/get, and stream
+open/write/read/close. Lists and contact views are JSON arrays so the surface
+stays stable while fields are added.
+
+`IMithaqCallback` delivers service state, incoming streams, stream closure and
+contact reachability changes. Callbacks run on binder threads and must not
+block.
+
+## M1 status
+
+Working: identity and invite codes, contact exchange, on-demand LAN discovery,
+authenticated Noise sessions, reachability, app registration, availability
+broadcast, virtual streams, and the Mithaq UI (identity, contacts, discovery,
+registered apps, activity log).
+
+Not yet: Bluetooth RFCOMM, Wi-Fi Direct, routing across non-adjacent peers,
+persistent availability sync across restarts, and per-app stream quotas.

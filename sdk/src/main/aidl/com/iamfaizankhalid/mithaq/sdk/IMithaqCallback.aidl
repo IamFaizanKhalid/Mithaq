@@ -1,11 +1,16 @@
-// Mithaq SDK, API version 1.
+// Mithaq SDK, API version 2.
 package com.iamfaizankhalid.mithaq.sdk;
 
 /** Events delivered from Mithaq to a registered application. */
 oneway interface IMithaqCallback {
-    /** M0: 0 = registered, 1 = service unavailable. */
+    /** 0 = registered, 1 = service unavailable. */
     void onServiceStateChanged(int state);
 
-    /** Reserved for the virtual-stream milestone. */
-    void onIncomingStream(int streamId, String appId, String contactId);
+    /** A peer opened a virtual stream for this application. */
+    void onIncomingStream(int streamId, String appId, String contactId, String streamName);
+
+    void onStreamClosed(int streamId, String reason);
+
+    /** 0 = unknown, 1 = unreachable, 2 = connecting, 3 = reachable. */
+    void onContactChanged(String contactId, int reachability);
 }

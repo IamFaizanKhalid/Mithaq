@@ -1,0 +1,451 @@
+package com.iamfaizankhalid.mithaq.core
+
+import android.content.Context
+import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.contacts.Contact
+import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
+import com.iamfaizankhalid.mithaq.core.contacts.ProfileStore
+import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
+import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
+import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
+import com.iamfaizankhalid.mithaq.core.session.PeerConnection
+import com.iamfaizankhalid.mithaq.core.session.PeerConnectionHost
+import com.iamfaizankhalid.mithaq.core.session.Reachability
+import com.iamfaizankhalid.mithaq.core.session.StreamBuffer
+import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+/** Application-facing events from the Mithaq engine. */
+interface MithaqAppCallback {
+    fun onServiceState(state: Int)
+    fun onIncomingStream(streamId: Int, appId: String, contactId: String, streamName: String)
+    fun onStreamClosed(streamId: Int, reason: String?)
+    fun onContactChanged(contactId: String, reachability: Int)
+}
+
+data class ContactView(
+    val contactId: String,
+    val displayName: String,
+    val reachability: Int,
+    val remoteApps: List<String>,
+    val endpoint: String?,
+    val blocked: Boolean,
+)
+
+data class EngineSnapshot(
+    val contactId: String,
+    val displayName: String,
+    val inviteCode: String,
+    val tcpPort: Int,
+    val contacts: List<ContactView>,
+    val discovered: List<DiscoveredPeer>,
+    val registeredApps: List<String>,
+    val sessions: List<String>,
+    val log: List<String>,
+)
+
+/**
+ * Process-wide Mithaq engine. It is shared by the UI and the exported service;
+ * there is exactly one identity, one contact book, one transport listener and
+ * one set of sessions per device.
+ */
+class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
+
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val identity: Identity = Identity.loadOrCreate(appContext)
+    val profile = ProfileStore(appContext)
+    val contacts = ContactStore(appContext) { refresh() }
+    private val transport = TcpTransport()
+    private val discovery = LanDiscovery(
+        identity = identity,
+        localDisplayName = { displayName() },
+        tcpPort = { transport.port },
+        contacts = contacts,
+        log = ::log,
+    )
+    private val connections = ConnectionManager(
+        identity = identity,
+        contacts = contacts,
+        transport = transport,
+        discovery = discovery,
+        scope = scope,
+        localApps = ::registeredAppIds,
+        host = this,
+    )
+
+    private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
+    private val streams = ConcurrentHashMap<Int, StreamHandle>()
+    private val streamsByRemote = ConcurrentHashMap<RemoteStreamKey, StreamHandle>()
+    private val nextStreamId = AtomicInteger(1)
+    private val remoteApps = ConcurrentHashMap<String, List<String>>()
+    private val logLines = ArrayDeque<String>()
+    private val logLock = Any()
+
+    private val _state = MutableStateFlow(emptySnapshot())
+    val state: StateFlow<EngineSnapshot> = _state.asStateFlow()
+
+    @Volatile
+    private var started = false
+
+    private data class RegisteredApp(
+        val appId: String,
+        val protocolVersion: Int,
+        val discoverable: Boolean,
+        val callback: MithaqAppCallback,
+    )
+
+    private data class RemoteStreamKey(val connection: PeerConnection, val streamId: Int)
+
+    private data class StreamHandle(
+        val globalId: Int,
+        val connection: PeerConnection,
+        val remoteStreamId: Int,
+        val appId: String,
+        val contactId: String,
+        val streamName: String,
+        val incoming: Boolean,
+        val buffer: StreamBuffer,
+    )
+
+    fun start() {
+        if (started) return
+        started = true
+        connections.start()
+        log("engine: identity ${identity.contactId}, tcp ${transport.port}")
+        refresh()
+    }
+
+    fun stop() {
+        connections.stop()
+        started = false
+    }
+
+    // ---- Identity and contacts -------------------------------------------------
+
+    fun displayName(): String =
+        profile.displayName.ifBlank { "Mithaq ${identity.contactId.takeLast(4)}" }
+
+    fun setDisplayName(value: String) {
+        profile.displayName = value
+        refresh()
+    }
+
+    fun inviteCode(): String = InviteCode.create(
+        contactId = identity.contactId,
+        displayName = displayName(),
+        publicKey = identity.publicKey,
+    )
+
+    fun addContact(code: String): AddContactResult {
+        val parsed = runCatching { InviteCode.parse(code) }
+            .getOrElse { return AddContactResult.Invalid(it.message ?: "invalid invite code") }
+        if (parsed.contactId == identity.contactId) {
+            return AddContactResult.Invalid("that is this device's own invite code")
+        }
+        return contacts.addFromInvite(parsed)
+    }
+
+    fun removeContact(contactId: String) {
+        contacts.remove(contactId)
+        refresh()
+    }
+
+    fun setBlocked(contactId: String, blocked: Boolean) {
+        contacts.setBlocked(contactId, blocked)
+        refresh()
+    }
+
+    fun contactsJson(): String {
+        val array = JSONArray()
+        contacts.all().forEach { contact ->
+            array.put(
+                JSONObject()
+                    .put("contactId", contact.contactId)
+                    .put("displayName", contact.displayName)
+                    .put("reachability", connections.currentReachability(contact.contactId))
+                    .put("endpoint", contact.lastEndpoint?.label() ?: JSONObject.NULL)
+                    .put("blocked", contact.blocked)
+                    .put(
+                        "apps",
+                        JSONArray(remoteApps[contact.contactId] ?: emptyList<String>()),
+                    ),
+            )
+        }
+        return array.toString()
+    }
+
+    fun discoveredJson(): String {
+        val array = JSONArray()
+        discovery.known().forEach {
+            array.put(
+                JSONObject()
+                    .put("contactId", it.contactId)
+                    .put("displayName", it.displayName)
+                    .put("endpoint", it.endpoint.label())
+                    .put("known", contacts.get(it.contactId) != null),
+            )
+        }
+        return array.toString()
+    }
+
+    // ---- On-demand discovery and reachability ----------------------------------
+
+    fun scan(timeoutMs: Long) {
+        scope.launch {
+            log("discovery: manual scan for ${timeoutMs}ms")
+            val found = runCatching { discovery.probe(timeoutMs) }.getOrDefault(emptyList())
+            log("discovery: ${found.size} peer(s) answered")
+            refresh()
+        }
+    }
+
+    fun requestReachability(contactId: String) {
+        connections.requestReachability(contactId)
+    }
+
+    fun reachability(contactId: String): Int = connections.currentReachability(contactId)
+
+    // ---- Application registry --------------------------------------------------
+
+    fun registerApplication(
+        appId: String,
+        protocolVersion: Int,
+        discoverable: Boolean,
+        callback: MithaqAppCallback,
+    ) {
+        require(appId.isNotBlank()) { "appId must not be blank" }
+        callbacks[appId] = RegisteredApp(appId, protocolVersion, discoverable, callback)
+        log("app: registered $appId v$protocolVersion")
+        callback.onServiceState(STATE_REGISTERED)
+        connections.broadcastAvailability()
+        refresh()
+    }
+
+    fun unregisterApplication(appId: String) {
+        callbacks.remove(appId)
+        log("app: unregistered $appId")
+        connections.broadcastAvailability()
+        refresh()
+    }
+
+    fun registeredAppIds(): List<String> = callbacks.keys.sorted()
+
+    // ---- Virtual streams -------------------------------------------------------
+
+    suspend fun openStream(appId: String, contactId: String, streamName: String): Int {
+        val connection = connections.ensureConnection(contactId)
+        val remoteId = connection.openRemoteStream(appId, streamName)
+        return registerOutgoing(connection, remoteId, appId, contactId, streamName)
+    }
+
+    fun writeStream(streamId: Int, data: ByteArray): Int {
+        val handle = streams[streamId] ?: return STREAM_UNKNOWN
+        if (!handle.connection.isAlive()) return STREAM_CLOSED
+        var offset = 0
+        while (offset < data.size) {
+            val length = minOf(MAX_CHUNK, data.size - offset)
+            handle.connection.sendData(handle.remoteStreamId, data.copyOfRange(offset, offset + length))
+            offset += length
+        }
+        return data.size
+    }
+
+    fun readStream(streamId: Int, maxBytes: Int, timeoutMs: Long): ByteArray? {
+        val handle = streams[streamId] ?: return null
+        val clamped = maxBytes.coerceIn(1, MAX_CHUNK)
+        return handle.buffer.read(clamped, timeoutMs)
+    }
+
+    fun closeStream(streamId: Int) {
+        val handle = streams.remove(streamId) ?: return
+        streamsByRemote.remove(RemoteStreamKey(handle.connection, handle.remoteStreamId))
+        handle.connection.closeRemoteStream(handle.remoteStreamId)
+        handle.buffer.close("closed locally")
+        callbacks[handle.appId]?.callback?.onStreamClosed(streamId, "closed locally")
+    }
+
+    fun closeAllStreamsFor(connection: PeerConnection, reason: String) {
+        val affected = streams.values.filter { it.connection === connection }
+        affected.forEach {
+            streams.remove(it.globalId)
+            streamsByRemote.remove(RemoteStreamKey(it.connection, it.remoteStreamId))
+            it.buffer.close(reason)
+            callbacks[it.appId]?.callback?.onStreamClosed(it.globalId, reason)
+        }
+    }
+
+    private fun registerOutgoing(
+        connection: PeerConnection,
+        remoteId: Int,
+        appId: String,
+        contactId: String,
+        streamName: String,
+    ): Int {
+        val globalId = nextStreamId.getAndIncrement()
+        val handle = StreamHandle(
+            globalId = globalId,
+            connection = connection,
+            remoteStreamId = remoteId,
+            appId = appId,
+            contactId = contactId,
+            streamName = streamName,
+            incoming = false,
+            buffer = StreamBuffer(),
+        )
+        streams[globalId] = handle
+        streamsByRemote[RemoteStreamKey(connection, remoteId)] = handle
+        return globalId
+    }
+
+    // ---- PeerConnectionHost ----------------------------------------------------
+
+    override fun onIncomingStream(
+        connection: PeerConnection,
+        remoteStreamId: Int,
+        appId: String,
+        streamName: String,
+    ): Boolean {
+        val app = callbacks[appId] ?: run {
+            log("stream: rejected ${connection.contactId}/$appId (not registered)")
+            return false
+        }
+        val globalId = nextStreamId.getAndIncrement()
+        val handle = StreamHandle(
+            globalId = globalId,
+            connection = connection,
+            remoteStreamId = remoteStreamId,
+            appId = appId,
+            contactId = connection.contactId,
+            streamName = streamName,
+            incoming = true,
+            buffer = StreamBuffer(),
+        )
+        streams[globalId] = handle
+        streamsByRemote[RemoteStreamKey(connection, remoteStreamId)] = handle
+        log("stream: incoming #$globalId ${connection.contactId}/$appId/$streamName")
+        app.callback.onIncomingStream(globalId, appId, connection.contactId, streamName)
+        return true
+    }
+
+    override fun onStreamData(connection: PeerConnection, remoteStreamId: Int, data: ByteArray) {
+        val handle = streamsByRemote[RemoteStreamKey(connection, remoteStreamId)] ?: return
+        handle.buffer.push(data)
+        if (handle.buffer.isDropped) {
+            log("stream: #${handle.globalId} overflowed; closing")
+            closeStream(handle.globalId)
+        }
+    }
+
+    override fun onStreamClosed(connection: PeerConnection, remoteStreamId: Int, reason: String?) {
+        val handle = streamsByRemote.remove(RemoteStreamKey(connection, remoteStreamId)) ?: return
+        streams.remove(handle.globalId)
+        handle.buffer.close(reason ?: "peer closed the stream")
+        callbacks[handle.appId]?.callback?.onStreamClosed(handle.globalId, reason)
+        log("stream: #${handle.globalId} closed (${reason ?: "peer"})")
+    }
+
+    override fun onAvailability(contactId: String, apps: List<String>) {
+        remoteApps[contactId] = apps
+        refresh()
+    }
+
+    override fun onConnectionClosed(connection: PeerConnection, reason: String) {
+        closeAllStreamsFor(connection, reason)
+        refresh()
+    }
+
+    override fun onReachability(contactId: String, code: Int) {
+        refresh()
+        callbacks.values.forEach { app ->
+            runCatching { app.callback.onContactChanged(contactId, code) }
+        }
+    }
+
+    override fun onLog(message: String) {
+        log(message)
+    }
+
+    // ---- State -----------------------------------------------------------------
+
+    private fun log(message: String) {
+        val line = "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}  $message"
+        synchronized(logLock) {
+            logLines.addFirst(line)
+            while (logLines.size > 200) logLines.removeLast()
+        }
+        refresh()
+    }
+
+    private fun refresh() {
+        _state.value = buildSnapshot()
+    }
+
+    private fun buildSnapshot(): EngineSnapshot {
+        val apps = callbacks.keys.sorted()
+        return EngineSnapshot(
+            contactId = identity.contactId,
+            displayName = displayName(),
+            inviteCode = inviteCode(),
+            tcpPort = transport.port,
+            contacts = contacts.all().map { contact ->
+                ContactView(
+                    contactId = contact.contactId,
+                    displayName = contact.displayName,
+                    reachability = connections.currentReachability(contact.contactId),
+                    remoteApps = remoteApps[contact.contactId] ?: emptyList(),
+                    endpoint = contact.lastEndpoint?.label(),
+                    blocked = contact.blocked,
+                )
+            },
+            discovered = discovery.known(),
+            registeredApps = apps,
+            sessions = connections.allSessions().map { it.contactId },
+            log = synchronized(logLock) { logLines.toList() },
+        )
+    }
+
+    private fun emptySnapshot(): EngineSnapshot = EngineSnapshot(
+        contactId = "",
+        displayName = "",
+        inviteCode = "",
+        tcpPort = 0,
+        contacts = emptyList(),
+        discovered = emptyList(),
+        registeredApps = emptyList(),
+        sessions = emptyList(),
+        log = emptyList(),
+    )
+
+    companion object {
+        const val STATE_REGISTERED = 0
+        const val STATE_UNAVAILABLE = 1
+
+        const val STREAM_UNKNOWN = -1
+        const val STREAM_CLOSED = -2
+        const val MAX_CHUNK = 128 * 1024
+
+        @Volatile
+        private var instance: MithaqEngine? = null
+
+        fun get(context: Context): MithaqEngine =
+            instance ?: synchronized(this) {
+                instance ?: MithaqEngine(context).also {
+                    instance = it
+                    it.start()
+                }
+            }
+    }
+}

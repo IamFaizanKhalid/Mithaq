@@ -45,7 +45,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.iamfaizankhalid.mithaq"
                 artifactId = "sdk"
-                version = "0.1.0-m0"
+                version = "0.2.0-m1"
                 pom {
                     name.set("Mithaq SDK")
                     description.set("Application-facing IPC contract for the Mithaq connectivity platform.")

@@ -1,4 +1,4 @@
-// Mithaq SDK, API version 1.
+// Mithaq SDK, API version 2.
 package com.iamfaizankhalid.mithaq.sdk;
 
 import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback;
@@ -6,8 +6,9 @@ import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback;
 /**
  * Control-plane contract between a registered application and Mithaq.
  *
- * M0 contains only the version/registration skeleton. Stream and contact
- * methods are added in later milestones without changing the service identity.
+ * Streams carry opaque bytes. Mithaq never parses application payloads. Lists
+ * are returned as JSON arrays so the AIDL surface stays stable while entries
+ * gain fields.
  */
 interface IMithaqService {
     int getApiVersion();
@@ -20,4 +21,30 @@ interface IMithaqService {
     );
 
     void unregisterApplication(String appId);
+
+    // Identity and contacts.
+    String getContactId();
+    String getDisplayName();
+    void setDisplayName(String displayName);
+    String getInviteCode();
+
+    /** 0 = added, 1 = already present, 2 = invalid/self. */
+    int addContact(String inviteCode);
+    void removeContact(String contactId);
+    void setContactBlocked(String contactId, boolean blocked);
+    String listContacts();
+
+    // On-demand discovery. There is no background polling.
+    void scan(long timeoutMs);
+    String listDiscovered();
+
+    // Reachability.
+    int requestReachability(String contactId);
+    int getReachability(String contactId);
+
+    // Virtual streams. openStream and readStream may block; call them off the UI thread.
+    int openStream(String appId, String contactId, String streamName);
+    int writeStream(int streamId, in byte[] data);
+    byte[] readStream(int streamId, int maxBytes, long timeoutMs);
+    void closeStream(int streamId);
 }
