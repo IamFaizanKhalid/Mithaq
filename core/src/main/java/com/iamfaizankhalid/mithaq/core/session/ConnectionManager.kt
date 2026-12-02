@@ -54,11 +54,13 @@ class ConnectionManager(
     private val scope: CoroutineScope,
     private val localApps: () -> List<String>,
     private val host: PeerConnectionHost,
+    private val hasActiveStreams: (String) -> Boolean = { false },
 ) : PeerConnectionHost {
 
     private val sessions = ConcurrentHashMap<String, PeerConnection>()
     private val connecting = ConcurrentHashMap<String, Deferred<PeerConnection>>()
     private val reachability = ConcurrentHashMap<String, Int>()
+    private val upgrades: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val sessionsLock = Any()
     private val replayGuard = ReplayGuard()
 
@@ -79,7 +81,11 @@ class ConnectionManager(
         ble.stop()
         sessions.values.forEach { it.close("service stopped") }
         sessions.clear()
+        upgrades.clear()
     }
+
+    fun activeEndpoint(contactId: String): Endpoint? =
+        sessions[contactId]?.takeIf { it.isAlive() }?.endpoint
 
     fun currentReachability(contactId: String): Int =
         if (sessions[contactId]?.isAlive() == true) Reachability.REACHABLE
@@ -197,6 +203,8 @@ class ConnectionManager(
             val session = PeerConnection(
                 contactId = contact.contactId,
                 initiatedLocally = true,
+                endpoint = endpoint,
+                transport = PeerTransport.WI_FI,
                 channel = channel,
                 codec = EncryptedFrameCodec(result.channel),
                 handshakeHash = result.handshakeHash,
@@ -238,6 +246,8 @@ class ConnectionManager(
                 val session = PeerConnection(
                     contactId = card.contactId,
                     initiatedLocally = true,
+                    endpoint = Endpoint(peer.mac, peer.psm),
+                    transport = PeerTransport.BLUETOOTH,
                     channel = channel,
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
@@ -291,6 +301,8 @@ class ConnectionManager(
                 PeerConnection(
                     contactId = contact.contactId,
                     initiatedLocally = true,
+                    endpoint = Endpoint(peer.mac, peer.psm),
+                    transport = PeerTransport.BLUETOOTH,
                     channel = channel,
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
@@ -378,6 +390,8 @@ class ConnectionManager(
                 val session = PeerConnection(
                     contactId = initiatorId,
                     initiatedLocally = false,
+                    endpoint = channel.remoteEndpoint,
+                    transport = PeerTransport.BLUETOOTH,
                     channel = channel,
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
@@ -531,6 +545,8 @@ class ConnectionManager(
                 val session = PeerConnection(
                     contactId = initiatorId,
                     initiatedLocally = false,
+                    endpoint = channel.remoteEndpoint,
+                    transport = PeerTransport.WI_FI,
                     channel = channel,
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
@@ -555,12 +571,19 @@ class ConnectionManager(
             val existing = sessions[session.contactId]
             val localIsInitiator = identity.contactId < session.contactId
             if (existing != null && existing.isAlive() && existing !== session) {
-                val keepExisting = existing.initiatedLocally == localIsInitiator
+                // A faster path always wins. Between two links of the same
+                // kind, prefer the direction both sides expect, so a pair of
+                // simultaneous dials cannot leave two sessions in place.
+                val keepExisting = when {
+                    existing.transport != session.transport ->
+                        existing.transport.rank > session.transport.rank
+                    else -> existing.initiatedLocally == localIsInitiator
+                }
                 if (keepExisting) {
                     session.close("duplicate connection")
                     chosen = existing
                 } else {
-                    existing.close("superseded by the expected direction")
+                    existing.close("superseded by ${session.transport.label.lowercase()}")
                     sessions[session.contactId] = session
                 }
             } else {
@@ -572,10 +595,77 @@ class ConnectionManager(
             session.sendHello()
             session.sendAvailability(localApps())
             session.start()
-            host.onLog("session: connected to ${session.contactId} (${session.remoteApps.size} apps)")
+            host.onLog(
+                "session: connected to ${session.contactId} over " +
+                    "${session.transport.label} (${session.remoteApps.size} apps)",
+            )
             setReachability(session.contactId, Reachability.REACHABLE)
+            maybeUpgrade(session)
         }
         return chosen
+    }
+
+    /**
+     * A Bluetooth connection is enough to start, but a shared LAN is faster
+     * and cheaper. When a Bluetooth session is adopted, the peer with the
+     * lower ContactID looks for the same contact on the local network and
+     * dials it. Exactly one side dials, and the new Wi-Fi session replaces
+     * the Bluetooth one instead of running beside it.
+     */
+    private fun maybeUpgrade(connection: PeerConnection) {
+        if (connection.transport != PeerTransport.BLUETOOTH) return
+        if (identity.contactId >= connection.contactId) return
+        if (!upgrades.add(connection.contactId)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                upgradeToWiFi(connection)
+            } finally {
+                upgrades.remove(connection.contactId)
+            }
+        }
+    }
+
+    private suspend fun upgradeToWiFi(bluetooth: PeerConnection) {
+        val contactId = bluetooth.contactId
+        var waitMs = 750L
+        var probes = 0
+        while (bluetooth.isAlive() && sessions[contactId] === bluetooth) {
+            delay(waitMs)
+            waitMs = (waitMs * 2).coerceAtMost(60_000L)
+            if (!bluetooth.isAlive() || sessions[contactId] !== bluetooth) return
+            // Never interrupt a stream that an application is using. Check
+            // again after discovery, because a stream can open in the gap.
+            if (hasActiveStreams(contactId)) continue
+            val contact = contacts.get(contactId) ?: return
+            val found = runCatching { discovery.probe(2_000, contactId) }
+                .getOrDefault(emptyList())
+                .firstOrNull { it.contactId == contactId && it.endpoint.port > 0 }
+            probes++
+            if (found == null) {
+                if (probes == 1) {
+                    host.onLog("upgrade: ${contact.displayName} not on Wi-Fi yet; will keep checking")
+                }
+                continue
+            }
+            if (hasActiveStreams(contactId) || !bluetooth.isAlive() ||
+                sessions[contactId] !== bluetooth
+            ) {
+                continue
+            }
+            contacts.updateEndpoint(contactId, found.endpoint)
+            host.onLog("upgrade: ${contact.displayName} found on Wi-Fi at ${found.endpoint.host}")
+            try {
+                val upgraded = dialAndHandshake(contact, found.endpoint)
+                if (upgraded.transport == PeerTransport.WI_FI &&
+                    sessions[contactId] === upgraded
+                ) {
+                    host.onLog("upgrade: ${contact.displayName} switched to Wi-Fi")
+                    return
+                }
+            } catch (error: Exception) {
+                host.onLog("upgrade: ${contact.displayName} Wi-Fi attempt failed: ${error.message}")
+            }
+        }
     }
 
     override fun onIncomingStream(

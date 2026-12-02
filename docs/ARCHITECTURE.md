@@ -45,8 +45,12 @@ process-wide singleton shared by the UI and the bound service.
 - A passive UDP listener on 47820 answers probes. A device that has "Visible to
   nearby devices" on (default) answers any LAN peer with an unsigned identity
   card `{id, name, key, port}`. With it off, only known contacts are answered.
-- The Mithaq UI sends one small announce probe every 3 s **only while the
-  nearby screen is open**; there is still no background polling.
+- The Mithaq UI sends one small announce probe every 3 s **only while the app is
+  in the foreground**; there is still no background polling.
+- Discovery is passive with respect to connections: it updates addresses and
+  shows a contact as "Nearby", but opening the app or seeing a peer never dials
+  a saved contact. A connection starts only when the user or a registered app
+  asks for one.
 - Cards are dropped unless `ContactID(key) == id`. Tapping Add pins the key and
   the observed endpoint; the other side accepts the incoming Noise handshake
   only from a peer in its current nearby cache and pins the same key, so one
@@ -84,6 +88,24 @@ process-wide singleton shared by the UI and the bound service.
 - With both Wi-Fi and Bluetooth off there is no physical radio path; Mithaq
   does not fall back to a cloud relay.
 
+### Path upgrade and selection
+
+- A session starts on whichever path is available. When a Bluetooth session is
+  adopted, the peer with the lexicographically smaller ContactID probes the LAN
+  for the same contact and dials TCP; only one side dials, so no duplicate
+  connection is created. The Wi-Fi session supersedes the Bluetooth session on
+  both sides, and only the faster path remains active.
+- The upgrade waits until no application stream is open, so a send that is in
+  progress is not cut off. If the contact is not on a shared LAN yet, the
+  Bluetooth session stays usable and the probe is retried with backoff up to
+  60 s.
+- A faster transport always wins over a slower one. Between two links of the
+  same kind, the lexicographically smaller ContactID keeps its outbound
+  connection. This prevents two simultaneous dials from leaving two sessions.
+- If the Wi-Fi path cannot be established, the Bluetooth path remains. There is
+  no background dialing to saved contacts; upgrades only run while a session
+  created by the user or an app is alive.
+
 ### Authentication and session admission
 
 - The dialer writes its 16-byte ContactID, then Noise IK msg1.
@@ -119,9 +141,9 @@ responder one DH. Mithaq therefore rejects it cheaply:
 - Each stream has a bounded (2 MiB) ordered buffer with back-pressure. Overflow
   closes the stream instead of growing without bound.
 - `AVAILABILITY` advertises the registered app IDs to the peer.
-- Simultaneous dials are resolved deterministically: the lexicographically
-  smaller ContactID keeps its outbound connection; the other side closes its
-  outbound and adopts the inbound one.
+- Simultaneous dials are resolved deterministically: a faster transport wins;
+  between links of the same kind the lexicographically smaller ContactID keeps
+  its outbound connection and the other side closes its outbound.
 
 ## AIDL contract (API version 2)
 
@@ -138,8 +160,9 @@ block.
 
 Working: identity and invite codes, contact exchange, on-demand LAN discovery,
 authenticated Noise sessions, reachability, app registration, availability
-broadcast, virtual streams, and the Mithaq UI (identity, contacts, discovery,
-registered apps, activity log).
+broadcast, virtual streams, Bluetooth LE pairing/transport, automatic
+Bluetooth-to-Wi-Fi path upgrade, and the Mithaq UI (identity, contacts,
+discovery, registered apps, activity log).
 
 Not yet: Bluetooth RFCOMM, Wi-Fi Direct, routing across non-adjacent peers,
 persistent availability sync across restarts, and per-app stream quotas.

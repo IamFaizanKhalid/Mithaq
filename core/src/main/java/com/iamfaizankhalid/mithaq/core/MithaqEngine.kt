@@ -51,6 +51,7 @@ data class ContactView(
     val blocked: Boolean,
     val addedAtEpochMs: Long,
     val lastConnectedAtEpochMs: Long,
+    val nearby: Boolean = false,
 )
 
 data class BluetoothPeerView(
@@ -129,6 +130,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         scope = scope,
         localApps = ::registeredAppIds,
         host = this,
+        hasActiveStreams = ::hasOpenStreams,
     )
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
@@ -348,13 +350,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun contactsJson(): String {
         val array = JSONArray()
+        val discoveredIds = discovery.known().mapTo(HashSet()) { it.contactId }
         contacts.all().forEach { contact ->
+            val activeEndpoint = connections.activeEndpoint(contact.contactId)
             array.put(
                 JSONObject()
                     .put("contactId", contact.contactId)
                     .put("displayName", contact.displayName)
                     .put("reachability", connections.currentReachability(contact.contactId))
-                    .put("endpoint", contact.lastEndpoint?.label() ?: JSONObject.NULL)
+                    .put("endpoint", (activeEndpoint ?: contact.lastEndpoint)?.label() ?: JSONObject.NULL)
+                    .put("nearby", contact.contactId in discoveredIds)
                     .put("blocked", contact.blocked)
                     .put(
                         "apps",
@@ -475,6 +480,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     // ---- Virtual streams -------------------------------------------------------
+
+    private fun hasOpenStreams(contactId: String): Boolean =
+        streams.values.any { it.contactId == contactId }
 
     suspend fun openStream(appId: String, contactId: String, streamName: String): Int {
         val connection = connections.ensureConnection(contactId)
@@ -633,21 +641,24 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private fun buildSnapshot(): EngineSnapshot {
         val apps = callbacks.keys.sorted()
+        val discoveredIds = discovery.known().mapTo(HashSet()) { it.contactId }
         return EngineSnapshot(
             contactId = identity.contactId,
             displayName = displayName(),
             inviteCode = inviteCode(),
             tcpPort = transport.port,
             contacts = contacts.all().map { contact ->
+                val activeEndpoint = connections.activeEndpoint(contact.contactId)
                 ContactView(
                     contactId = contact.contactId,
                     displayName = contact.displayName,
                     reachability = connections.currentReachability(contact.contactId),
                     remoteApps = remoteApps[contact.contactId] ?: emptyList(),
-                    endpoint = contact.lastEndpoint?.label(),
+                    endpoint = (activeEndpoint ?: contact.lastEndpoint)?.label(),
                     blocked = contact.blocked,
                     addedAtEpochMs = contact.addedAtEpochMs,
                     lastConnectedAtEpochMs = contact.lastConnectedAtEpochMs,
+                    nearby = contact.contactId in discoveredIds,
                 )
             },
             discovered = discovery.known(),

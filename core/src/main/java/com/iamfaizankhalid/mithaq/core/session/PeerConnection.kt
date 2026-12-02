@@ -7,6 +7,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.protocol.EncryptedFrameCodec
 import com.iamfaizankhalid.mithaq.core.protocol.FrameType
 import com.iamfaizankhalid.mithaq.core.protocol.WireFrame
@@ -98,9 +99,16 @@ interface PeerConnectionHost {
  * One authenticated Noise connection to one contact, carrying multiplexed
  * virtual streams. It never inspects application payloads.
  */
+enum class PeerTransport(val rank: Int, val label: String) {
+    BLUETOOTH(0, "Bluetooth"),
+    WI_FI(1, "Wi-Fi"),
+}
+
 class PeerConnection(
     val contactId: String,
     val initiatedLocally: Boolean,
+    val endpoint: Endpoint,
+    val transport: PeerTransport,
     private val channel: DuplexChannel,
     codec: EncryptedFrameCodec,
     private val handshakeHash: ByteArray,

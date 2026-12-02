@@ -37,7 +37,12 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
 - `ACCESS_LOCAL_NETWORK` is intentionally **not** declared while targeting 36;
   it becomes mandatory at target 37.
 - Transports: LAN TCP/UDP first, then Bluetooth LE L2CAP when there is no
-  shared Wi-Fi. Both carry the same Noise-authenticated byte stream.
+  shared Wi-Fi. Both carry the same Noise-authenticated byte stream. A
+  Bluetooth session upgrades itself to the LAN when both devices share a
+  network; only one active path is kept.
+- Discovery and opening the app never dial saved contacts. Connections start
+  only on an explicit user or app request; a contact that is visible on the
+  LAN is shown as "Nearby".
 - With Wi-Fi and Bluetooth both off there is no radio path; Mithaq never
   routes through a cloud relay.
 

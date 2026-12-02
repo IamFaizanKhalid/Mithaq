@@ -127,17 +127,13 @@ private fun MithaqApp(engine: MithaqEngine) {
         scope.launch { snackbar.showSnackbar(text) }
     }
 
-    // Nearby devices are refreshed only while the app is in front.
+    // Nearby devices are refreshed only while the app is in front. Discovery
+    // is passive: it updates addresses but never opens a connection by itself.
     LaunchedEffect(Unit) {
         while (true) {
             engine.nearbyTick()
             delay(3_000)
         }
-    }
-
-    // Opening the app refreshes reachability once.
-    LaunchedEffect(Unit) {
-        engine.contacts.all().forEach { engine.requestReachability(it.contactId) }
     }
 
     // If our QR is open and someone connects, close it and show the contact.
@@ -460,7 +456,7 @@ private fun ContactRow(contact: ContactView, onClick: () -> Unit) {
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        statusLabel(contact.reachability),
+                        contactStatus(contact),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -834,7 +830,7 @@ private fun ContactDialog(
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    statusLabel(contact.reachability),
+                                    contactStatus(contact),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -850,7 +846,7 @@ private fun ContactDialog(
                     item {
                         SectionLabel("Connection")
                         SettingsCard {
-                            InfoRow("Status", statusLabel(contact.reachability))
+                            InfoRow("Status", contactStatus(contact))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             InfoRow(
                                 "Connected via",
@@ -1217,6 +1213,10 @@ private val bluetoothAddress = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 
 private fun ContactView.usesBluetooth(): Boolean =
     endpoint?.substringBeforeLast(":")?.let { bluetoothAddress.matches(it) } == true
+
+private fun contactStatus(contact: ContactView): String =
+    if (contact.nearby && contact.reachability == Reachability.UNKNOWN) "Nearby"
+    else statusLabel(contact.reachability)
 
 private fun statusLabel(code: Int): String = when (code) {
     Reachability.REACHABLE -> "Online"
