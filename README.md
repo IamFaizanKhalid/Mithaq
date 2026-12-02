@@ -28,7 +28,7 @@ Requires JDK 21 and Android SDK platform 36.
 The SDK is published as:
 
 ```text
-com.iamfaizankhalid.mithaq:sdk:0.1.0-m0
+com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
 ```
 
 ## Platform
@@ -36,6 +36,10 @@ com.iamfaizankhalid.mithaq:sdk:0.1.0-m0
 - `minSdk` 26, `compileSdk`/`targetSdk` 36.
 - `ACCESS_LOCAL_NETWORK` is intentionally **not** declared while targeting 36;
   it becomes mandatory at target 37.
+- Transports: LAN TCP/UDP first, then Bluetooth LE L2CAP when there is no
+  shared Wi-Fi. Both carry the same Noise-authenticated byte stream.
+- With Wi-Fi and Bluetooth both off there is no radio path; Mithaq never
+  routes through a cloud relay.
 
 ## Documentation
 

@@ -22,6 +22,7 @@ copyleft dependency. The SDK is published as
 ```
 UDP 47820   LanDiscovery (passive listener + bounded on-demand probe)
 TCP 47821   TcpTransport (fallback to an ephemeral port)
+BLE L2CAP   BleTransport (advertised PSM, tag + display name)
             → DuplexChannel
             → Noise_IK_25519_ChaChaPoly_BLAKE2s (prologue: MTHQ|v1|suite1|initiator|responder)
             → EncryptedFrameCodec (length-prefixed encrypted records)
@@ -61,6 +62,27 @@ process-wide singleton shared by the UI and the bound service.
   adds the identity card it returns.
 - The invite code remains for peers on another network or when visibility is off.
 - Responses are authenticated by the Noise handshake, not by discovery.
+
+### Bluetooth transport (no Wi-Fi)
+
+- Used when there is no shared Wi-Fi and the peer is reachable by radio.
+  No internet, account, or third-party service is involved.
+- Each device opens an insecure LE L2CAP CoC listener, advertises its current
+  PSM plus an 8-byte tag of its identity key and its display name, and scans in
+  short bursts so incoming connections stay reliable.
+- Both sides exchange a signed-by-key identity card (`MTHQ-BT1` frame) before
+  Noise; the card is accepted only if `ContactID(key) == id`, then the normal
+  Noise IK handshake and `EncryptedFrameCodec` run unchanged.
+- Advertisement data is limited to 24 bytes, so the display name is truncated
+  to 14 UTF-8 bytes. The tag is what maps a sighting to a saved contact; BLE
+  addresses rotate, so the freshest sighting for a tag is used when dialing.
+- One tap on the visible peer pairs and connects; a saved contact connects
+  automatically when no Wi-Fi path works. The UI labels the session
+  "Bluetooth · direct" and shows the Bluetooth address.
+- Permissions: `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`, `BLUETOOTH_ADVERTISE`
+  (Android 12+), with legacy `BLUETOOTH`/`BLUETOOTH_ADMIN` capped at API 30.
+- With both Wi-Fi and Bluetooth off there is no physical radio path; Mithaq
+  does not fall back to a cloud relay.
 
 ### Authentication and session admission
 
