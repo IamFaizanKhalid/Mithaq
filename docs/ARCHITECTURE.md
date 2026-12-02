@@ -177,13 +177,24 @@ responder one DH. Mithaq therefore rejects it cheaply:
   between links of the same kind the lexicographically smaller ContactID keeps
   its outbound connection and the other side closes its outbound.
 
-## AIDL contract (API version 3)
+### Application access
 
-`IMithaqService` exposes identity/profile, invite codes, contact add/remove/
-block/list, contact request approve/deny, on-demand scan/list, nearby visibility
-and one-tap add, reachability request/get, and stream open/write/read/close.
-Lists and contact views are JSON arrays so the surface stays stable while fields
-are added. API version is 3.
+- A registered application starts as **pending**. Mithaq shows it in the Apps
+  tab with an **Allow** action; until the user allows it, `listContacts` is not
+  read by well-behaved clients, `openStream` is refused, incoming streams are
+  rejected, and the app is not advertised in `AVAILABILITY`.
+- Revoking an application closes its open streams and persists the denial.
+  Allowing it again restores access and notifies the live callback.
+- Approval is per app ID and is stored in Mithaq preferences. Apps are not
+  granted access by merely binding to the service.
+
+## AIDL contract (API version 4)
+
+`IMithaqService` exposes application registration/approval state, identity/
+profile, invite codes, contact add/remove/block/list, contact request approve/
+deny, on-demand scan/list, nearby visibility and one-tap add, reachability
+request/get, and stream open/write/read/close. Lists and contact views are JSON
+arrays so the surface stays stable while fields are added. API version is 4.
 
 `IMithaqCallback` delivers service state, incoming streams, stream closure and
 contact reachability changes. Callbacks run on binder threads and must not

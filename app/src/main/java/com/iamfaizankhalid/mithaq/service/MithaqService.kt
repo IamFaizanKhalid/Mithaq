@@ -91,6 +91,9 @@ class MithaqService : Service() {
             engine.unregisterApplication(appId)
         }
 
+        override fun getApplicationState(appId: String?): Int =
+            engine.applicationState(appId.orEmpty())
+
         override fun getContactId(): String = engine.identity.contactId
 
         override fun getDisplayName(): String = engine.displayName()

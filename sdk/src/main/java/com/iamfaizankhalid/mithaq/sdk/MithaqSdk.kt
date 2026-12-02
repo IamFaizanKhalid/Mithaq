@@ -14,15 +14,18 @@ import android.os.IBinder
  */
 object MithaqSdk {
     /** Bumped only when the AIDL contract changes incompatibly. */
-    const val API_VERSION: Int = 3
+    const val API_VERSION: Int = 4
 
     const val SERVICE_ACTION: String = "com.iamfaizankhalid.mithaq.SERVICE"
     const val SERVICE_PACKAGE: String = "com.iamfaizankhalid.mithaq"
     const val SERVICE_CLASS: String = "com.iamfaizankhalid.mithaq.service.MithaqService"
     const val PERMISSION: String = "com.iamfaizankhalid.mithaq.permission.ACCESS_SERVICE"
+    const val EXTRA_TAB: String = "com.iamfaizankhalid.mithaq.extra.TAB"
+    const val TAB_APPS: String = "apps"
 
     const val APP_STATE_REGISTERED: Int = 0
     const val APP_STATE_UNAVAILABLE: Int = 1
+    const val APP_STATE_PENDING: Int = 2
 
     const val REACHABILITY_UNKNOWN: Int = 0
     const val REACHABILITY_UNREACHABLE: Int = 1
@@ -41,9 +44,20 @@ object MithaqSdk {
 interface MithaqEvents {
     fun onServiceConnected(service: IMithaqService)
     fun onServiceDisconnected()
+    fun onApplicationState(state: Int) = Unit
     fun onIncomingStream(streamId: Int, appId: String, contactId: String, streamName: String) = Unit
     fun onStreamClosed(streamId: Int, reason: String?) = Unit
     fun onContactChanged(contactId: String, reachability: Int) = Unit
+}
+
+/** Opens Mithaq on its Apps tab so the user can approve this application. */
+fun openMithaqAppAccess(context: Context) {
+    val intent = context.packageManager
+        .getLaunchIntentForPackage(MithaqSdk.SERVICE_PACKAGE)
+        ?.putExtra(MithaqSdk.EXTRA_TAB, MithaqSdk.TAB_APPS)
+        ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ?: return
+    context.startActivity(intent)
 }
 
 /**
@@ -61,7 +75,9 @@ class MithaqClient(
         private set
 
     private val callback = object : IMithaqCallback.Stub() {
-        override fun onServiceStateChanged(state: Int) = Unit
+        override fun onServiceStateChanged(state: Int) {
+            events.onApplicationState(state)
+        }
 
         override fun onIncomingStream(
             streamId: Int,
@@ -141,4 +157,8 @@ class MithaqClient(
     fun unregister(appId: String) {
         runCatching { service?.unregisterApplication(appId) }
     }
+
+    fun applicationState(appId: String): Int =
+        service?.let { runCatching { it.getApplicationState(appId) }.getOrDefault(MithaqSdk.APP_STATE_UNAVAILABLE) }
+            ?: MithaqSdk.APP_STATE_UNAVAILABLE
 }

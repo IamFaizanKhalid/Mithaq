@@ -22,6 +22,12 @@ interface IMithaqService {
 
     void unregisterApplication(String appId);
 
+    /**
+     * 0 = approved, 1 = access revoked, 2 = waiting for the user to allow it
+     * in Mithaq. Contacts and streams are unavailable until approved.
+     */
+    int getApplicationState(String appId);
+
     // Identity and contacts.
     String getContactId();
     String getDisplayName();

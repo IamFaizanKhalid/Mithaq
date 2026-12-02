@@ -79,6 +79,7 @@ import com.iamfaizankhalid.mithaq.core.ContactView
 import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
 import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.ui.BrandMark
 import com.iamfaizankhalid.mithaq.ui.MithaqTheme
@@ -93,9 +94,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val engine = MithaqEngine.get(applicationContext)
+        val initialTab = if (intent.getStringExtra(MithaqSdk.EXTRA_TAB) == MithaqSdk.TAB_APPS) {
+            Tab.APPS
+        } else {
+            Tab.CONTACTS
+        }
         setContent {
             MithaqTheme {
-                MithaqApp(engine)
+                MithaqApp(engine, initialTab)
             }
         }
     }
@@ -109,13 +115,13 @@ private enum class Tab(val label: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MithaqApp(engine: MithaqEngine) {
+private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     val state by engine.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    var tab by rememberSaveable { mutableStateOf(Tab.CONTACTS) }
+    var tab by rememberSaveable { mutableStateOf(initialTab) }
     var showAdd by remember { mutableStateOf(false) }
     var showName by remember { mutableStateOf(false) }
     var showQr by remember { mutableStateOf(false) }
@@ -716,7 +722,7 @@ private fun AppsScreen(
     ) {
         item {
             Text(
-                "Apps allowed to use Mithaq for contacts and connections.",
+                "Apps must be allowed here before they can see your contacts or open connections.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 4.dp),
@@ -760,13 +766,19 @@ private fun AppsScreen(
                             fontWeight = FontWeight.Medium,
                         )
                         Text(
-                            if (app.revoked) "Access revoked"
-                            else "Last active ${formatTime(app.lastActiveEpochMs)}",
+                            when {
+                                app.revoked -> "Access revoked"
+                                !app.approved -> "Waiting for your approval"
+                                else -> "Access allowed"
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (app.revoked) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = when {
+                                app.revoked -> MaterialTheme.colorScheme.error
+                                !app.approved -> MaterialTheme.colorScheme.tertiary
+                                else -> MaterialTheme.colorScheme.primary
+                            },
                         )
-                        if (!app.revoked && app.openStreams > 0) {
+                        if (app.approved && app.openStreams > 0) {
                             Text(
                                 "${app.openStreams} open connection${if (app.openStreams == 1) "" else "s"}",
                                 style = MaterialTheme.typography.bodySmall,
@@ -774,7 +786,7 @@ private fun AppsScreen(
                             )
                         }
                     }
-                    if (app.revoked) {
+                    if (!app.approved) {
                         TextButton(onClick = {
                             engine.allowApplication(app.appId)
                             onNotify("${appLabel(app.appId)} allowed")

@@ -73,6 +73,7 @@ data class AppView(
     val protocolVersion: Int,
     val lastActiveEpochMs: Long,
     val openStreams: Int,
+    val approved: Boolean,
     val revoked: Boolean,
 )
 
@@ -146,6 +147,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val revokedApps: MutableSet<String> =
         java.util.Collections.synchronizedSet(
             prefs.getStringSet(KEY_REVOKED_APPS, emptySet())!!.toMutableSet(),
+        )
+    private val approvedApps: MutableSet<String> =
+        java.util.Collections.synchronizedSet(
+            prefs.getStringSet(KEY_APPROVED_APPS, emptySet())!!.toMutableSet(),
         )
     private val streams = ConcurrentHashMap<Int, StreamHandle>()
     private val streamsByRemote = ConcurrentHashMap<RemoteStreamKey, StreamHandle>()
@@ -449,16 +454,23 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         callback: MithaqAppCallback,
     ) {
         require(appId.isNotBlank()) { "appId must not be blank" }
-        if (revokedApps.contains(appId)) {
-            log("app: denied revoked $appId")
-            callback.onServiceState(STATE_UNAVAILABLE)
-            return
-        }
         callbacks[appId] = RegisteredApp(appId, protocolVersion, discoverable, callback)
         appLastActive[appId] = System.currentTimeMillis()
-        log("app: registered $appId v$protocolVersion")
-        callback.onServiceState(STATE_REGISTERED)
-        connections.broadcastAvailability()
+        when {
+            revokedApps.contains(appId) -> {
+                log("app: denied revoked $appId")
+                callback.onServiceState(STATE_UNAVAILABLE)
+            }
+            !isApplicationApproved(appId) -> {
+                log("app: $appId is waiting for approval")
+                callback.onServiceState(STATE_PENDING)
+            }
+            else -> {
+                log("app: registered $appId v$protocolVersion")
+                callback.onServiceState(STATE_REGISTERED)
+                connections.broadcastAvailability()
+            }
+        }
         refresh()
     }
 
@@ -469,14 +481,24 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
-    fun registeredAppIds(): List<String> = callbacks.keys.sorted()
+    fun registeredAppIds(): List<String> = callbacks.keys.filter { isApplicationApproved(it) }.sorted()
+
+    fun applicationState(appId: String): Int = when {
+        revokedApps.contains(appId) -> STATE_UNAVAILABLE
+        isApplicationApproved(appId) -> STATE_REGISTERED
+        else -> STATE_PENDING
+    }
+
+    fun isApplicationApproved(appId: String): Boolean =
+        synchronized(approvedApps) { approvedApps.contains(appId) }
 
     fun revokeApplication(appId: String) {
         revokedApps.add(appId)
-        persistRevokedApps()
+        approvedApps.remove(appId)
+        persistAppAccess()
         appLastActive[appId] = System.currentTimeMillis()
         closeStreamsFor(appId, "access revoked")
-        callbacks.remove(appId)
+        callbacks[appId]?.callback?.onServiceState(STATE_UNAVAILABLE)
         log("app: revoked $appId")
         connections.broadcastAvailability()
         refresh()
@@ -484,13 +506,20 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun allowApplication(appId: String) {
         revokedApps.remove(appId)
-        persistRevokedApps()
+        approvedApps.add(appId)
+        persistAppAccess()
+        appLastActive[appId] = System.currentTimeMillis()
+        callbacks[appId]?.callback?.onServiceState(STATE_REGISTERED)
         log("app: allowed $appId")
+        connections.broadcastAvailability()
         refresh()
     }
 
-    private fun persistRevokedApps() {
-        prefs.edit().putStringSet(KEY_REVOKED_APPS, synchronized(revokedApps) { revokedApps.toSet() }).apply()
+    private fun persistAppAccess() {
+        prefs.edit()
+            .putStringSet(KEY_REVOKED_APPS, synchronized(revokedApps) { revokedApps.toSet() })
+            .putStringSet(KEY_APPROVED_APPS, synchronized(approvedApps) { approvedApps.toSet() })
+            .apply()
     }
 
     private fun closeStreamsFor(appId: String, reason: String) {
@@ -504,8 +533,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     private fun appViews(): List<AppView> {
-        val ids = (callbacks.keys + synchronized(revokedApps) { revokedApps.toSet() } + appLastActive.keys)
-            .toSortedSet()
+        val ids = (
+            callbacks.keys +
+                synchronized(revokedApps) { revokedApps.toSet() } +
+                synchronized(approvedApps) { approvedApps.toSet() } +
+                appLastActive.keys
+            ).toSortedSet()
         return ids.map { appId ->
             val app = callbacks[appId]
             AppView(
@@ -513,6 +546,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 protocolVersion = app?.protocolVersion ?: 0,
                 lastActiveEpochMs = appLastActive[appId] ?: 0L,
                 openStreams = streams.values.count { it.appId == appId },
+                approved = isApplicationApproved(appId),
                 revoked = synchronized(revokedApps) { revokedApps.contains(appId) },
             )
         }
@@ -524,6 +558,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         streams.values.any { it.contactId == contactId }
 
     suspend fun openStream(appId: String, contactId: String, streamName: String): Int {
+        if (!isApplicationApproved(appId)) throw IOException("app access is not approved")
         val contact = contacts.get(contactId) ?: throw IOException("unknown contact")
         if (contact.blocked) throw IOException("contact is blocked")
         if (!contact.approved) throw IOException("contact has not approved the connection")
@@ -611,8 +646,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             log("stream: rejected ${connection.contactId}/$appId (too many streams)")
             return false
         }
-        val app = callbacks[appId] ?: run {
-            log("stream: rejected ${connection.contactId}/$appId (not registered)")
+        val app = callbacks[appId]?.takeIf { isApplicationApproved(appId) } ?: run {
+            log("stream: rejected ${connection.contactId}/$appId (not approved)")
             return false
         }
         val globalId = nextStreamId.getAndIncrement()
@@ -775,6 +810,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     companion object {
         const val STATE_REGISTERED = 0
         const val STATE_UNAVAILABLE = 1
+        const val STATE_PENDING = 2
 
         const val STREAM_UNKNOWN = -1
         const val STREAM_CLOSED = -2
@@ -784,6 +820,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val PENDING_REQUEST_TTL_MS = 24L * 60 * 60 * 1000
         private const val KEY_DISCOVERABLE = "discoverable"
         private const val KEY_REVOKED_APPS = "revokedApps"
+        private const val KEY_APPROVED_APPS = "approvedApps"
 
         @Volatile
         private var instance: MithaqEngine? = null
