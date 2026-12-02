@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
@@ -98,6 +99,7 @@ class MainActivity : ComponentActivity() {
 
 private enum class Tab(val label: String) {
     CONTACTS("Contacts"),
+    APPS("Apps"),
     SETTINGS("Settings"),
 }
 
@@ -170,7 +172,7 @@ private fun MithaqApp(engine: MithaqEngine) {
             TopAppBar(
                 title = {
                     Text(
-                        if (tab == Tab.CONTACTS) "Mithaq" else "Settings",
+                        if (tab == Tab.CONTACTS) "Mithaq" else tab.label,
                         fontWeight = FontWeight.SemiBold,
                     )
                 },
@@ -186,6 +188,12 @@ private fun MithaqApp(engine: MithaqEngine) {
                     onClick = { tab = Tab.CONTACTS },
                     icon = { Icon(Icons.Filled.Person, contentDescription = null) },
                     label = { Text("Contacts") },
+                )
+                NavigationBarItem(
+                    selected = tab == Tab.APPS,
+                    onClick = { tab = Tab.APPS },
+                    icon = { Icon(Icons.Filled.List, contentDescription = null) },
+                    label = { Text("Apps") },
                 )
                 NavigationBarItem(
                     selected = tab == Tab.SETTINGS,
@@ -213,6 +221,13 @@ private fun MithaqApp(engine: MithaqEngine) {
                 modifier = Modifier.fillMaxSize().padding(padding),
                 onAdd = { showAdd = true },
                 onOpen = { selectedId = it },
+            )
+        } else if (tab == Tab.APPS) {
+            AppsScreen(
+                state = state,
+                engine = engine,
+                modifier = Modifier.fillMaxSize().padding(padding),
+                onNotify = ::notify,
             )
         } else {
             SettingsScreen(
@@ -548,6 +563,96 @@ private fun SettingsScreen(
                 textAlign = TextAlign.Center,
             )
         }
+    }
+}
+
+@Composable
+private fun AppsScreen(
+    state: EngineSnapshot,
+    engine: MithaqEngine,
+    modifier: Modifier,
+    onNotify: (String) -> Unit,
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            Text(
+                "Apps allowed to use Mithaq for contacts and connections.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+        if (state.apps.isEmpty()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ),
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(24.dp)) {
+                        Text("No apps yet", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "When an app connects to Mithaq, it appears here.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+        items(state.apps, key = { it.appId }) { app ->
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Avatar(appLabel(app.appId))
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            appLabel(app.appId),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            if (app.revoked) "Access revoked"
+                            else "Last active ${formatTime(app.lastActiveEpochMs)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (app.revoked) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (!app.revoked && app.openStreams > 0) {
+                            Text(
+                                "${app.openStreams} open connection${if (app.openStreams == 1) "" else "s"}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    if (app.revoked) {
+                        TextButton(onClick = {
+                            engine.allowApplication(app.appId)
+                            onNotify("${appLabel(app.appId)} allowed")
+                        }) { Text("Allow") }
+                    } else {
+                        TextButton(onClick = {
+                            engine.revokeApplication(app.appId)
+                            onNotify("${appLabel(app.appId)} access revoked")
+                        }) { Text("Revoke") }
+                    }
+                }
+            }
+        }
+        item { Spacer(Modifier.height(24.dp)) }
     }
 }
 

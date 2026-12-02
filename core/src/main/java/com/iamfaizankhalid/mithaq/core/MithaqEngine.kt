@@ -52,6 +52,14 @@ data class ContactView(
     val lastConnectedAtEpochMs: Long,
 )
 
+data class AppView(
+    val appId: String,
+    val protocolVersion: Int,
+    val lastActiveEpochMs: Long,
+    val openStreams: Int,
+    val revoked: Boolean,
+)
+
 data class EngineSnapshot(
     val contactId: String,
     val displayName: String,
@@ -61,6 +69,7 @@ data class EngineSnapshot(
     val discovered: List<DiscoveredPeer>,
     val nearbyVisible: Boolean,
     val registeredApps: List<String>,
+    val apps: List<AppView>,
     val sessions: List<String>,
     val log: List<String>,
 )
@@ -104,6 +113,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     )
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
+    private val appLastActive = ConcurrentHashMap<String, Long>()
+    private val revokedApps: MutableSet<String> =
+        java.util.Collections.synchronizedSet(
+            prefs.getStringSet(KEY_REVOKED_APPS, emptySet())!!.toMutableSet(),
+        )
     private val streams = ConcurrentHashMap<Int, StreamHandle>()
     private val streamsByRemote = ConcurrentHashMap<RemoteStreamKey, StreamHandle>()
     private val nextStreamId = AtomicInteger(1)
@@ -342,7 +356,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         callback: MithaqAppCallback,
     ) {
         require(appId.isNotBlank()) { "appId must not be blank" }
+        if (revokedApps.contains(appId)) {
+            log("app: denied revoked $appId")
+            callback.onServiceState(STATE_UNAVAILABLE)
+            return
+        }
         callbacks[appId] = RegisteredApp(appId, protocolVersion, discoverable, callback)
+        appLastActive[appId] = System.currentTimeMillis()
         log("app: registered $appId v$protocolVersion")
         callback.onServiceState(STATE_REGISTERED)
         connections.broadcastAvailability()
@@ -357,6 +377,53 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     fun registeredAppIds(): List<String> = callbacks.keys.sorted()
+
+    fun revokeApplication(appId: String) {
+        revokedApps.add(appId)
+        persistRevokedApps()
+        callbacks.remove(appId)
+        appLastActive[appId] = System.currentTimeMillis()
+        closeStreamsFor(appId, "access revoked")
+        log("app: revoked $appId")
+        connections.broadcastAvailability()
+        refresh()
+    }
+
+    fun allowApplication(appId: String) {
+        revokedApps.remove(appId)
+        persistRevokedApps()
+        log("app: allowed $appId")
+        refresh()
+    }
+
+    private fun persistRevokedApps() {
+        prefs.edit().putStringSet(KEY_REVOKED_APPS, synchronized(revokedApps) { revokedApps.toSet() }).apply()
+    }
+
+    private fun closeStreamsFor(appId: String, reason: String) {
+        streams.values.filter { it.appId == appId }.forEach { handle ->
+            streams.remove(handle.globalId)
+            streamsByRemote.remove(RemoteStreamKey(handle.connection, handle.remoteStreamId))
+            handle.connection.closeRemoteStream(handle.remoteStreamId)
+            handle.buffer.close(reason)
+            callbacks[handle.appId]?.callback?.onStreamClosed(handle.globalId, reason)
+        }
+    }
+
+    private fun appViews(): List<AppView> {
+        val ids = (callbacks.keys + synchronized(revokedApps) { revokedApps.toSet() } + appLastActive.keys)
+            .toSortedSet()
+        return ids.map { appId ->
+            val app = callbacks[appId]
+            AppView(
+                appId = appId,
+                protocolVersion = app?.protocolVersion ?: 0,
+                lastActiveEpochMs = appLastActive[appId] ?: 0L,
+                openStreams = streams.values.count { it.appId == appId },
+                revoked = synchronized(revokedApps) { revokedApps.contains(appId) },
+            )
+        }
+    }
 
     // ---- Virtual streams -------------------------------------------------------
 
@@ -402,6 +469,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
+    private fun touchApp(appId: String) {
+        appLastActive[appId] = System.currentTimeMillis()
+    }
+
     private fun registerOutgoing(
         connection: PeerConnection,
         remoteId: Int,
@@ -422,6 +493,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         )
         streams[globalId] = handle
         streamsByRemote[RemoteStreamKey(connection, remoteId)] = handle
+        touchApp(appId)
         return globalId
     }
 
@@ -450,6 +522,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         )
         streams[globalId] = handle
         streamsByRemote[RemoteStreamKey(connection, remoteStreamId)] = handle
+        touchApp(appId)
         log("stream: incoming #$globalId ${connection.contactId}/$appId/$streamName")
         app.callback.onIncomingStream(globalId, appId, connection.contactId, streamName)
         return true
@@ -531,6 +604,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             discovered = discovery.known(),
             nearbyVisible = discoverable,
             registeredApps = apps,
+            apps = appViews(),
             sessions = connections.allSessions().map { it.contactId },
             log = synchronized(logLock) { logLines.toList() },
         )
@@ -545,6 +619,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         discovered = emptyList(),
         nearbyVisible = true,
         registeredApps = emptyList(),
+        apps = emptyList(),
         sessions = emptyList(),
         log = emptyList(),
     )
@@ -558,6 +633,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         const val MAX_CHUNK = 128 * 1024
         private const val NEARBY_TTL_MS = 20_000L
         private const val KEY_DISCOVERABLE = "discoverable"
+        private const val KEY_REVOKED_APPS = "revokedApps"
 
         @Volatile
         private var instance: MithaqEngine? = null
