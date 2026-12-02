@@ -79,6 +79,7 @@ import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.core.session.Reachability
+import com.iamfaizankhalid.mithaq.ui.BrandMark
 import com.iamfaizankhalid.mithaq.ui.MithaqTheme
 import com.iamfaizankhalid.mithaq.ui.QrCodeImage
 import com.iamfaizankhalid.mithaq.ui.QrGlyph
@@ -173,10 +174,16 @@ private fun MithaqApp(engine: MithaqEngine) {
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        if (tab == Tab.CONTACTS) "Mithaq" else tab.label,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (tab == Tab.CONTACTS) {
+                            BrandMark(size = 28.dp)
+                            Spacer(Modifier.width(10.dp))
+                        }
+                        Text(
+                            if (tab == Tab.CONTACTS) "Mithaq" else tab.label,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 },
                 actions = {
                     IconButton(onClick = {
@@ -565,13 +572,19 @@ private fun SettingsScreen(
         }
 
         item {
-            Text(
-                "Mithaq ${BuildConfig.VERSION_NAME}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                textAlign = TextAlign.Center,
-            )
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                BrandMark(size = 40.dp)
+                Spacer(Modifier.height(8.dp))
+                Text("Mithaq", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Private connections · ${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
