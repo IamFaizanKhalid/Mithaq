@@ -32,6 +32,10 @@ interface IMithaqService {
     int addContact(String inviteCode);
     void removeContact(String contactId);
     void setContactBlocked(String contactId, boolean blocked);
+    /** Allows a pending contact request. */
+    void approveContact(String contactId);
+    /** Denies a pending contact request and keeps the identity blocked. */
+    void denyContact(String contactId);
     String listContacts();
 
     // On-demand discovery. There is no background polling.

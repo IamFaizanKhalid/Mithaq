@@ -9,6 +9,7 @@ import com.iamfaizankhalid.mithaq.core.contacts.Contact
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.contacts.ProfileStore
+import com.iamfaizankhalid.mithaq.core.contacts.RequestNotifier
 import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
@@ -52,6 +54,10 @@ data class ContactView(
     val addedAtEpochMs: Long,
     val lastConnectedAtEpochMs: Long,
     val nearby: Boolean = false,
+    val approved: Boolean = true,
+    val pendingIncoming: Boolean = false,
+    val pendingOutgoing: Boolean = false,
+    val requestedAtEpochMs: Long = 0L,
 )
 
 data class BluetoothPeerView(
@@ -100,6 +106,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     val identity: Identity = Identity.loadOrCreate(appContext)
     val profile = ProfileStore(appContext)
     val contacts = ContactStore(appContext) { refresh() }
+    private val notifier = RequestNotifier(appContext)
     private val prefs = appContext.getSharedPreferences("mithaq", Context.MODE_PRIVATE)
 
     @Volatile
@@ -129,6 +136,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         discoverable = { discoverable },
         scope = scope,
         localApps = ::registeredAppIds,
+        localDisplayName = ::displayName,
         host = this,
         hasActiveStreams = ::hasOpenStreams,
     )
@@ -175,6 +183,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun start() {
         if (started) return
         started = true
+        contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         connections.start()
         log("engine: identity ${identity.contactId}, tcp ${transport.port}")
         refresh()
@@ -234,10 +243,17 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val key = runCatching { Base64.decode(peer.publicKeyBase64, Base64.NO_WRAP) }.getOrNull()
             ?: return "INVALID"
         if (key.size != 32 || ContactId.fromPublicKey(key) != contactId) return "INVALID"
-        val result = contacts.add(contactId, peer.displayName, key, peer.endpoint)
+        val result = contacts.add(
+            contactId,
+            peer.displayName,
+            key,
+            peer.endpoint,
+            approved = false,
+            pendingOutgoing = true,
+        )
         return when (result) {
             is AddContactResult.Added -> {
-                log("contact: added ${result.contact.displayName} from nearby")
+                log("contact: added ${result.contact.displayName} from nearby; request pending")
                 "ADDED"
             }
             is AddContactResult.AlreadyExists -> {
@@ -259,6 +275,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /** One foreground tick of the nearby list: announce, expire, repaint. */
     fun nearbyTick() {
+        contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         discovery.prune(NEARBY_TTL_MS)
         refresh()
         scope.launch { discovery.announce() }
@@ -286,7 +303,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (contactId.isNotEmpty()) {
                 refresh()
                 return if (contactId in alreadyKnown) "$name is already a contact"
-                else "Added $name, connecting…"
+                else "Added $name, connection request sent"
             }
             lastError = name
             kotlinx.coroutines.delay(400)
@@ -348,6 +365,24 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
+    /** The user allows a pending contact request. */
+    fun approveContact(contactId: String) {
+        contacts.approve(contactId)
+        notifier.cancel(contactId)
+        connections.sendContactDecision(contactId, approved = true)
+        log("contact: approved $contactId")
+        refresh()
+    }
+
+    /** The user denies a pending contact request. */
+    fun denyContact(contactId: String) {
+        contacts.deny(contactId)
+        notifier.cancel(contactId)
+        connections.sendContactDecision(contactId, approved = false)
+        log("contact: blocked $contactId")
+        refresh()
+    }
+
     fun contactsJson(): String {
         val array = JSONArray()
         val discoveredIds = discovery.known().mapTo(HashSet()) { it.contactId }
@@ -361,6 +396,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     .put("endpoint", (activeEndpoint ?: contact.lastEndpoint)?.label() ?: JSONObject.NULL)
                     .put("nearby", contact.contactId in discoveredIds)
                     .put("blocked", contact.blocked)
+                    .put("approved", contact.approved)
+                    .put("pendingIncoming", contact.pendingIncoming)
+                    .put("pendingOutgoing", contact.pendingOutgoing)
+                    .put("requestedAt", contact.requestedAtEpochMs)
                     .put(
                         "apps",
                         JSONArray(remoteApps[contact.contactId] ?: emptyList<String>()),
@@ -485,6 +524,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         streams.values.any { it.contactId == contactId }
 
     suspend fun openStream(appId: String, contactId: String, streamName: String): Int {
+        val contact = contacts.get(contactId) ?: throw IOException("unknown contact")
+        if (contact.blocked) throw IOException("contact is blocked")
+        if (!contact.approved) throw IOException("contact has not approved the connection")
+        if (streams.values.count { it.contactId == contactId } >= MAX_STREAMS_PER_CONTACT) {
+            throw IOException("too many open streams")
+        }
         val connection = connections.ensureConnection(contactId)
         val remoteId = connection.openRemoteStream(appId, streamName)
         return registerOutgoing(connection, remoteId, appId, contactId, streamName)
@@ -562,6 +607,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         appId: String,
         streamName: String,
     ): Boolean {
+        if (streams.values.count { it.connection === connection } >= MAX_STREAMS_PER_CONTACT) {
+            log("stream: rejected ${connection.contactId}/$appId (too many streams)")
+            return false
+        }
         val app = callbacks[appId] ?: run {
             log("stream: rejected ${connection.contactId}/$appId (not registered)")
             return false
@@ -604,6 +653,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     override fun onAvailability(contactId: String, apps: List<String>) {
         remoteApps[contactId] = apps
+        refresh()
+    }
+
+    override fun onContactRequested(contactId: String, displayName: String) {
+        notifier.notifyRequest(contactId, displayName)
+        log("contact: request from $displayName")
+        refresh()
+    }
+
+    override fun onContactDecision(contactId: String, approved: Boolean) {
+        notifier.cancel(contactId)
+        log("contact: ${if (approved) "allowed" else "denied"} $contactId")
         refresh()
     }
 
@@ -659,6 +720,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     addedAtEpochMs = contact.addedAtEpochMs,
                     lastConnectedAtEpochMs = contact.lastConnectedAtEpochMs,
                     nearby = contact.contactId in discoveredIds,
+                    approved = contact.approved,
+                    pendingIncoming = contact.pendingIncoming,
+                    pendingOutgoing = contact.pendingOutgoing,
+                    requestedAtEpochMs = contact.requestedAtEpochMs,
                 )
             },
             discovered = discovery.known(),
@@ -714,7 +779,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         const val STREAM_UNKNOWN = -1
         const val STREAM_CLOSED = -2
         const val MAX_CHUNK = 128 * 1024
+        private const val MAX_STREAMS_PER_CONTACT = 64
         private const val NEARBY_TTL_MS = 20_000L
+        private const val PENDING_REQUEST_TTL_MS = 24L * 60 * 60 * 1000
         private const val KEY_DISCOVERABLE = "discoverable"
         private const val KEY_REVOKED_APPS = "revokedApps"
 

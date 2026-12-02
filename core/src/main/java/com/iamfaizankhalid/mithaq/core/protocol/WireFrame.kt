@@ -17,6 +17,9 @@ object FrameType {
     const val CLOSE = 6
     const val AVAILABILITY = 7
     const val ERROR = 8
+    const val CONTACT_REQUEST = 9
+    const val CONTACT_RESPONSE = 10
+    const val CONTACT_CHALLENGE = 11
 }
 
 data class WireFrame(

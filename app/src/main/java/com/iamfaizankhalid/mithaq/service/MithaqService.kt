@@ -120,6 +120,14 @@ class MithaqService : Service() {
             engine.setBlocked(contactId.orEmpty(), blocked)
         }
 
+        override fun approveContact(contactId: String?) {
+            engine.approveContact(contactId.orEmpty())
+        }
+
+        override fun denyContact(contactId: String?) {
+            engine.denyContact(contactId.orEmpty())
+        }
+
         override fun listContacts(): String = engine.contactsJson()
 
         override fun scan(timeoutMs: Long) {

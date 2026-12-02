@@ -12,6 +12,8 @@ import com.iamfaizankhalid.mithaq.core.noise.Noise
 import com.iamfaizankhalid.mithaq.core.noise.HandshakeRejected
 import com.iamfaizankhalid.mithaq.core.noise.ReplayGuard
 import com.iamfaizankhalid.mithaq.core.protocol.EncryptedFrameCodec
+import com.iamfaizankhalid.mithaq.core.security.ProofOfWork
+import com.iamfaizankhalid.mithaq.core.security.RequestGuard
 import com.iamfaizankhalid.mithaq.core.transport.BleChannel
 import com.iamfaizankhalid.mithaq.core.transport.BlePeer
 import com.iamfaizankhalid.mithaq.core.transport.BleTransport
@@ -30,6 +32,9 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONObject
 
 object Reachability {
     const val UNKNOWN = 0
@@ -53,6 +58,7 @@ class ConnectionManager(
     private val discoverable: () -> Boolean,
     private val scope: CoroutineScope,
     private val localApps: () -> List<String>,
+    private val localDisplayName: () -> String,
     private val host: PeerConnectionHost,
     private val hasActiveStreams: (String) -> Boolean = { false },
 ) : PeerConnectionHost {
@@ -63,6 +69,9 @@ class ConnectionManager(
     private val upgrades: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val sessionsLock = Any()
     private val replayGuard = ReplayGuard()
+    private val requestGuard = RequestGuard()
+    private val inboundPermits = Semaphore(MAX_INBOUND_HANDSHAKES)
+    private val inboundPerHost = ConcurrentHashMap<String, AtomicInteger>()
 
     fun start() {
         transport.start { channel -> handleInbound(channel) }
@@ -104,7 +113,7 @@ class ConnectionManager(
         }
         setReachability(contactId, Reachability.CONNECTING)
         scope.launch {
-            runCatching { ensureConnection(contactId) }
+            runCatching { ensureConnection(contactId, allowUnapproved = true) }
                 .onFailure {
                     setReachability(contactId, Reachability.UNREACHABLE)
                     host.onLog("reachability: $contactId failed: ${it.message}")
@@ -115,13 +124,22 @@ class ConnectionManager(
 
     fun broadcastAvailability() {
         val apps = localApps()
-        sessions.values.forEach { it.sendAvailability(apps) }
+        sessions.values
+            .filter { contacts.get(it.contactId)?.approved == true }
+            .forEach { it.sendAvailability(apps) }
     }
 
-    suspend fun ensureConnection(contactId: String): PeerConnection {
+    suspend fun ensureConnection(
+        contactId: String,
+        allowUnapproved: Boolean = false,
+        ignoreBlocked: Boolean = false,
+    ): PeerConnection {
         val contact = contacts.get(contactId)
             ?: throw IOException("unknown contact")
-        if (contact.blocked) throw IOException("contact is blocked")
+        if (contact.blocked && !ignoreBlocked) throw IOException("contact is blocked")
+        if (!contact.approved && !allowUnapproved) {
+            throw IOException("contact has not approved the connection")
+        }
         sessions[contactId]?.takeIf { it.isAlive() }?.let { return it }
         val deferred = synchronized(sessionsLock) {
             connecting[contactId] ?: scope.async { connect(contact) }.also {
@@ -205,6 +223,7 @@ class ConnectionManager(
                 initiatedLocally = true,
                 endpoint = endpoint,
                 transport = PeerTransport.WI_FI,
+                remotePublicKey = result.remoteStatic,
                 channel = channel,
                 codec = EncryptedFrameCodec(result.channel),
                 handshakeHash = result.handshakeHash,
@@ -248,13 +267,21 @@ class ConnectionManager(
                     initiatedLocally = true,
                     endpoint = Endpoint(peer.mac, peer.psm),
                     transport = PeerTransport.BLUETOOTH,
+                    remotePublicKey = result.remoteStatic,
                     channel = channel,
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
                     host = this@ConnectionManager,
                 )
                 if (contacts.get(card.contactId) == null) {
-                    contacts.add(card.contactId, card.displayName, card.publicKey, Endpoint(peer.mac, peer.psm))
+                    contacts.add(
+                        card.contactId,
+                        card.displayName,
+                        card.publicKey,
+                        Endpoint(peer.mac, peer.psm),
+                        approved = false,
+                        pendingOutgoing = true,
+                    )
                 }
                 adopt(session)
                 card.contactId
@@ -303,6 +330,7 @@ class ConnectionManager(
                     initiatedLocally = true,
                     endpoint = Endpoint(peer.mac, peer.psm),
                     transport = PeerTransport.BLUETOOTH,
+                    remotePublicKey = result.remoteStatic,
                     channel = channel,
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
@@ -315,6 +343,10 @@ class ConnectionManager(
         }
 
     private fun handleInboundBle(channel: BleChannel) {
+        if (!inboundPermits.tryAcquire()) {
+            runCatching { channel.close() }
+            return
+        }
         scope.launch(Dispatchers.IO) {
             var completed = false
             scope.launch {
@@ -331,7 +363,7 @@ class ConnectionManager(
                 require(type == 1) { "not a Mithaq initiator ($type)" }
                 val card = readCard(channel)
                 val existing = contacts.get(card.contactId)
-                if (existing?.blocked == true) {
+                if (existing?.blocked == true && !existing.pendingIncoming) {
                     host.onLog("bluetooth: blocked initiator ${card.contactId}")
                     channel.close()
                     return@launch
@@ -358,7 +390,6 @@ class ConnectionManager(
                     channel.close()
                     return@launch
                 }
-                var revealedKey: ByteArray? = null
                 val result = Noise.respond(
                     local = identity,
                     initiatorContactId = initiatorId,
@@ -366,43 +397,38 @@ class ConnectionManager(
                     input = channel.input,
                     output = channel.output,
                     acceptRemote = { remoteKey ->
-                        val matchesId = ContactId.fromPublicKey(remoteKey) == initiatorId
-                        val matchesCard = remoteKey.contentEquals(card.publicKey)
-                        if (matchesId && matchesCard) revealedKey = remoteKey.copyOf()
-                        matchesId && matchesCard
+                        ContactId.fromPublicKey(remoteKey) == initiatorId &&
+                            remoteKey.contentEquals(card.publicKey)
                     },
                 )
                 channel.setReadTimeout(0)
-                if (existing == null) {
-                    val key = revealedKey ?: run {
-                        host.onLog("bluetooth: initiator key was not revealed")
-                        channel.close()
-                        return@launch
-                    }
-                    contacts.add(
-                        initiatorId,
-                        card.displayName,
-                        key,
-                        Endpoint(channel.remoteEndpoint.host, channel.psm),
-                    )
-                    host.onLog("bluetooth: paired ${card.displayName} ($initiatorId)")
-                }
                 val session = PeerConnection(
                     contactId = initiatorId,
                     initiatedLocally = false,
                     endpoint = channel.remoteEndpoint,
                     transport = PeerTransport.BLUETOOTH,
+                    remotePublicKey = result.remoteStatic,
                     channel = channel,
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
                     host = this@ConnectionManager,
                 )
                 adopt(session)
+                if (existing == null) {
+                    scope.launch {
+                        delay(CONTACT_REQUEST_TIMEOUT_MS)
+                        if (contacts.get(initiatorId) == null) {
+                            session.close("no contact request")
+                        }
+                    }
+                }
                 completed = true
             } catch (error: Exception) {
                 completed = true
                 host.onLog("bluetooth: inbound failed: ${error.message}")
                 runCatching { channel.close() }
+            } finally {
+                inboundPermits.release()
             }
         }
     }
@@ -457,46 +483,33 @@ class ConnectionManager(
     private fun isBluetooth(host: String): Boolean = MAC.matches(host)
 
     private fun handleInbound(channel: DuplexChannel) {
+        val remoteHost = channel.remoteEndpoint.host
+        val perHost = inboundPerHost.computeIfAbsent(remoteHost) { AtomicInteger() }
+        if (perHost.incrementAndGet() > MAX_INBOUND_PER_HOST || !inboundPermits.tryAcquire()) {
+            perHost.decrementAndGet()
+            if (perHost.get() <= 0) inboundPerHost.remove(remoteHost, perHost)
+            runCatching { channel.close() }
+            return
+        }
         scope.launch(Dispatchers.IO) {
             try {
                 channel.setReadTimeout(10_000)
                 val initiatorBytes = readFully(channel.input, ContactId.BYTE_LENGTH)
                 val initiatorId = Base32.encode(initiatorBytes)
-                var contact = contacts.get(initiatorId)
-                if (contact?.blocked == true) {
+                val contact = contacts.get(initiatorId)
+                if (contact?.blocked == true && !contact.pendingIncoming) {
                     host.onLog("inbound: blocked initiator $initiatorId")
                     channel.close()
                     return@launch
                 }
-                // An unknown peer is accepted only if it announced itself on
-                // this LAN within the nearby window and we are visible. The
-                // Noise handshake still proves possession of the static key.
-                val nearby = if (contact == null) {
-                    if (discoverable()) {
-                        discovery.known().firstOrNull { it.contactId == initiatorId }
-                            ?: if (discovery.sawRecently(initiatorId)) {
-                                DiscoveredPeer(
-                                    contactId = initiatorId,
-                                    displayName = "Mithaq ${initiatorId.takeLast(4)}",
-                                    endpoint = Endpoint(channel.remoteEndpoint.host, 0),
-                                    lastSeenEpochMs = System.currentTimeMillis(),
-                                    publicKeyBase64 = "",
-                                )
-                            } else {
-                                null
-                            }
-                    } else {
-                        null
-                    }
-                } else {
-                    null
-                }
-                if (contact == null && nearby == null) {
-                    host.onLog("inbound: unknown initiator $initiatorId")
+                // Unknown peers are accepted only while we are visible. The
+                // Noise handshake proves the static key; the contact request
+                // itself still needs a proof of work and user approval.
+                if (contact == null && !discoverable()) {
+                    host.onLog("inbound: unknown initiator $initiatorId (hidden)")
                     channel.close()
                     return@launch
                 }
-                var revealedKey: ByteArray? = null
                 when (replayGuard.admit(initiatorId)) {
                     ReplayGuard.Decision.RATE_LIMITED -> {
                         host.onLog("inbound: rate limited $initiatorId")
@@ -512,11 +525,8 @@ class ConnectionManager(
                     input = channel.input,
                     output = channel.output,
                     acceptRemote = { remoteKey ->
-                        val keyMatchesId = ContactId.fromPublicKey(remoteKey) == initiatorId
-                        val keyMatchesContact = contact == null ||
-                            remoteKey.contentEquals(contact!!.publicKey)
-                        if (keyMatchesId && keyMatchesContact) revealedKey = remoteKey.copyOf()
-                        keyMatchesId && keyMatchesContact
+                        ContactId.fromPublicKey(remoteKey) == initiatorId &&
+                            (contact == null || remoteKey.contentEquals(contact.publicKey))
                     },
                     admitsFirstMessage = { msg1 ->
                         when (val decision = replayGuard.record(msg1)) {
@@ -528,31 +538,26 @@ class ConnectionManager(
                     },
                 )
                 channel.setReadTimeout(0)
-                if (contact == null && nearby != null) {
-                    val key = revealedKey ?: run {
-                        host.onLog("inbound: peer did not reveal a key")
-                        channel.close()
-                        return@launch
-                    }
-                    contacts.add(
-                        initiatorId,
-                        nearby.displayName,
-                        key,
-                        nearby.endpoint.takeIf { it.port > 0 },
-                    )
-                    host.onLog("inbound: paired nearby ${nearby.displayName} ($initiatorId)")
-                }
                 val session = PeerConnection(
                     contactId = initiatorId,
                     initiatedLocally = false,
                     endpoint = channel.remoteEndpoint,
                     transport = PeerTransport.WI_FI,
+                    remotePublicKey = result.remoteStatic,
                     channel = channel,
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
                     host = this@ConnectionManager,
                 )
                 adopt(session)
+                if (contact == null) {
+                    scope.launch {
+                        delay(CONTACT_REQUEST_TIMEOUT_MS)
+                        if (contacts.get(initiatorId) == null) {
+                            session.close("no contact request")
+                        }
+                    }
+                }
             } catch (_: SocketTimeoutException) {
                 runCatching { channel.close() }
             } catch (error: HandshakeRejected) {
@@ -561,6 +566,9 @@ class ConnectionManager(
             } catch (error: Exception) {
                 host.onLog("inbound: handshake failed: ${error.message}")
                 runCatching { channel.close() }
+            } finally {
+                inboundPermits.release()
+                if (perHost.decrementAndGet() <= 0) inboundPerHost.remove(remoteHost, perHost)
             }
         }
     }
@@ -591,16 +599,25 @@ class ConnectionManager(
             }
         }
         if (chosen === session) {
-            contacts.markConnected(session.contactId)
+            val contact = contacts.get(session.contactId)
+            val approved = contact?.approved == true && !contact.blocked
+            if (approved) contacts.markConnected(session.contactId)
             session.sendHello()
-            session.sendAvailability(localApps())
+            if (approved) session.sendAvailability(localApps())
             session.start()
+            if (contact != null && !contact.approved && contact.pendingOutgoing) {
+                session.sendContactRequest(localDisplayName(), null)
+            } else if (approved) {
+                // If the peer approved us while we were offline, this lets its
+                // pending request complete on the next connection.
+                session.sendContactResponse(approved = true, pending = false)
+            }
             host.onLog(
                 "session: connected to ${session.contactId} over " +
                     "${session.transport.label} (${session.remoteApps.size} apps)",
             )
             setReachability(session.contactId, Reachability.REACHABLE)
-            maybeUpgrade(session)
+            if (approved) maybeUpgrade(session)
         }
         return chosen
     }
@@ -673,7 +690,14 @@ class ConnectionManager(
         remoteStreamId: Int,
         appId: String,
         streamName: String,
-    ): Boolean = host.onIncomingStream(connection, remoteStreamId, appId, streamName)
+    ): Boolean {
+        val contact = contacts.get(connection.contactId)
+        if (contact == null || !contact.approved || contact.blocked) {
+            host.onLog("stream: rejected ${connection.contactId}/$appId (not approved)")
+            return false
+        }
+        return host.onIncomingStream(connection, remoteStreamId, appId, streamName)
+    }
 
     override fun onStreamData(connection: PeerConnection, remoteStreamId: Int, data: ByteArray) =
         host.onStreamData(connection, remoteStreamId, data)
@@ -681,8 +705,222 @@ class ConnectionManager(
     override fun onStreamClosed(connection: PeerConnection, remoteStreamId: Int, reason: String?) =
         host.onStreamClosed(connection, remoteStreamId, reason)
 
-    override fun onAvailability(contactId: String, apps: List<String>) =
+    override fun onAvailability(contactId: String, apps: List<String>) {
+        val contact = contacts.get(contactId)
+        if (contact == null || !contact.approved || contact.blocked) return
         host.onAvailability(contactId, apps)
+    }
+
+    override fun onContactChallenge(connection: PeerConnection, payload: ByteArray) {
+        val contact = contacts.get(connection.contactId)
+        if (contact == null || contact.approved || !contact.pendingOutgoing) return
+        val now = System.currentTimeMillis()
+        if (now - connection.lastChallengeSolvedAtEpochMs < CHALLENGE_COOLDOWN_MS) return
+        connection.lastChallengeSolvedAtEpochMs = now
+        if (payload.size < 1 + ProofOfWork.NONCE_SIZE) {
+            connection.close("malformed challenge")
+            return
+        }
+        val difficulty = payload[0].toInt() and 0xff
+        if (difficulty !in 1..ProofOfWork.MAX_DIFFICULTY) {
+            connection.close("unsupported challenge")
+            return
+        }
+        val nonce = payload.copyOfRange(1, payload.size)
+        val counter = ProofOfWork.solve(nonce, difficulty)
+        if (counter == null) {
+            connection.close("could not solve challenge")
+            return
+        }
+        connection.sendContactRequest(localDisplayName(), counter)
+        host.onLog("contact: solved proof for ${connection.contactId}")
+    }
+
+    override fun onContactRequest(connection: PeerConnection, payload: ByteArray) {
+        if (payload.size > MAX_REQUEST_BYTES) {
+            connection.close("request too large")
+            return
+        }
+        val json = runCatching { JSONObject(payload.toString(Charsets.UTF_8)) }.getOrNull()
+        if (json == null) {
+            connection.close("malformed request")
+            return
+        }
+        val name = json.optString("name").trim().take(64).ifBlank { "Mithaq peer" }
+        val counter = if (json.has("counter")) json.optLong("counter") else null
+        // The proof-of-work answer is a second request on the same connection,
+        // so the per-connection cooldown applies only to fresh requests.
+        if (counter == null) {
+            val now = System.currentTimeMillis()
+            if (now - connection.lastContactRequestAtEpochMs < REQUEST_COOLDOWN_MS) return
+            connection.lastContactRequestAtEpochMs = now
+        }
+        val contactId = connection.contactId
+        val existing = contacts.get(contactId)
+
+        if (existing?.pendingIncoming == true) {
+            connection.sendContactResponse(approved = false, pending = true)
+            host.onLog("contact: ${existing.displayName} is already waiting for approval")
+            scheduleClose(connection, "request pending approval")
+            return
+        }
+        if (existing?.blocked == true) {
+            connection.sendContactResponse(approved = false, pending = false)
+            host.onLog("contact: denied blocked request from $contactId")
+            scheduleClose(connection, "request blocked")
+            return
+        }
+        if (existing?.approved == true) {
+            connection.sendContactResponse(approved = true, pending = false)
+            host.onLog("contact: ${existing.displayName} is already approved")
+            return
+        }
+
+        val pending = pendingIncomingCount()
+        if (existing == null) {
+            if (counter == null) {
+                when (val decision = requestGuard.admit(contactId, connection.endpoint.host, pending)) {
+                    RequestGuard.Decision.ACCEPT -> {
+                        val nonce = ProofOfWork.newNonce()
+                        connection.challengeNonce = nonce
+                        connection.challengeDifficulty = ProofOfWork.DEFAULT_DIFFICULTY
+                        connection.challengeIssuedAtEpochMs = System.currentTimeMillis()
+                        connection.sendContactChallenge(nonce, ProofOfWork.DEFAULT_DIFFICULTY)
+                        host.onLog("contact: challenge issued to $contactId")
+                    }
+                    else -> {
+                        host.onLog("contact: request from $contactId rejected ($decision)")
+                        connection.close("request refused")
+                    }
+                }
+                return
+            }
+            val nonce = connection.challengeNonce
+            val difficulty = connection.challengeDifficulty
+            val issued = connection.challengeIssuedAtEpochMs
+            if (nonce == null || issued <= 0L ||
+                System.currentTimeMillis() - issued > CONTACT_CHALLENGE_TIMEOUT_MS ||
+                !ProofOfWork.verify(nonce, difficulty, counter)
+            ) {
+                host.onLog("contact: invalid proof from $contactId")
+                connection.close("invalid proof")
+                return
+            }
+            connection.challengeNonce = null
+            connection.challengeIssuedAtEpochMs = 0L
+        } else {
+            when (val decision = requestGuard.admit(contactId, connection.endpoint.host, pending)) {
+                RequestGuard.Decision.ACCEPT -> Unit
+                else -> {
+                    host.onLog("contact: request from $contactId rejected ($decision)")
+                    connection.close("request refused")
+                    return
+                }
+            }
+        }
+
+        if (pendingIncomingCount() >= requestGuard.pendingLimit()) {
+            host.onLog("contact: pending request queue is full; dropped $contactId")
+            connection.close("request queue full")
+            return
+        }
+        val added = contacts.addPendingIncoming(
+            contactId = contactId,
+            displayName = name,
+            publicKey = connection.remotePublicKey,
+            endpoint = connection.endpoint,
+            transport = connection.transport.label,
+        )
+        if (added == null) {
+            host.onLog("contact: could not store request from $contactId")
+            connection.close("invalid request")
+            return
+        }
+        if (added.approved) {
+            connection.sendContactResponse(approved = true, pending = false)
+            return
+        }
+        host.onContactRequested(added.contactId, added.displayName)
+        connection.sendContactResponse(approved = false, pending = true)
+        host.onLog("contact: request from ${added.displayName} awaiting approval")
+        scheduleClose(connection, "request pending approval")
+    }
+
+    override fun onContactResponse(connection: PeerConnection, payload: ByteArray) {
+        if (payload.size > MAX_REQUEST_BYTES) return
+        val json = runCatching { JSONObject(payload.toString(Charsets.UTF_8)) }.getOrNull() ?: return
+        val approved = json.optBoolean("approved", false)
+        val pending = json.optBoolean("pending", false)
+        val contact = contacts.get(connection.contactId) ?: return
+        when {
+            pending -> {
+                contacts.markPendingOutgoing(connection.contactId)
+                host.onLog("contact: ${contact.displayName} has not answered the request yet")
+            }
+            approved -> {
+                if (contact.blocked) return
+                if (contact.approved) return
+                contacts.approve(connection.contactId)
+                contacts.markConnected(connection.contactId)
+                host.onContactDecision(connection.contactId, true)
+                host.onLog("contact: ${contact.displayName} allowed the connection")
+                connection.sendAvailability(localApps())
+            }
+            else -> {
+                contacts.deny(connection.contactId)
+                host.onContactDecision(connection.contactId, false)
+                host.onLog("contact: ${contact.displayName} denied the connection")
+                scheduleClose(connection, "request denied")
+            }
+        }
+    }
+
+    /** Called when the user allows or blocks a pending request. */
+    fun sendContactDecision(contactId: String, approved: Boolean) {
+        scope.launch(Dispatchers.IO) {
+            val session = sessions[contactId]?.takeIf { it.isAlive() }
+            if (session != null) {
+                session.sendContactResponse(approved, pending = false)
+                if (approved) {
+                    contacts.markConnected(contactId)
+                    session.sendAvailability(localApps())
+                } else {
+                    scheduleClose(session, "request denied")
+                }
+                return@launch
+            }
+            if (approved) {
+                runCatching { ensureConnection(contactId) }
+                    .onSuccess { it.sendContactResponse(true, pending = false) }
+                    .onFailure {
+                        host.onLog("contact: approval stored; $contactId is offline: ${it.message}")
+                    }
+            } else {
+                // Tell the requester even though the contact is now blocked.
+                runCatching {
+                    ensureConnection(contactId, allowUnapproved = true, ignoreBlocked = true)
+                }.onSuccess {
+                    it.sendContactResponse(false, pending = false)
+                    scheduleClose(it, "request denied")
+                }.onFailure {
+                    host.onLog("contact: could not deliver denial to $contactId: ${it.message}")
+                }
+            }
+        }
+    }
+
+    private fun pendingIncomingCount(): Int = contacts.all().count { it.pendingIncoming }
+
+    private fun scheduleClose(connection: PeerConnection, reason: String) {
+        scope.launch {
+            delay(300)
+            // The user may have approved the request in the meantime; keep the
+            // session instead of closing a connection that is now allowed.
+            if (contacts.get(connection.contactId)?.approved != true) {
+                connection.close(reason)
+            }
+        }
+    }
 
     override fun onConnectionClosed(connection: PeerConnection, reason: String) {
         synchronized(sessionsLock) {
@@ -713,5 +951,12 @@ class ConnectionManager(
     companion object {
         private val MAC = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
         private val BT_MAGIC = "MTHQ-BT1".toByteArray(Charsets.US_ASCII)
+        private const val MAX_INBOUND_HANDSHAKES = 6
+        private const val MAX_INBOUND_PER_HOST = 3
+        private const val CONTACT_REQUEST_TIMEOUT_MS = 12_000L
+        private const val CONTACT_CHALLENGE_TIMEOUT_MS = 10_000L
+        private const val CHALLENGE_COOLDOWN_MS = 10_000L
+        private const val REQUEST_COOLDOWN_MS = 1_000L
+        private const val MAX_REQUEST_BYTES = 4 * 1024
     }
 }

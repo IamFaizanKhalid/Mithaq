@@ -43,6 +43,12 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
 - Discovery and opening the app never dial saved contacts. Connections start
   only on an explicit user or app request; a contact that is visible on the
   LAN is shown as "Nearby".
+- Adding someone sends an authenticated connection request. The new contact
+  stays blocked until the recipient taps **Allow**; no app streams,
+  availability, or messages flow before that.
+- Unknown requesters must solve a small SHA-256 proof of work, and requests
+  are rate-limited per identity, per source host, and globally. Pending
+  requests expire after 24 hours.
 - With Wi-Fi and Bluetooth both off there is no radio path; Mithaq never
   routes through a cloud relay.
 

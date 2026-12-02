@@ -20,6 +20,12 @@ data class Contact(
     val lastEndpoint: Endpoint? = null,
     val blocked: Boolean = false,
     val lastConnectedAtEpochMs: Long = 0L,
+    val approved: Boolean = true,
+    val pendingIncoming: Boolean = false,
+    val pendingOutgoing: Boolean = false,
+    val requestEndpoint: Endpoint? = null,
+    val requestTransport: String? = null,
+    val requestedAtEpochMs: Long = 0L,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("contactId", contactId)
@@ -28,17 +34,28 @@ data class Contact(
         .put("addedAt", addedAtEpochMs)
         .put("blocked", blocked)
         .put("lastConnectedAt", lastConnectedAtEpochMs)
+        .put("approved", approved)
+        .put("pendingIncoming", pendingIncoming)
+        .put("pendingOutgoing", pendingOutgoing)
+        .put("requestedAt", requestedAtEpochMs)
         .apply {
             lastEndpoint?.let {
                 put("endpointHost", it.host)
                 put("endpointPort", it.port)
             }
+            requestEndpoint?.let {
+                put("requestHost", it.host)
+                put("requestPort", it.port)
+            }
+            requestTransport?.let { put("requestTransport", it) }
         }
 
     companion object {
         fun fromJson(json: JSONObject): Contact {
             val host = json.optString("endpointHost").takeIf { it.isNotEmpty() }
             val port = json.optInt("endpointPort", 0)
+            val requestHost = json.optString("requestHost").takeIf { it.isNotEmpty() }
+            val requestPort = json.optInt("requestPort", 0)
             return Contact(
                 contactId = json.getString("contactId"),
                 displayName = json.optString("displayName", "").ifEmpty { json.getString("contactId") },
@@ -47,6 +64,16 @@ data class Contact(
                 lastEndpoint = if (host != null && port > 0) Endpoint(host, port) else null,
                 blocked = json.optBoolean("blocked", false),
                 lastConnectedAtEpochMs = json.optLong("lastConnectedAt", 0L),
+                approved = json.optBoolean("approved", true),
+                pendingIncoming = json.optBoolean("pendingIncoming", false),
+                pendingOutgoing = json.optBoolean("pendingOutgoing", false),
+                requestEndpoint = if (requestHost != null && requestPort > 0) {
+                    Endpoint(requestHost, requestPort)
+                } else {
+                    null
+                },
+                requestTransport = json.optString("requestTransport").takeIf { it.isNotEmpty() },
+                requestedAtEpochMs = json.optLong("requestedAt", 0L),
             )
         }
     }
@@ -121,6 +148,119 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         onChange()
     }
 
+    /** Marks an outgoing request as waiting for the peer's decision. */
+    fun markPendingOutgoing(contactId: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            if (existing.approved) return
+            contacts[contactId] = existing.copy(pendingOutgoing = true)
+            persist()
+        }
+        onChange()
+    }
+
+    /**
+     * Stores an authenticated inbound request. The contact stays blocked and
+     * unapproved until the user explicitly allows it.
+     */
+    fun addPendingIncoming(
+        contactId: String,
+        displayName: String,
+        publicKey: ByteArray,
+        endpoint: Endpoint?,
+        transport: String,
+    ): Contact? {
+        if (ContactId.fromPublicKey(publicKey) != contactId) return null
+        val now = System.currentTimeMillis()
+        val result = synchronized(lock) {
+            val existing = contacts[contactId]
+            if (existing != null) {
+                if (!existing.publicKey.contentEquals(publicKey)) return null
+                if (existing.approved) return existing
+                val updated = existing.copy(
+                    displayName = displayName.ifBlank { existing.displayName },
+                    pendingIncoming = true,
+                    blocked = true,
+                    requestEndpoint = endpoint,
+                    requestTransport = transport,
+                    requestedAtEpochMs = now,
+                )
+                contacts[contactId] = updated
+                persist()
+                updated
+            } else {
+                val contact = Contact(
+                    contactId = contactId,
+                    displayName = displayName.ifBlank { contactId },
+                    publicKey = publicKey,
+                    addedAtEpochMs = now,
+                    lastEndpoint = endpoint,
+                    blocked = true,
+                    approved = false,
+                    pendingIncoming = true,
+                    requestEndpoint = endpoint,
+                    requestTransport = transport,
+                    requestedAtEpochMs = now,
+                )
+                contacts[contactId] = contact
+                persist()
+                contact
+            }
+        }
+        onChange()
+        return result
+    }
+
+    /** Allows a pending contact to connect. */
+    fun approve(contactId: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            contacts[contactId] = existing.copy(
+                approved = true,
+                blocked = false,
+                pendingIncoming = false,
+                pendingOutgoing = false,
+            )
+            persist()
+        }
+        onChange()
+    }
+
+    /** Denies a pending request and keeps the identity blocked. */
+    fun deny(contactId: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            contacts[contactId] = existing.copy(
+                approved = false,
+                blocked = true,
+                pendingIncoming = false,
+                pendingOutgoing = false,
+            )
+            persist()
+        }
+        onChange()
+    }
+
+    /**
+     * Drops stale requests so a script cannot fill the small pending queue
+     * forever. Only requests that were never approved are removed.
+     */
+    fun expirePendingIncoming(maxAgeMs: Long) {
+        val now = System.currentTimeMillis()
+        var changed = false
+        synchronized(lock) {
+            val expired = contacts.values.filter {
+                it.pendingIncoming && !it.pendingOutgoing && !it.approved &&
+                    it.requestedAtEpochMs > 0 && now - it.requestedAtEpochMs > maxAgeMs
+            }
+            if (expired.isEmpty()) return
+            expired.forEach { contacts.remove(it.contactId) }
+            persist()
+            changed = true
+        }
+        if (changed) onChange()
+    }
+
     private fun persist() {
         val array = JSONArray()
         contacts.values.forEach { array.put(it.toJson()) }
@@ -134,17 +274,29 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
 
     /** Adds a contact only if the key matches its claimed ContactID. */
     fun addFromInvite(invite: InviteCode.Parsed): AddContactResult =
-        add(invite.contactId, invite.displayName, invite.publicKey, null)
+        add(
+            invite.contactId,
+            invite.displayName,
+            invite.publicKey,
+            null,
+            approved = false,
+            pendingOutgoing = true,
+        )
 
     /**
      * Adds (or updates) a contact whose key was learned from a nearby discovery
      * card. The caller must have validated the key against the contact ID.
+     *
+     * A user-initiated add starts unapproved: the peer is asked to allow the
+     * connection and no application stream can open until it does.
      */
     fun add(
         contactId: String,
         displayName: String,
         publicKey: ByteArray,
         endpoint: Endpoint?,
+        approved: Boolean = true,
+        pendingOutgoing: Boolean = false,
     ): AddContactResult {
         val derived = ContactId.fromPublicKey(publicKey)
         if (derived != contactId) return AddContactResult.Invalid("contact id does not match key")
@@ -157,6 +309,12 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     val updated = existing.copy(
                         displayName = displayName.ifBlank { existing.displayName },
                         lastEndpoint = endpoint ?: existing.lastEndpoint,
+                        approved = existing.approved || approved,
+                        pendingOutgoing = if (existing.approved || approved) {
+                            false
+                        } else {
+                            existing.pendingOutgoing || pendingOutgoing
+                        },
                     )
                     contacts[contactId] = updated
                     persist()
@@ -169,6 +327,8 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     publicKey = publicKey,
                     addedAtEpochMs = System.currentTimeMillis(),
                     lastEndpoint = endpoint,
+                    approved = approved,
+                    pendingOutgoing = pendingOutgoing,
                 )
                 contacts[contact.contactId] = contact
                 persist()

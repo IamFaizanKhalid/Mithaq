@@ -155,6 +155,21 @@ private fun MithaqApp(engine: MithaqEngine) {
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { engine.retryBluetooth() }
 
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val wanted = listOf(
@@ -180,7 +195,7 @@ private fun MithaqApp(engine: MithaqEngine) {
         when (val result = engine.addContact(text.trim())) {
             is AddContactResult.Added -> {
                 engine.requestReachability(result.contact.contactId)
-                notify("Added ${result.contact.displayName}, connecting…")
+                notify("Added ${result.contact.displayName}, asking them to allow the connection…")
             }
             is AddContactResult.AlreadyExists -> {
                 engine.requestReachability(result.contact.contactId)
@@ -260,6 +275,14 @@ private fun MithaqApp(engine: MithaqEngine) {
                 modifier = Modifier.fillMaxSize().padding(padding),
                 onAdd = { showAdd = true },
                 onOpen = { selectedId = it },
+                onApprove = {
+                    engine.approveContact(it)
+                    notify("Connection allowed")
+                },
+                onDeny = {
+                    engine.denyContact(it)
+                    notify("Request blocked")
+                },
             )
         } else if (tab == Tab.APPS) {
             AppsScreen(
@@ -301,7 +324,7 @@ private fun MithaqApp(engine: MithaqEngine) {
             onAdded = { id, name ->
                 showAdd = false
                 engine.requestReachability(id)
-                notify("Added $name, connecting…")
+                notify("Added $name, asking them to allow the connection…")
             },
             onNotify = ::notify,
         )
@@ -330,6 +353,15 @@ private fun MithaqApp(engine: MithaqEngine) {
                 engine = engine,
                 onDismiss = { selectedId = null },
                 onNotify = ::notify,
+                onApprove = {
+                    engine.approveContact(contact.contactId)
+                    notify("Connection allowed")
+                },
+                onDeny = {
+                    engine.denyContact(contact.contactId)
+                    notify("Request blocked")
+                    selectedId = null
+                },
             )
         }
     }
@@ -372,6 +404,8 @@ private fun ContactsScreen(
     modifier: Modifier,
     onAdd: () -> Unit,
     onOpen: (String) -> Unit,
+    onApprove: (String) -> Unit,
+    onDeny: (String) -> Unit,
 ) {
     if (state.contacts.isEmpty()) {
         Column(
@@ -405,11 +439,30 @@ private fun ContactsScreen(
             Button(onClick = onAdd) { Text("Add contact") }
         }
     } else {
+        val requests = state.contacts.filter { it.pendingIncoming }
         LazyColumn(
             modifier = modifier,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (requests.isNotEmpty()) {
+                item {
+                    Text(
+                        "Connection requests",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 2.dp),
+                    )
+                }
+                items(requests, key = { "request-${it.contactId}" }) { contact ->
+                    RequestRow(
+                        contact = contact,
+                        onApprove = { onApprove(contact.contactId) },
+                        onDeny = { onDeny(contact.contactId) },
+                    )
+                }
+                item { Spacer(Modifier.height(8.dp)) }
+            }
             item {
                 Text(
                     "${state.contacts.size} ${if (state.contacts.size == 1) "contact" else "contacts"}",
@@ -422,6 +475,44 @@ private fun ContactsScreen(
                 ContactRow(contact, onClick = { onOpen(contact.contactId) })
             }
             item { Spacer(Modifier.height(72.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun RequestRow(
+    contact: ContactView,
+    onApprove: () -> Unit,
+    onDeny: () -> Unit,
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Avatar(contact.displayName)
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        contact.displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        "Wants to connect. Nothing is shared until you allow it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onApprove) { Text("Allow") }
+                OutlinedButton(onClick = onDeny) { Text("Block") }
+            }
         }
     }
 }
@@ -452,7 +543,7 @@ private fun ContactRow(contact: ContactView, onClick: () -> Unit) {
                     Box(
                         Modifier
                             .size(8.dp)
-                            .background(statusColor(contact.reachability), CircleShape),
+                            .background(contactStatusColor(contact), CircleShape),
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
@@ -780,6 +871,8 @@ private fun ContactDialog(
     engine: MithaqEngine,
     onDismiss: () -> Unit,
     onNotify: (String) -> Unit,
+    onApprove: () -> Unit,
+    onDeny: () -> Unit,
 ) {
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
@@ -826,7 +919,7 @@ private fun ContactDialog(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(
                                     Modifier.size(8.dp)
-                                        .background(statusColor(contact.reachability), CircleShape),
+                                        .background(contactStatusColor(contact), CircleShape),
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
@@ -835,11 +928,63 @@ private fun ContactDialog(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (contact.reachability != Reachability.REACHABLE) {
+                            if (!contact.pendingIncoming && !contact.blocked &&
+                                contact.reachability != Reachability.REACHABLE
+                            ) {
                                 Spacer(Modifier.height(14.dp))
                                 Button(
                                     onClick = { engine.requestReachability(contact.contactId) },
-                                ) { Text("Connect") }
+                                ) {
+                                    Text(
+                                        if (contact.pendingOutgoing) "Send request again"
+                                        else "Connect",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (contact.pendingIncoming) {
+                        item {
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                ),
+                            ) {
+                                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                                    Text(
+                                        "Connection request",
+                                        style = MaterialTheme.typography.titleMedium,
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        "${contact.displayName} added you and wants to connect. " +
+                                            "Nothing is shared until you allow it.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                    Spacer(Modifier.height(12.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(onClick = onApprove) { Text("Allow") }
+                                        OutlinedButton(onClick = onDeny) { Text("Block") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (contact.pendingOutgoing && !contact.pendingIncoming) {
+                        item {
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                ),
+                            ) {
+                                Text(
+                                    "Waiting for ${contact.displayName} to allow the connection. " +
+                                        "You can send the request again below.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(16.dp),
+                                )
                             }
                         }
                     }
@@ -902,18 +1047,47 @@ private fun ContactDialog(
                         SettingsCard {
                             InfoRow("Added", formatTime(contact.addedAtEpochMs))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Blocked", if (contact.blocked) "Yes" else "No")
+                            InfoRow("Connection", approvalLabel(contact))
+                            if (contact.pendingIncoming && contact.requestedAtEpochMs > 0) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                InfoRow("Requested", formatTime(contact.requestedAtEpochMs))
+                            }
                         }
                     }
                     item {
-                        OutlinedButton(
-                            onClick = {
-                                engine.setBlocked(contact.contactId, !contact.blocked)
-                                onNotify(if (contact.blocked) "Unblocked" else "Blocked")
-                                onDismiss()
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) { Text(if (contact.blocked) "Unblock contact" else "Block contact") }
+                        when {
+                            contact.pendingIncoming -> OutlinedButton(
+                                onClick = onDeny,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Block request", color = MaterialTheme.colorScheme.error) }
+                            contact.pendingOutgoing -> OutlinedButton(
+                                onClick = onDeny,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Cancel request") }
+                            contact.blocked -> OutlinedButton(
+                                onClick = {
+                                    engine.setBlocked(contact.contactId, false)
+                                    onNotify("Unblocked")
+                                    onDismiss()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Unblock contact") }
+                            contact.approved -> OutlinedButton(
+                                onClick = {
+                                    engine.setBlocked(contact.contactId, true)
+                                    onNotify("Blocked")
+                                    onDismiss()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Block contact") }
+                            else -> OutlinedButton(
+                                onClick = {
+                                    engine.requestReachability(contact.contactId)
+                                    onNotify("Request sent")
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Send request") }
+                        }
                     }
                     item { Spacer(Modifier.height(24.dp)) }
                 }
@@ -1004,7 +1178,7 @@ private fun AddContactDialog(
                     when (val result = engine.addContact(code.trim())) {
                         is AddContactResult.Added -> {
                             engine.requestReachability(result.contact.contactId)
-                            onNotify("Added ${result.contact.displayName}, connecting…")
+                            onNotify("Added ${result.contact.displayName}, asking them to allow the connection…")
                         }
                         is AddContactResult.AlreadyExists ->
                             onNotify("${result.contact.displayName} is already a contact")
@@ -1214,9 +1388,29 @@ private val bluetoothAddress = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 private fun ContactView.usesBluetooth(): Boolean =
     endpoint?.substringBeforeLast(":")?.let { bluetoothAddress.matches(it) } == true
 
-private fun contactStatus(contact: ContactView): String =
-    if (contact.nearby && contact.reachability == Reachability.UNKNOWN) "Nearby"
-    else statusLabel(contact.reachability)
+private fun contactStatus(contact: ContactView): String = when {
+    contact.pendingIncoming -> "Wants to connect"
+    contact.pendingOutgoing -> "Waiting for approval"
+    contact.blocked -> "Blocked"
+    contact.nearby && contact.reachability == Reachability.UNKNOWN -> "Nearby"
+    else -> statusLabel(contact.reachability)
+}
+
+private fun approvalLabel(contact: ContactView): String = when {
+    contact.pendingIncoming -> "Waiting for you"
+    contact.pendingOutgoing -> "Waiting for them"
+    contact.blocked -> "Blocked"
+    contact.approved -> "Allowed"
+    else -> "Not approved"
+}
+
+@Composable
+private fun contactStatusColor(contact: ContactView): Color = when {
+    contact.pendingIncoming -> MaterialTheme.colorScheme.error
+    contact.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
+    contact.blocked -> MaterialTheme.colorScheme.outline
+    else -> statusColor(contact.reachability)
+}
 
 private fun statusLabel(code: Int): String = when (code) {
     Reachability.REACHABLE -> "Online"

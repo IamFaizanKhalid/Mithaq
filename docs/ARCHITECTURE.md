@@ -52,13 +52,14 @@ process-wide singleton shared by the UI and the bound service.
   a saved contact. A connection starts only when the user or a registered app
   asks for one.
 - Cards are dropped unless `ContactID(key) == id`. Tapping Add pins the key and
-  the observed endpoint; the other side accepts the incoming Noise handshake
-  only from a peer in its current nearby cache and pins the same key, so one
-  tap on one device completes mutual pairing.
-- Automatic pairing is limited to peers that (a) announced within the 20 s
-  nearby window and (b) are dialing while this device is visible. Blocked
-  contacts are always rejected. Already-added contacts are hidden from the
-  Nearby list; they appear only under Contacts.
+  the observed endpoint and sends a connection request; the other side accepts
+  the handshake only while it is visible, pins the same key, and asks its user
+  before allowing the contact.
+- A peer that is not yet a contact is accepted only while this device is
+  visible. The Noise handshake proves the key; the request then needs a proof
+  of work and explicit approval. Blocked contacts are always rejected.
+  Already-added contacts are hidden from the Nearby list; they appear only
+  under Contacts.
 - Manual add paths: scan a QR code containing an invite code (ZXing + CameraX,
   camera permission required, nothing is captured beyond the frame in memory),
   or type the last octet of a local IP (the subnet prefix is prefilled from the
@@ -80,8 +81,8 @@ process-wide singleton shared by the UI and the bound service.
 - Advertisement data is limited to 24 bytes, so the display name is truncated
   to 14 UTF-8 bytes. The tag is what maps a sighting to a saved contact; BLE
   addresses rotate, so the freshest sighting for a tag is used when dialing.
-- One tap on the visible peer pairs and connects; a saved contact connects
-  automatically when no Wi-Fi path works. The UI labels the session
+- One tap on the visible peer sends a connection request; a saved contact
+  connects only on an explicit user or app request. The UI labels the session
   "Bluetooth · direct" and shows the Bluetooth address.
 - Permissions: `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`, `BLUETOOTH_ADVERTISE`
   (Android 12+), with legacy `BLUETOOTH`/`BLUETOOTH_ADMIN` capped at API 30.
@@ -109,14 +110,40 @@ process-wide singleton shared by the UI and the bound service.
 ### Authentication and session admission
 
 - The dialer writes its 16-byte ContactID, then Noise IK msg1.
-- The responder maps the ContactID to a stored, non-blocked contact and later
-  verifies the revealed static key against the stored key.
+- The responder maps the ContactID to a stored, non-blocked contact. An unknown
+  ContactID is accepted only while this device is visible; it later verifies
+  the revealed static key against the key in the identity card.
 - Both sides check `ContactID(pubkey)` and the prologue IDs before `split()`.
 - After `split()`, each side sends `HELLO` containing the handshake hash; a
   mismatch closes the connection. This is a cheap cross-check on top of the
   Noise transcript.
 - Application frames are accepted only after the connection is adopted, and a
   virtual stream is opened only for a registered app ID.
+
+### Contact requests and approval
+
+- A user-initiated add stores the contact as `approved=false,
+  pendingOutgoing=true` and sends an authenticated `CONTACT_REQUEST`.
+- The recipient stores an inbound request as `approved=false, blocked=true,
+  pendingIncoming=true` and shows it under "Connection requests" with
+  **Allow** and **Block**. A local notification is posted when permission is
+  granted.
+- Nothing is shared before approval: `AVAILABILITY`, stream opens, and
+  incoming stream requests are rejected while a contact is unapproved. The
+  requester sees "Waiting for approval"; the recipient sees "Wants to
+  connect".
+- Unknown requesters must first solve an 18-bit SHA-256 proof of work issued
+  in `CONTACT_CHALLENGE`; known identities skip the challenge. The solution
+  is bound to the connection's nonce and must arrive within 10 s.
+- `CONTACT_RESPONSE` carries `{approved, pending}`. A pending request closes
+  the session after the answer; approval reconnects and both sides mark the
+  contact allowed.
+- Limits: one request per identity per 10 min, 3 per source host per 10 min,
+  20 globally per hour, at most 8 pending requests, and a 4 KiB request
+  payload cap. Pending requests that were never approved expire after 24 h.
+- Approval can be delivered on the next connection if the requester was
+  offline when the user tapped Allow; the approved side sends the decision
+  when the session is adopted.
 
 ### Replay and rate limiting
 
@@ -131,6 +158,11 @@ responder one DH. Mithaq therefore rejects it cheaply:
 - Token buckets: 5 inbound handshakes/min per contact, 30/min globally. The
   admission check runs immediately after the ContactID header, before any Noise
   work.
+- At most 6 inbound handshakes run concurrently and at most 3 come from one
+  source host; excess connections are closed before Noise. Unknown sessions
+  that never send a contact request are closed after 12 s.
+- Each connection accepts at most 1,000 frames/s; exceeding the window closes
+  the connection. A contact is limited to 64 concurrent streams.
 - Rejections are logged and the socket is closed.
 
 ### Virtual streams
@@ -145,12 +177,13 @@ responder one DH. Mithaq therefore rejects it cheaply:
   between links of the same kind the lexicographically smaller ContactID keeps
   its outbound connection and the other side closes its outbound.
 
-## AIDL contract (API version 2)
+## AIDL contract (API version 3)
 
 `IMithaqService` exposes identity/profile, invite codes, contact add/remove/
-block/list, on-demand scan/list, nearby visibility and one-tap add, reachability
-request/get, and stream open/write/read/close. Lists and contact views are JSON
-arrays so the surface stays stable while fields are added. API version is 3.
+block/list, contact request approve/deny, on-demand scan/list, nearby visibility
+and one-tap add, reachability request/get, and stream open/write/read/close.
+Lists and contact views are JSON arrays so the surface stays stable while fields
+are added. API version is 3.
 
 `IMithaqCallback` delivers service state, incoming streams, stream closure and
 contact reachability changes. Callbacks run on binder threads and must not
@@ -161,8 +194,9 @@ block.
 Working: identity and invite codes, contact exchange, on-demand LAN discovery,
 authenticated Noise sessions, reachability, app registration, availability
 broadcast, virtual streams, Bluetooth LE pairing/transport, automatic
-Bluetooth-to-Wi-Fi path upgrade, and the Mithaq UI (identity, contacts,
-discovery, registered apps, activity log).
+Bluetooth-to-Wi-Fi path upgrade, contact-request approval with proof of work
+and rate limits, and the Mithaq UI (identity, contacts, requests, discovery,
+registered apps, activity log).
 
 Not yet: Bluetooth RFCOMM, Wi-Fi Direct, routing across non-adjacent peers,
 persistent availability sync across restarts, and per-app stream quotas.

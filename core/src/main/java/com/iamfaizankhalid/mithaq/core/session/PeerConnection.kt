@@ -93,6 +93,21 @@ interface PeerConnectionHost {
     fun onConnectionClosed(connection: PeerConnection, reason: String)
     fun onReachability(contactId: String, code: Int)
     fun onLog(message: String)
+
+    /** An authenticated peer asked to become a contact. */
+    fun onContactRequest(connection: PeerConnection, payload: ByteArray) = Unit
+
+    /** The peer answered a contact request. */
+    fun onContactResponse(connection: PeerConnection, payload: ByteArray) = Unit
+
+    /** The peer challenged us to prove work before accepting the request. */
+    fun onContactChallenge(connection: PeerConnection, payload: ByteArray) = Unit
+
+    /** A new inbound request was stored and should be shown to the user. */
+    fun onContactRequested(contactId: String, displayName: String) = Unit
+
+    /** A pending request was answered, locally or by the peer. */
+    fun onContactDecision(contactId: String, approved: Boolean) = Unit
 }
 
 /**
@@ -109,6 +124,7 @@ class PeerConnection(
     val initiatedLocally: Boolean,
     val endpoint: Endpoint,
     val transport: PeerTransport,
+    val remotePublicKey: ByteArray,
     private val channel: DuplexChannel,
     codec: EncryptedFrameCodec,
     private val handshakeHash: ByteArray,
@@ -125,6 +141,21 @@ class PeerConnection(
     @Volatile
     var remoteApps: List<String> = emptyList()
         private set
+
+    /** Pending proof-of-work challenge issued to an unknown requester. */
+    @Volatile
+    var challengeNonce: ByteArray? = null
+    @Volatile
+    var challengeDifficulty: Int = 0
+    @Volatile
+    var challengeIssuedAtEpochMs: Long = 0L
+
+    /** Cheap per-connection rate limits for control frames. */
+    @Volatile
+    var lastContactRequestAtEpochMs: Long = 0L
+    @Volatile
+    var lastChallengeSolvedAtEpochMs: Long = 0L
+
     private var readJob: Job? = null
 
     fun start() {
@@ -141,6 +172,26 @@ class PeerConnection(
         val array = JSONArray()
         apps.forEach(array::put)
         write(FrameType.AVAILABILITY, 0, array.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    fun sendContactRequest(displayName: String, counter: Long?) {
+        val json = org.json.JSONObject().put("name", displayName.take(64))
+        if (counter != null) json.put("counter", counter)
+        write(FrameType.CONTACT_REQUEST, 0, json.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    fun sendContactResponse(approved: Boolean, pending: Boolean) {
+        val json = org.json.JSONObject()
+            .put("approved", approved)
+            .put("pending", pending)
+        write(FrameType.CONTACT_RESPONSE, 0, json.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    fun sendContactChallenge(nonce: ByteArray, difficulty: Int) {
+        val payload = ByteArray(1 + nonce.size)
+        payload[0] = difficulty.toByte()
+        nonce.copyInto(payload, 1)
+        write(FrameType.CONTACT_CHALLENGE, 0, payload)
     }
 
     suspend fun openRemoteStream(
@@ -192,8 +243,18 @@ class PeerConnection(
 
     private suspend fun readLoop() {
         try {
+            var windowStart = System.currentTimeMillis()
+            var windowFrames = 0
             while (alive) {
                 val frame = codec.read(channel.input)
+                val now = System.currentTimeMillis()
+                if (now - windowStart >= 1_000L) {
+                    windowStart = now
+                    windowFrames = 0
+                } else if (++windowFrames > MAX_FRAMES_PER_SECOND) {
+                    close("frame rate limit exceeded")
+                    return
+                }
                 when (frame.type) {
                     FrameType.HELLO -> {
                         if (!frame.payload.contentEquals(handshakeHash)) {
@@ -215,6 +276,9 @@ class PeerConnection(
                     FrameType.OPEN_REJECT -> pendingOpens.remove(frame.streamId)?.complete(false)
                     FrameType.DATA -> host.onStreamData(this, frame.streamId, frame.payload)
                     FrameType.CLOSE -> host.onStreamClosed(this, frame.streamId, null)
+                    FrameType.CONTACT_REQUEST -> host.onContactRequest(this, frame.payload)
+                    FrameType.CONTACT_RESPONSE -> host.onContactResponse(this, frame.payload)
+                    FrameType.CONTACT_CHALLENGE -> host.onContactChallenge(this, frame.payload)
                     FrameType.ERROR -> host.onLog(
                         "peer $contactId reported: ${frame.payload.toString(Charsets.UTF_8)}",
                     )
@@ -262,5 +326,9 @@ class PeerConnection(
         runCatching { channel.close() }
         scope.coroutineContext[Job]?.cancel()
         host.onConnectionClosed(this, reason)
+    }
+
+    companion object {
+        private const val MAX_FRAMES_PER_SECOND = 1_000
     }
 }
