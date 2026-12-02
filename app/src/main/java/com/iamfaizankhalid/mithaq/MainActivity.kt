@@ -157,7 +157,7 @@ private fun MithaqApp(engine: MithaqEngine) {
             }
             is AddContactResult.AlreadyExists -> {
                 engine.requestReachability(result.contact.contactId)
-                notify("Connecting to ${result.contact.displayName}")
+                notify("${result.contact.displayName} is already a contact")
             }
             is AddContactResult.Invalid -> notify(result.reason)
         }
@@ -742,7 +742,7 @@ private fun AddContactDialog(
                             onNotify("Added ${result.contact.displayName}, connecting…")
                         }
                         is AddContactResult.AlreadyExists ->
-                            onNotify("Connecting to ${result.contact.displayName}")
+                            onNotify("${result.contact.displayName} is already a contact")
                         is AddContactResult.Invalid -> onNotify(result.reason)
                     }
                 },
@@ -773,9 +773,7 @@ private fun NearbySection(
     onEnterIp: () -> Unit,
     onEnterInvite: () -> Unit,
 ) {
-    val nearby = state.discovered.filter { peer ->
-        state.contacts.none { it.contactId == peer.contactId }
-    }
+    val nearby = state.discovered
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(onClick = onScanQr) { Text("Scan QR") }
         OutlinedButton(onClick = onEnterIp) { Text("Enter IP") }
@@ -804,17 +802,26 @@ private fun NearbySection(
                 ) {
                     Avatar(peer.displayName, size = 38)
                     Spacer(Modifier.width(12.dp))
-                    Text(
-                        peer.displayName,
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = {
-                        when (engine.addNearby(peer.contactId)) {
-                            "ADDED", "EXISTS" -> onAdded(peer.contactId, peer.displayName)
-                            else -> onNotify("Could not add this device")
+                    val existing = state.contacts.firstOrNull { it.contactId == peer.contactId }
+                    Column(Modifier.weight(1f)) {
+                        Text(peer.displayName, style = MaterialTheme.typography.bodyLarge)
+                        if (existing != null) {
+                            Text(
+                                "Already a contact",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
                         }
-                    }) { Text("Add") }
+                    }
+                    if (existing == null) {
+                        TextButton(onClick = {
+                            when (engine.addNearby(peer.contactId)) {
+                                "ADDED" -> onAdded(peer.contactId, peer.displayName)
+                                "EXISTS" -> onNotify("${peer.displayName} is already a contact")
+                                else -> onNotify("Could not add this device")
+                            }
+                        }) { Text("Add") }
+                    }
                 }
             }
         }
