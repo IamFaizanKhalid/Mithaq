@@ -381,9 +381,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun revokeApplication(appId: String) {
         revokedApps.add(appId)
         persistRevokedApps()
-        callbacks.remove(appId)
         appLastActive[appId] = System.currentTimeMillis()
         closeStreamsFor(appId, "access revoked")
+        callbacks.remove(appId)
         log("app: revoked $appId")
         connections.broadcastAvailability()
         refresh()
