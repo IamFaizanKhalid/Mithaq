@@ -19,6 +19,7 @@ data class Contact(
     val addedAtEpochMs: Long,
     val lastEndpoint: Endpoint? = null,
     val blocked: Boolean = false,
+    val lastConnectedAtEpochMs: Long = 0L,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("contactId", contactId)
@@ -26,6 +27,7 @@ data class Contact(
         .put("publicKey", Base64.encodeToString(publicKey, Base64.NO_WRAP))
         .put("addedAt", addedAtEpochMs)
         .put("blocked", blocked)
+        .put("lastConnectedAt", lastConnectedAtEpochMs)
         .apply {
             lastEndpoint?.let {
                 put("endpointHost", it.host)
@@ -44,6 +46,7 @@ data class Contact(
                 addedAtEpochMs = json.optLong("addedAt", 0L),
                 lastEndpoint = if (host != null && port > 0) Endpoint(host, port) else null,
                 blocked = json.optBoolean("blocked", false),
+                lastConnectedAtEpochMs = json.optLong("lastConnectedAt", 0L),
             )
         }
     }
@@ -95,6 +98,15 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
             val existing = contacts[contactId] ?: return
             if (existing.lastEndpoint == endpoint) return
             contacts[contactId] = existing.copy(lastEndpoint = endpoint)
+            persist()
+        }
+        onChange()
+    }
+
+    fun markConnected(contactId: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            contacts[contactId] = existing.copy(lastConnectedAtEpochMs = System.currentTimeMillis())
             persist()
         }
         onChange()

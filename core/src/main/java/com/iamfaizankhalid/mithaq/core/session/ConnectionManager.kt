@@ -302,6 +302,7 @@ class ConnectionManager(
             }
         }
         if (chosen === session) {
+            contacts.markConnected(session.contactId)
             session.sendHello()
             session.sendAvailability(localApps())
             session.start()

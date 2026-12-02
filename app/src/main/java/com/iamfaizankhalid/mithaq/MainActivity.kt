@@ -272,6 +272,7 @@ private fun MithaqApp(engine: MithaqEngine) {
         } else {
             ContactDialog(
                 contact = contact,
+                commonApps = contact.remoteApps.filter { it in state.registeredApps },
                 engine = engine,
                 onDismiss = { selectedId = null },
                 onNotify = ::notify,
@@ -625,54 +626,162 @@ private fun NameDialog(current: String, onDismiss: () -> Unit, onSave: (String) 
 @Composable
 private fun ContactDialog(
     contact: ContactView,
+    commonApps: List<String>,
     engine: MithaqEngine,
     onDismiss: () -> Unit,
     onNotify: (String) -> Unit,
 ) {
-    AlertDialog(
+    androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        title = { Text(contact.displayName) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier
-                            .size(8.dp)
-                            .background(statusColor(contact.reachability), CircleShape),
-                    )
-                    Spacer(Modifier.width(6.dp))
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Back") }
                     Text(
-                        statusLabel(contact.reachability),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        "Contact",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f),
                     )
+                    TextButton(
+                        onClick = {
+                            engine.removeContact(contact.contactId)
+                            onNotify("Contact removed")
+                            onDismiss()
+                        },
+                    ) { Text("Remove", color = MaterialTheme.colorScheme.error) }
                 }
-                if (contact.reachability != Reachability.REACHABLE) {
-                    Button(
-                        onClick = { engine.requestReachability(contact.contactId) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Connect") }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Avatar(contact.displayName, size = 84)
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                contact.displayName,
+                                style = MaterialTheme.typography.headlineSmall,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    Modifier.size(8.dp)
+                                        .background(statusColor(contact.reachability), CircleShape),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    statusLabel(contact.reachability),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (contact.reachability != Reachability.REACHABLE) {
+                                Spacer(Modifier.height(14.dp))
+                                Button(
+                                    onClick = { engine.requestReachability(contact.contactId) },
+                                ) { Text("Connect") }
+                            }
+                        }
+                    }
+                    item {
+                        SectionLabel("Connection")
+                        SettingsCard {
+                            InfoRow("Status", statusLabel(contact.reachability))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            InfoRow(
+                                "Connected via",
+                                when {
+                                    contact.reachability == Reachability.REACHABLE ->
+                                        "Wi-Fi · local network"
+                                    contact.endpoint != null -> "Wi-Fi · last used"
+                                    else -> "Not connected yet"
+                                },
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            InfoRow("IP address", contact.endpoint?.substringBeforeLast(":") ?: "—")
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            InfoRow("Last connected", formatTime(contact.lastConnectedAtEpochMs))
+                        }
+                    }
+                    item {
+                        SectionLabel("Apps we both use")
+                        SettingsCard {
+                            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                                if (commonApps.isEmpty()) {
+                                    Text(
+                                        "No shared apps yet. Open an app that uses Mithaq to share it.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                } else {
+                                    commonApps.forEach { appId ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Box(
+                                                Modifier.size(8.dp)
+                                                    .background(statusColor(Reachability.REACHABLE), CircleShape),
+                                            )
+                                            Spacer(Modifier.width(10.dp))
+                                            Text(appLabel(appId), style = MaterialTheme.typography.bodyLarge)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        SectionLabel("Details")
+                        SettingsCard {
+                            InfoRow("Added", formatTime(contact.addedAtEpochMs))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            InfoRow("Blocked", if (contact.blocked) "Yes" else "No")
+                        }
+                    }
+                    item {
+                        OutlinedButton(
+                            onClick = {
+                                engine.setBlocked(contact.contactId, !contact.blocked)
+                                onNotify(if (contact.blocked) "Unblocked" else "Blocked")
+                                onDismiss()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(if (contact.blocked) "Unblock contact" else "Block contact") }
+                    }
+                    item { Spacer(Modifier.height(24.dp)) }
                 }
-                OutlinedButton(
-                    onClick = {
-                        engine.setBlocked(contact.contactId, !contact.blocked)
-                        onNotify(if (contact.blocked) "Unblocked" else "Blocked")
-                        onDismiss()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (contact.blocked) "Unblock" else "Block") }
-                TextButton(
-                    onClick = {
-                        engine.removeContact(contact.contactId)
-                        onNotify("Contact removed")
-                        onDismiss()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("Remove contact", color = MaterialTheme.colorScheme.error) }
             }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-    )
+        }
+    }
 }
+
+private fun formatTime(epochMs: Long): String {
+    if (epochMs <= 0L) return "Never"
+    val now = System.currentTimeMillis()
+    val delta = now - epochMs
+    if (delta < 60_000) return "Just now"
+    if (delta < 3_600_000) return "${delta / 60_000} min ago"
+    val sameDay = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US)
+        .format(java.util.Date(epochMs)) ==
+        java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US).format(java.util.Date(now))
+    return java.text.SimpleDateFormat(if (sameDay) "'Today' HH:mm" else "d MMM, HH:mm", java.util.Locale.US)
+        .format(java.util.Date(epochMs))
+}
+
+private fun appLabel(appId: String): String =
+    if (appId == "najwa.messaging") "Najwa"
+    else appId.substringAfterLast('.').replaceFirstChar { it.uppercase() }
 
 private enum class AddMode { NEARBY, IP, INVITE }
 

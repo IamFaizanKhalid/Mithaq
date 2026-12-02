@@ -48,6 +48,8 @@ data class ContactView(
     val remoteApps: List<String>,
     val endpoint: String?,
     val blocked: Boolean,
+    val addedAtEpochMs: Long,
+    val lastConnectedAtEpochMs: Long,
 )
 
 data class EngineSnapshot(
@@ -522,6 +524,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     remoteApps = remoteApps[contact.contactId] ?: emptyList(),
                     endpoint = contact.lastEndpoint?.label(),
                     blocked = contact.blocked,
+                    addedAtEpochMs = contact.addedAtEpochMs,
+                    lastConnectedAtEpochMs = contact.lastConnectedAtEpochMs,
                 )
             },
             discovered = discovery.known(),
