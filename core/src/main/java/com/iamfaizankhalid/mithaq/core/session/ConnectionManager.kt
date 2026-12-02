@@ -2,6 +2,7 @@ package com.iamfaizankhalid.mithaq.core.session
 
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
+import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
@@ -40,6 +41,7 @@ class ConnectionManager(
     private val contacts: ContactStore,
     private val transport: TcpTransport,
     private val discovery: LanDiscovery,
+    private val discoverable: () -> Boolean,
     private val scope: CoroutineScope,
     private val localApps: () -> List<String>,
     private val host: PeerConnectionHost,
@@ -180,12 +182,41 @@ class ConnectionManager(
                 channel.setReadTimeout(10_000)
                 val initiatorBytes = readFully(channel.input, ContactId.BYTE_LENGTH)
                 val initiatorId = Base32.encode(initiatorBytes)
-                val contact = contacts.get(initiatorId)
-                if (contact == null || contact.blocked) {
-                    host.onLog("inbound: unknown or blocked initiator $initiatorId")
+                var contact = contacts.get(initiatorId)
+                if (contact?.blocked == true) {
+                    host.onLog("inbound: blocked initiator $initiatorId")
                     channel.close()
                     return@launch
                 }
+                // An unknown peer is accepted only if it announced itself on
+                // this LAN within the nearby window and we are visible. The
+                // Noise handshake still proves possession of the static key.
+                val nearby = if (contact == null) {
+                    if (discoverable()) {
+                        discovery.known().firstOrNull { it.contactId == initiatorId }
+                            ?: if (discovery.sawRecently(initiatorId)) {
+                                DiscoveredPeer(
+                                    contactId = initiatorId,
+                                    displayName = "Mithaq ${initiatorId.takeLast(4)}",
+                                    endpoint = Endpoint(channel.remoteEndpoint.host, 0),
+                                    lastSeenEpochMs = System.currentTimeMillis(),
+                                    publicKeyBase64 = "",
+                                )
+                            } else {
+                                null
+                            }
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+                if (contact == null && nearby == null) {
+                    host.onLog("inbound: unknown initiator $initiatorId")
+                    channel.close()
+                    return@launch
+                }
+                var revealedKey: ByteArray? = null
                 when (replayGuard.admit(initiatorId)) {
                     ReplayGuard.Decision.RATE_LIMITED -> {
                         host.onLog("inbound: rate limited $initiatorId")
@@ -201,8 +232,11 @@ class ConnectionManager(
                     input = channel.input,
                     output = channel.output,
                     acceptRemote = { remoteKey ->
-                        ContactId.fromPublicKey(remoteKey) == initiatorId &&
-                            remoteKey.contentEquals(contact.publicKey)
+                        val keyMatchesId = ContactId.fromPublicKey(remoteKey) == initiatorId
+                        val keyMatchesContact = contact == null ||
+                            remoteKey.contentEquals(contact!!.publicKey)
+                        if (keyMatchesId && keyMatchesContact) revealedKey = remoteKey.copyOf()
+                        keyMatchesId && keyMatchesContact
                     },
                     admitsFirstMessage = { msg1 ->
                         when (val decision = replayGuard.record(msg1)) {
@@ -214,6 +248,20 @@ class ConnectionManager(
                     },
                 )
                 channel.setReadTimeout(0)
+                if (contact == null && nearby != null) {
+                    val key = revealedKey ?: run {
+                        host.onLog("inbound: peer did not reveal a key")
+                        channel.close()
+                        return@launch
+                    }
+                    contacts.add(
+                        initiatorId,
+                        nearby.displayName,
+                        key,
+                        nearby.endpoint.takeIf { it.port > 0 },
+                    )
+                    host.onLog("inbound: paired nearby ${nearby.displayName} ($initiatorId)")
+                }
                 val session = PeerConnection(
                     contactId = initiatorId,
                     initiatedLocally = false,

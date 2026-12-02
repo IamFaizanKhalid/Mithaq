@@ -41,11 +41,26 @@ process-wide singleton shared by the UI and the bound service.
 
 ### Discovery
 
-- A passive UDP listener on 47820 answers probes **only** from contacts already
-  in the contact book; unknown peers learn nothing.
-- A probe is sent only when a specific contact is needed or the user presses
-  Scan. There is no background polling or periodic broadcast.
-- Responses are authenticated later by the Noise handshake, not by discovery.
+- A passive UDP listener on 47820 answers probes. A device that has "Visible to
+  nearby devices" on (default) answers any LAN peer with an unsigned identity
+  card `{id, name, key, port}`. With it off, only known contacts are answered.
+- The Mithaq UI sends one small announce probe every 3 s **only while the
+  nearby screen is open**; there is still no background polling.
+- Cards are dropped unless `ContactID(key) == id`. Tapping Add pins the key and
+  the observed endpoint; the other side accepts the incoming Noise handshake
+  only from a peer in its current nearby cache and pins the same key, so one
+  tap on one device completes mutual pairing.
+- Automatic pairing is limited to peers that (a) announced within the 20 s
+  nearby window and (b) are dialing while this device is visible. Blocked
+  contacts are always rejected. Already-added contacts are hidden from the
+  Nearby list; they appear only under Contacts.
+- Manual add paths: scan a QR code containing an invite code (ZXing + CameraX,
+  camera permission required, nothing is captured beyond the frame in memory),
+  or type the last octet of a local IP (the subnet prefix is prefilled from the
+  device's Wi-Fi IPv4 address). The IP path probes that host on UDP 47820 and
+  adds the identity card it returns.
+- The invite code remains for peers on another network or when visibility is off.
+- Responses are authenticated by the Noise handshake, not by discovery.
 
 ### Authentication and session admission
 
@@ -89,9 +104,9 @@ responder one DH. Mithaq therefore rejects it cheaply:
 ## AIDL contract (API version 2)
 
 `IMithaqService` exposes identity/profile, invite codes, contact add/remove/
-block/list, on-demand scan/list, reachability request/get, and stream
-open/write/read/close. Lists and contact views are JSON arrays so the surface
-stays stable while fields are added.
+block/list, on-demand scan/list, nearby visibility and one-tap add, reachability
+request/get, and stream open/write/read/close. Lists and contact views are JSON
+arrays so the surface stays stable while fields are added. API version is 3.
 
 `IMithaqCallback` delivers service state, incoming streams, stream closure and
 contact reachability changes. Callbacks run on binder threads and must not

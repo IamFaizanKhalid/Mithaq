@@ -14,7 +14,7 @@ import android.os.IBinder
  */
 object MithaqSdk {
     /** Bumped only when the AIDL contract changes incompatibly. */
-    const val API_VERSION: Int = 2
+    const val API_VERSION: Int = 3
 
     const val SERVICE_ACTION: String = "com.iamfaizankhalid.mithaq.SERVICE"
     const val SERVICE_PACKAGE: String = "com.iamfaizankhalid.mithaq"

@@ -120,29 +120,43 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         }
     }
 
-    /** Adds a contact only if the invite's key matches its claimed ContactID. */
-    fun addFromInvite(invite: InviteCode.Parsed): AddContactResult {
-        val derived = ContactId.fromPublicKey(invite.publicKey)
-        if (derived != invite.contactId) return AddContactResult.Invalid("contact id does not match key")
+    /** Adds a contact only if the key matches its claimed ContactID. */
+    fun addFromInvite(invite: InviteCode.Parsed): AddContactResult =
+        add(invite.contactId, invite.displayName, invite.publicKey, null)
+
+    /**
+     * Adds (or updates) a contact whose key was learned from a nearby discovery
+     * card. The caller must have validated the key against the contact ID.
+     */
+    fun add(
+        contactId: String,
+        displayName: String,
+        publicKey: ByteArray,
+        endpoint: Endpoint?,
+    ): AddContactResult {
+        val derived = ContactId.fromPublicKey(publicKey)
+        if (derived != contactId) return AddContactResult.Invalid("contact id does not match key")
         val result = synchronized(lock) {
-            val existing = contacts[invite.contactId]
+            val existing = contacts[contactId]
             if (existing != null) {
-                if (!existing.publicKey.contentEquals(invite.publicKey)) {
+                if (!existing.publicKey.contentEquals(publicKey)) {
                     AddContactResult.Invalid("contact id already exists with a different key")
                 } else {
                     val updated = existing.copy(
-                        displayName = invite.displayName.ifBlank { existing.displayName },
+                        displayName = displayName.ifBlank { existing.displayName },
+                        lastEndpoint = endpoint ?: existing.lastEndpoint,
                     )
-                    contacts[invite.contactId] = updated
+                    contacts[contactId] = updated
                     persist()
                     AddContactResult.AlreadyExists(updated)
                 }
             } else {
                 val contact = Contact(
-                    contactId = invite.contactId,
-                    displayName = invite.displayName.ifBlank { invite.contactId },
-                    publicKey = invite.publicKey,
+                    contactId = contactId,
+                    displayName = displayName.ifBlank { contactId },
+                    publicKey = publicKey,
                     addedAtEpochMs = System.currentTimeMillis(),
+                    lastEndpoint = endpoint,
                 )
                 contacts[contact.contactId] = contact
                 persist()

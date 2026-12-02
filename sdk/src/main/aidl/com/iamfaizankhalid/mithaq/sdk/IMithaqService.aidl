@@ -1,4 +1,4 @@
-// Mithaq SDK, API version 2.
+// Mithaq SDK, API version 3.
 package com.iamfaizankhalid.mithaq.sdk;
 
 import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback;
@@ -37,6 +37,15 @@ interface IMithaqService {
     // On-demand discovery. There is no background polling.
     void scan(long timeoutMs);
     String listDiscovered();
+
+    // Nearby discovery. A visible device answers probes from unknown peers.
+    boolean isDiscoverable();
+    void setDiscoverable(boolean visible);
+    /**
+     * Adds a peer from the current [listDiscovered] cache by pinning its key.
+     * Returns "ADDED", "EXISTS", "UNKNOWN", "SELF" or "INVALID".
+     */
+    String addContactFromNearby(String contactId);
 
     // Reachability.
     int requestReachability(String contactId);

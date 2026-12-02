@@ -128,6 +128,15 @@ class MithaqService : Service() {
 
         override fun listDiscovered(): String = engine.discoveredJson()
 
+        override fun isDiscoverable(): Boolean = engine.isDiscoverable()
+
+        override fun setDiscoverable(visible: Boolean) {
+            engine.setDiscoverable(visible)
+        }
+
+        override fun addContactFromNearby(contactId: String?): String =
+            engine.addNearby(contactId.orEmpty())
+
         override fun requestReachability(contactId: String?): Int {
             val id = contactId.orEmpty()
             engine.requestReachability(id)

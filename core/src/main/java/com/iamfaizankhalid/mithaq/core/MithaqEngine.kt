@@ -1,6 +1,7 @@
 package com.iamfaizankhalid.mithaq.core
 
 import android.content.Context
+import android.util.Base64
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.core.contacts.Contact
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
@@ -8,6 +9,7 @@ import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.contacts.ProfileStore
 import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
+import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
 import com.iamfaizankhalid.mithaq.core.session.PeerConnection
@@ -24,6 +26,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -51,6 +55,7 @@ data class EngineSnapshot(
     val tcpPort: Int,
     val contacts: List<ContactView>,
     val discovered: List<DiscoveredPeer>,
+    val nearbyVisible: Boolean,
     val registeredApps: List<String>,
     val sessions: List<String>,
     val log: List<String>,
@@ -68,12 +73,19 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     val identity: Identity = Identity.loadOrCreate(appContext)
     val profile = ProfileStore(appContext)
     val contacts = ContactStore(appContext) { refresh() }
+    private val prefs = appContext.getSharedPreferences("mithaq", Context.MODE_PRIVATE)
+
+    @Volatile
+    private var discoverable: Boolean = prefs.getBoolean(KEY_DISCOVERABLE, true)
+
     private val transport = TcpTransport()
     private val discovery = LanDiscovery(
         identity = identity,
         localDisplayName = { displayName() },
         tcpPort = { transport.port },
         contacts = contacts,
+        discoverable = { discoverable },
+        onDiscovered = { refresh() },
         log = ::log,
     )
     private val connections = ConnectionManager(
@@ -81,6 +93,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         contacts = contacts,
         transport = transport,
         discovery = discovery,
+        discoverable = { discoverable },
         scope = scope,
         localApps = ::registeredAppIds,
         host = this,
@@ -156,6 +169,86 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             return AddContactResult.Invalid("that is this device's own invite code")
         }
         return contacts.addFromInvite(parsed)
+    }
+
+    /**
+     * Adds a peer learned from a nearby discovery card. The card's key is
+     * pinned, its ContactID is re-derived from the key, and the observed
+     * endpoint is stored so the first connection can start immediately.
+     */
+    fun addNearby(contactId: String): String {
+        if (contactId == identity.contactId) return "SELF"
+        val peer = discovery.known().firstOrNull { it.contactId == contactId }
+            ?: return "UNKNOWN"
+        val key = runCatching { Base64.decode(peer.publicKeyBase64, Base64.NO_WRAP) }.getOrNull()
+            ?: return "INVALID"
+        if (key.size != 32 || ContactId.fromPublicKey(key) != contactId) return "INVALID"
+        val result = contacts.add(contactId, peer.displayName, key, peer.endpoint)
+        return when (result) {
+            is AddContactResult.Added -> {
+                log("contact: added ${result.contact.displayName} from nearby")
+                "ADDED"
+            }
+            is AddContactResult.AlreadyExists -> {
+                contacts.updateEndpoint(contactId, peer.endpoint)
+                "EXISTS"
+            }
+            is AddContactResult.Invalid -> "INVALID"
+        }
+    }
+
+    fun isDiscoverable(): Boolean = discoverable
+
+    fun setDiscoverable(visible: Boolean) {
+        discoverable = visible
+        prefs.edit().putBoolean(KEY_DISCOVERABLE, visible).apply()
+        log(if (visible) "discovery: visible to nearby devices" else "discovery: hidden from nearby devices")
+        refresh()
+    }
+
+    /** One foreground tick of the nearby list: announce, expire, repaint. */
+    fun nearbyTick() {
+        discovery.prune(NEARBY_TTL_MS)
+        refresh()
+        scope.launch { discovery.announce() }
+    }
+
+    /** Adds a contact by dialing a LAN address directly (no invite code). */
+    suspend fun addByHost(host: String): String {
+        val peer = discovery.probeHost(host) ?: return "No Mithaq device answered at $host"
+        if (peer.contactId == identity.contactId) return "That is this device"
+        return when (addNearby(peer.contactId)) {
+            "ADDED" -> {
+                connections.requestReachability(peer.contactId)
+                "Added ${peer.displayName}"
+            }
+            "EXISTS" -> {
+                connections.requestReachability(peer.contactId)
+                "${peer.displayName} is already a contact"
+            }
+            "SELF" -> "That is this device"
+            else -> "Could not add the device at $host"
+        }
+    }
+
+    /** The local IPv4 subnet prefix, e.g. "192.168.100.". */
+    fun localSubnetPrefix(): String {
+        val candidates = LinkedHashSet<String>()
+        runCatching {
+            val all = NetworkInterface.getNetworkInterfaces().toList()
+            val ordered = all.filter { it.name.startsWith("wlan") || it.name.startsWith("swlan") } + all
+            ordered.forEach { network ->
+                if (!network.isUp || network.isLoopback) return@forEach
+                network.inetAddresses.toList().forEach { address ->
+                    if (address is Inet4Address && address.isSiteLocalAddress) {
+                        val bytes = address.address
+                        candidates += "${bytes[0].toInt() and 0xff}.${bytes[1].toInt() and 0xff}." +
+                            "${bytes[2].toInt() and 0xff}."
+                    }
+                }
+            }
+        }
+        return candidates.firstOrNull() ?: ""
     }
 
     fun removeContact(contactId: String) {
@@ -382,6 +475,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private fun log(message: String) {
         val line = "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}  $message"
+        android.util.Log.d("Mithaq", message)
         synchronized(logLock) {
             logLines.addFirst(line)
             while (logLines.size > 200) logLines.removeLast()
@@ -411,6 +505,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 )
             },
             discovered = discovery.known(),
+            nearbyVisible = discoverable,
             registeredApps = apps,
             sessions = connections.allSessions().map { it.contactId },
             log = synchronized(logLock) { logLines.toList() },
@@ -424,6 +519,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         tcpPort = 0,
         contacts = emptyList(),
         discovered = emptyList(),
+        nearbyVisible = true,
         registeredApps = emptyList(),
         sessions = emptyList(),
         log = emptyList(),
@@ -436,6 +532,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         const val STREAM_UNKNOWN = -1
         const val STREAM_CLOSED = -2
         const val MAX_CHUNK = 128 * 1024
+        private const val NEARBY_TTL_MS = 20_000L
+        private const val KEY_DISCOVERABLE = "discoverable"
 
         @Volatile
         private var instance: MithaqEngine? = null
