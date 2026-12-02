@@ -183,3 +183,30 @@ private class QrAnalyzer(private val onResult: (String) -> Unit) : ImageAnalysis
         }
     }
 }
+
+/** Small QR glyph for toolbar actions. */
+@Composable
+fun QrGlyph(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(24.dp)) {
+        val unit = size.minDimension / 7f
+        fun finder(x: Int, y: Int) {
+            drawRect(
+                tint,
+                topLeft = Offset(x * unit + unit * 0.25f, y * unit + unit * 0.25f),
+                size = Size(unit * 2.5f, unit * 2.5f),
+                style = Stroke(width = unit * 0.55f),
+            )
+            drawRect(
+                tint,
+                topLeft = Offset((x + 1) * unit + unit * 0.15f, (y + 1) * unit + unit * 0.15f),
+                size = Size(unit * 0.7f, unit * 0.7f),
+            )
+        }
+        finder(0, 0); finder(4, 0); finder(0, 4)
+        drawRect(tint, topLeft = Offset(4 * unit, 4 * unit), size = Size(unit, unit))
+        drawRect(tint, topLeft = Offset(6 * unit, 4 * unit), size = Size(unit, unit))
+        drawRect(tint, topLeft = Offset(5 * unit, 5 * unit), size = Size(unit, unit))
+        drawRect(tint, topLeft = Offset(4 * unit, 6 * unit), size = Size(unit, unit))
+        drawRect(tint, topLeft = Offset(6 * unit, 6 * unit), size = Size(unit, unit))
+    }
+}

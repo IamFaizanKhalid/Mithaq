@@ -39,6 +39,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -80,6 +81,7 @@ import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.ui.MithaqTheme
 import com.iamfaizankhalid.mithaq.ui.QrCodeImage
+import com.iamfaizankhalid.mithaq.ui.QrGlyph
 import com.iamfaizankhalid.mithaq.ui.QrScannerDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -175,6 +177,14 @@ private fun MithaqApp(engine: MithaqEngine) {
                         if (tab == Tab.CONTACTS) "Mithaq" else tab.label,
                         fontWeight = FontWeight.SemiBold,
                     )
+                },
+                actions = {
+                    IconButton(onClick = {
+                        qrBaseline = state.sessions.toSet()
+                        showQr = true
+                    }) {
+                        QrGlyph(tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
