@@ -1,6 +1,8 @@
 package com.iamfaizankhalid.mithaq.core
 
 import android.content.Context
+import android.os.Build
+import android.provider.Settings
 import android.util.Base64
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.core.contacts.Contact
@@ -148,8 +150,20 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     // ---- Identity and contacts -------------------------------------------------
 
-    fun displayName(): String =
-        profile.displayName.ifBlank { "Mithaq ${identity.contactId.takeLast(4)}" }
+    fun displayName(): String = profile.displayName.ifBlank { deviceName() }
+
+    /** Human name of this phone, used until the user picks a name. */
+    fun deviceName(): String {
+        val configured = runCatching {
+            Settings.Global.getString(appContext.contentResolver, Settings.Global.DEVICE_NAME)
+        }.getOrNull()
+        return configured?.trim()?.takeIf { it.isNotEmpty() }
+            ?: Build.MODEL?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "This device"
+    }
+
+    /** This device's current Wi-Fi IPv4 address, if connected. */
+    fun localAddress(): String = localIpv4() ?: "Not on Wi-Fi"
 
     fun setDisplayName(value: String) {
         profile.displayName = value
@@ -233,7 +247,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /** The local IPv4 subnet prefix, e.g. "192.168.100.". */
     fun localSubnetPrefix(): String {
-        val candidates = LinkedHashSet<String>()
+        val address = localIpv4() ?: return ""
+        val bytes = address.split(".")
+        return if (bytes.size == 4) "${bytes[0]}.${bytes[1]}.${bytes[2]}." else ""
+    }
+
+    private fun localIpv4(): String? {
+        var fallback: String? = null
         runCatching {
             val all = NetworkInterface.getNetworkInterfaces().toList()
             val ordered = all.filter { it.name.startsWith("wlan") || it.name.startsWith("swlan") } + all
@@ -241,14 +261,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 if (!network.isUp || network.isLoopback) return@forEach
                 network.inetAddresses.toList().forEach { address ->
                     if (address is Inet4Address && address.isSiteLocalAddress) {
-                        val bytes = address.address
-                        candidates += "${bytes[0].toInt() and 0xff}.${bytes[1].toInt() and 0xff}." +
-                            "${bytes[2].toInt() and 0xff}."
+                        val value = address.hostAddress ?: return@forEach
+                        if (network.name.startsWith("wlan")) return value
+                        if (fallback == null) fallback = value
                     }
                 }
             }
         }
-        return candidates.firstOrNull() ?: ""
+        return fallback
     }
 
     fun removeContact(contactId: String) {
