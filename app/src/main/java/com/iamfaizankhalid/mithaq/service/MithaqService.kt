@@ -193,8 +193,13 @@ class MithaqService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
-        applications.values.forEach { it.detach() }
-        applications.clear()
+        // The engine lives in the app process and outlives this service. When
+        // the last client unbinds, drop its registrations too so a dead app is
+        // not advertised or handed streams it can no longer read.
+        applications.keys.toList().forEach { appId ->
+            applications.remove(appId)?.detach()
+            engine.unregisterApplication(appId)
+        }
         super.onDestroy()
     }
 
