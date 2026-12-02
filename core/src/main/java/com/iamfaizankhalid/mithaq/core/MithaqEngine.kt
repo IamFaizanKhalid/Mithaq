@@ -18,6 +18,7 @@ import com.iamfaizankhalid.mithaq.core.session.PeerConnection
 import com.iamfaizankhalid.mithaq.core.session.PeerConnectionHost
 import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.core.session.StreamBuffer
+import com.iamfaizankhalid.mithaq.core.transport.BleTransport
 import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +53,14 @@ data class ContactView(
     val lastConnectedAtEpochMs: Long,
 )
 
+data class BluetoothPeerView(
+    val mac: String,
+    val displayName: String,
+    val psm: Int,
+    val tag: String,
+    val knownContactId: String?,
+)
+
 data class AppView(
     val appId: String,
     val protocolVersion: Int,
@@ -70,6 +79,10 @@ data class EngineSnapshot(
     val nearbyVisible: Boolean,
     val registeredApps: List<String>,
     val apps: List<AppView>,
+    val bluetoothPeers: List<BluetoothPeerView>,
+    val bluetoothEnabled: Boolean,
+    val bluetoothSupported: Boolean,
+    val bluetoothReady: Boolean,
     val sessions: List<String>,
     val log: List<String>,
 )
@@ -92,6 +105,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private var discoverable: Boolean = prefs.getBoolean(KEY_DISCOVERABLE, true)
 
     private val transport = TcpTransport()
+    private val ble = BleTransport(appContext, ::log).also {
+        it.setLocalNameProvider { displayName() }
+        it.setLocalTagProvider { BleTransport.tagFor(identity.publicKey) }
+    }
     private val discovery = LanDiscovery(
         identity = identity,
         localDisplayName = { displayName() },
@@ -106,6 +123,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         contacts = contacts,
         transport = transport,
         discovery = discovery,
+        ble = ble,
+        localCard = { inviteCode() },
         discoverable = { discoverable },
         scope = scope,
         localApps = ::registeredAppIds,
@@ -241,6 +260,36 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         discovery.prune(NEARBY_TTL_MS)
         refresh()
         scope.launch { discovery.announce() }
+    }
+
+    /** Retries Bluetooth after runtime permissions are granted. */
+    fun retryBluetooth() {
+        if (ble.isRunning()) return
+        connections.restartBluetooth()
+        refresh()
+    }
+
+    /** Connects to a Bluetooth-only peer found by the LE scan. */
+    suspend fun addBluetoothPeer(tag: String): String {
+        val alreadyKnown = contacts.all().map { it.contactId }.toSet()
+        val label = ble.freshest(tag, 60_000)?.name ?: "That device"
+        var lastError = "Could not reach $label"
+        repeat(60) {
+            val peer = ble.freshest(tag) ?: run {
+                lastError = "Could not reach $label"
+                kotlinx.coroutines.delay(400)
+                return@repeat
+            }
+            val (contactId, name) = connections.addBluetooth(peer)
+            if (contactId.isNotEmpty()) {
+                refresh()
+                return if (contactId in alreadyKnown) "$name is already a contact"
+                else "Added $name, connecting…"
+            }
+            lastError = name
+            kotlinx.coroutines.delay(400)
+        }
+        return lastError
     }
 
     /** Adds a contact by dialing a LAN address directly (no invite code). */
@@ -605,6 +654,25 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             nearbyVisible = discoverable,
             registeredApps = apps,
             apps = appViews(),
+            bluetoothPeers = run {
+                val known = contacts.all().associateBy { BleTransport.tagFor(it.publicKey) }
+                ble.peers()
+                    .sortedByDescending { it.lastSeenEpochMs }
+                    .distinctBy { it.tag }
+                    .map {
+                        val contact = known[it.tag]
+                        BluetoothPeerView(
+                            mac = it.mac,
+                            displayName = contact?.displayName ?: it.name,
+                            psm = it.psm,
+                            tag = it.tag,
+                            knownContactId = contact?.contactId,
+                        )
+                    }
+            },
+            bluetoothEnabled = ble.enabled(),
+            bluetoothSupported = ble.supported(),
+            bluetoothReady = ble.isRunning(),
             sessions = connections.allSessions().map { it.contactId },
             log = synchronized(logLock) { logLines.toList() },
         )
@@ -620,6 +688,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         nearbyVisible = true,
         registeredApps = emptyList(),
         apps = emptyList(),
+        bluetoothPeers = emptyList(),
+        bluetoothEnabled = false,
+        bluetoothSupported = false,
+        bluetoothReady = false,
         sessions = emptyList(),
         log = emptyList(),
     )

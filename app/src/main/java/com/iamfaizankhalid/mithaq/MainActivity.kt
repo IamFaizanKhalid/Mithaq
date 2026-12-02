@@ -2,6 +2,7 @@ package com.iamfaizankhalid.mithaq
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -152,6 +153,31 @@ private fun MithaqApp(engine: MithaqEngine) {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) showScanner = true else notify("Camera permission is needed to scan QR codes")
+    }
+
+    val bluetoothPermissions = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { engine.retryBluetooth() }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val wanted = listOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+            ).filter {
+                ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (wanted.isEmpty()) engine.retryBluetooth() else bluetoothPermissions.launch(wanted.toTypedArray())
+        } else if (ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            bluetoothPermissions.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION))
+        } else {
+            engine.retryBluetooth()
+        }
     }
 
     fun applyCode(text: String) {
@@ -829,14 +855,20 @@ private fun ContactDialog(
                             InfoRow(
                                 "Connected via",
                                 when {
+                                    contact.reachability == Reachability.REACHABLE &&
+                                        contact.usesBluetooth() -> "Bluetooth · direct"
                                     contact.reachability == Reachability.REACHABLE ->
                                         "Wi-Fi · local network"
+                                    contact.usesBluetooth() -> "Bluetooth · last used"
                                     contact.endpoint != null -> "Wi-Fi · last used"
                                     else -> "Not connected yet"
                                 },
                             )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("IP address", contact.endpoint?.substringBeforeLast(":") ?: "—")
+                            InfoRow(
+                                if (contact.usesBluetooth()) "Bluetooth address" else "IP address",
+                                contact.endpoint?.substringBeforeLast(":") ?: "—",
+                            )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             InfoRow("Last connected", formatTime(contact.lastConnectedAtEpochMs))
                         }
@@ -1063,6 +1095,66 @@ private fun NearbySection(
             }
         }
     }
+    Spacer(Modifier.height(24.dp))
+    Text("Bluetooth", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Works with Wi-Fi off. No internet or third-party service is used.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(8.dp))
+    when {
+        !state.bluetoothSupported -> Text(
+            "Bluetooth discovery needs Android 10 or newer.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        !state.bluetoothEnabled -> Text(
+            "Turn on Bluetooth to find devices without Wi-Fi.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        !state.bluetoothReady -> Text(
+            "Allow nearby-device access in system settings to use Bluetooth.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        state.bluetoothPeers.isEmpty() -> Text(
+            "Looking for Bluetooth devices…",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        else -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            val scope = rememberCoroutineScope()
+            state.bluetoothPeers.forEach { peer ->
+                val known = state.contacts.firstOrNull { it.contactId == peer.knownContactId }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Avatar(peer.displayName, size = 38)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(peer.displayName, style = MaterialTheme.typography.bodyLarge)
+                        if (known != null) {
+                            Text(
+                                "Already a contact",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    if (known == null) {
+                        TextButton(onClick = {
+                            scope.launch {
+                                onNotify(engine.addBluetoothPeer(peer.tag))
+                            }
+                        }) { Text("Add") }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -1120,6 +1212,11 @@ private fun InviteSection(
         TextButton(onClick = onBack) { Text("Back") }
     }
 }
+
+private val bluetoothAddress = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
+private fun ContactView.usesBluetooth(): Boolean =
+    endpoint?.substringBeforeLast(":")?.let { bluetoothAddress.matches(it) } == true
 
 private fun statusLabel(code: Int): String = when (code) {
     Reachability.REACHABLE -> "Online"
