@@ -104,6 +104,14 @@ class NatTraversal(
     private suspend fun loop(port: Int) {
         var loggedNone = false
         while (!stopped) {
+            if (!onLocalNetwork()) {
+                if (!loggedNone) {
+                    loggedNone = true
+                    log("nat: no Wi-Fi or Ethernet uplink; skipping port mapping")
+                }
+                delay(RETRY_INTERVAL_MS)
+                continue
+            }
             val current = mapping
             val now = System.currentTimeMillis()
             val needsMapping = current == null || current.expiresAtEpochMs - now < RENEW_BEFORE_MS
