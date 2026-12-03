@@ -97,6 +97,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val engine = MithaqEngine.get(applicationContext)
+        runCatching {
+            startForegroundService(Intent(this, MithaqService::class.java))
+        }
         val initialTab = if (intent.getStringExtra(MithaqSdk.EXTRA_TAB) == MithaqSdk.TAB_APPS) {
             Tab.APPS
         } else {

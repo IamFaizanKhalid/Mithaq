@@ -246,7 +246,14 @@ class MithaqService : Service() {
     override fun onCreate() {
         super.onCreate()
         engine.start()
+        MithaqNotifier.ensureChannels(this)
+        startForeground(
+            MithaqNotifier.SERVICE_NOTIFICATION_ID,
+            MithaqNotifier.serviceNotification(this),
+        )
     }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     override fun onBind(intent: Intent?): IBinder = binder
 

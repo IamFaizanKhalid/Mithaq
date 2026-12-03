@@ -133,6 +133,9 @@ class MithaqClient(
         val intent = Intent(MithaqSdk.SERVICE_ACTION).apply {
             setClassName(MithaqSdk.SERVICE_PACKAGE, MithaqSdk.SERVICE_CLASS)
         }
+        // Keep Mithaq alive for messages even when this app is backgrounded.
+        // The service starts its own low-priority foreground notification.
+        runCatching { appContext.startForegroundService(intent) }
         bound = runCatching {
             appContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
         }.getOrDefault(false)
