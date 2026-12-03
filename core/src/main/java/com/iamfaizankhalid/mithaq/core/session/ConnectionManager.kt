@@ -588,8 +588,9 @@ class ConnectionManager(
             val localIsInitiator = identity.contactId < session.contactId
             if (existing != null && existing.isAlive() && existing !== session) {
                 // A faster path always wins. Between two links of the same
-                // kind, prefer the direction both sides expect, so a pair of
-                // simultaneous dials cannot leave two sessions in place.
+                // kind, keep the one initiated by the lower ContactID. Both
+                // sides compute the same answer, so simultaneous dials cannot
+                // leave two sessions in place.
                 val keepExisting = when {
                     existing.transport != session.transport ->
                         existing.transport.rank > session.transport.rank
@@ -632,14 +633,13 @@ class ConnectionManager(
 
     /**
      * A Bluetooth connection is enough to start, but a shared LAN is faster
-     * and cheaper. When a Bluetooth session is adopted, the peer with the
-     * lower ContactID looks for the same contact on the local network and
-     * dials it. Exactly one side dials, and the new Wi-Fi session replaces
-     * the Bluetooth one instead of running beside it.
+     * and cheaper. Both sides look for the same contact on the local network
+     * and dial it, because only one side may be able to reach the other
+     * across routers. Simultaneous dials are harmless: [adopt] keeps the
+     * connection initiated by the lower ContactID and closes the duplicate.
      */
     private fun maybeUpgrade(connection: PeerConnection) {
         if (connection.transport != PeerTransport.BLUETOOTH) return
-        if (identity.contactId >= connection.contactId) return
         if (!upgrades.add(connection.contactId)) return
         scope.launch(Dispatchers.IO) {
             try {
