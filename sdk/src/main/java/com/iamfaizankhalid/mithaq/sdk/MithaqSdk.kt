@@ -4,7 +4,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 
 /**
  * Stable, application-facing entry points into Mithaq.
@@ -102,6 +104,15 @@ class MithaqClient(
         }
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val rebind = object : Runnable {
+        override fun run() {
+            if (closed || service != null) return
+            bind()
+            mainHandler.postDelayed(this, REBIND_INTERVAL_MS)
+        }
+    }
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val bound = IMithaqService.Stub.asInterface(binder)
@@ -111,24 +122,39 @@ class MithaqClient(
 
         override fun onServiceDisconnected(name: ComponentName?) {
             service = null
+            bound = false
             events.onServiceDisconnected()
+            scheduleRebind()
         }
 
         override fun onBindingDied(name: ComponentName?) {
             service = null
-            bind()
+            bound = false
+            scheduleRebind()
         }
 
         override fun onNullBinding(name: ComponentName?) {
             service = null
+            bound = false
             events.onServiceDisconnected()
+            scheduleRebind()
         }
     }
 
     @Volatile
     private var bound = false
 
+    @Volatile
+    private var closed = false
+
+    private fun scheduleRebind() {
+        if (closed) return
+        mainHandler.removeCallbacks(rebind)
+        mainHandler.postDelayed(rebind, REBIND_INTERVAL_MS)
+    }
+
     fun bind(): Boolean {
+        closed = false
         if (bound) return true
         val intent = Intent(MithaqSdk.SERVICE_ACTION).apply {
             setClassName(MithaqSdk.SERVICE_PACKAGE, MithaqSdk.SERVICE_CLASS)
@@ -139,14 +165,21 @@ class MithaqClient(
         bound = runCatching {
             appContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
         }.getOrDefault(false)
+        if (!bound) scheduleRebind()
         return bound
     }
 
     fun unbind() {
+        closed = true
+        mainHandler.removeCallbacks(rebind)
         if (!bound) return
         bound = false
         service = null
         runCatching { appContext.unbindService(connection) }
+    }
+
+    private companion object {
+        const val REBIND_INTERVAL_MS = 2_000L
     }
 
     fun register(appId: String, protocolVersion: Int, discoverable: Boolean): Boolean {
