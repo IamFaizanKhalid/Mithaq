@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -76,6 +77,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.iamfaizankhalid.mithaq.core.AppView
 import com.iamfaizankhalid.mithaq.core.ContactView
 import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
@@ -415,12 +417,13 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
 
     val pendingApp = state.apps.firstOrNull { !it.approved && !it.revoked }
     if (pendingApp != null && pendingApp.appId != dismissedAccess) {
+        val pendingLabel = appLabel(pendingApp.appId)
         AlertDialog(
             onDismissRequest = { dismissedAccess = pendingApp.appId },
-            title = { Text("Allow ${appLabel(pendingApp.appId)}?") },
+            title = { Text("Allow $pendingLabel?") },
             text = {
                 Text(
-                    "${appLabel(pendingApp.appId)} wants to see your contacts and open " +
+                    "$pendingLabel wants to see your contacts and open " +
                         "connections. Nothing is shared until you allow it.",
                 )
             },
@@ -429,7 +432,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                     engine.allowApplication(pendingApp.appId)
                     MithaqNotifier.cancelAccess(context, pendingApp.appId)
                     dismissedAccess = pendingApp.appId
-                    notify("${appLabel(pendingApp.appId)} allowed")
+                    notify("$pendingLabel allowed")
                 }) { Text("Allow") }
             },
             dismissButton = {
@@ -441,7 +444,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                         engine.revokeApplication(pendingApp.appId)
                         MithaqNotifier.cancelAccess(context, pendingApp.appId)
                         dismissedAccess = pendingApp.appId
-                        notify("${appLabel(pendingApp.appId)} blocked")
+                        notify("$pendingLabel blocked")
                     }) { Text("Block") }
                 }
             },
@@ -760,7 +763,7 @@ private fun AppsScreen(
     modifier: Modifier,
     onNotify: (String) -> Unit,
 ) {
-    val context = LocalContext.current
+    var selected by remember { mutableStateOf<AppView?>(null) }
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(16.dp),
@@ -795,6 +798,7 @@ private fun AppsScreen(
         }
         items(state.apps, key = { it.appId }) { app ->
             Card(
+                modifier = Modifier.fillMaxWidth().clickable { selected = app },
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                 ),
@@ -819,12 +823,7 @@ private fun AppsScreen(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            when {
-                                app.revoked -> "Access revoked"
-                                !app.approved -> "Waiting for your approval"
-                                app.running -> "Access allowed · running"
-                                else -> "Access allowed · not running"
-                            },
+                            appStatus(app),
                             style = MaterialTheme.typography.bodySmall,
                             color = when {
                                 app.revoked -> MaterialTheme.colorScheme.error
@@ -832,48 +831,109 @@ private fun AppsScreen(
                                 else -> MaterialTheme.colorScheme.primary
                             },
                         )
-                        if (app.approved) {
-                            if (app.approvedAtEpochMs > 0L) {
-                                AppDetail("Granted", dateTime(app.approvedAtEpochMs))
-                            }
-                            if (app.lastActiveEpochMs > 0L) {
-                                AppDetail("Last active", relativeTime(app.lastActiveEpochMs))
-                            }
-                            AppDetail(
-                                "Connections",
-                                if (app.openStreams == 0) {
-                                    "None"
-                                } else {
-                                    "${app.activeContacts} contact" +
-                                        (if (app.activeContacts == 1) "" else "s") +
-                                        " · ${app.openStreams} open"
-                                },
-                            )
-                            if (app.protocolVersion > 0) {
-                                AppDetail("Protocol", "v${app.protocolVersion}")
-                            }
-                        } else if (app.lastActiveEpochMs > 0L) {
-                            AppDetail("Requested", relativeTime(app.lastActiveEpochMs))
-                        }
                     }
-                    if (!app.approved) {
-                        TextButton(onClick = {
-                            engine.allowApplication(app.appId)
-                            MithaqNotifier.cancelAccess(context, app.appId)
-                            onNotify("${appLabel(app.appId)} allowed")
-                        }) { Text("Allow") }
-                    } else {
-                        TextButton(onClick = {
-                            engine.revokeApplication(app.appId)
-                            MithaqNotifier.cancelAccess(context, app.appId)
-                            onNotify("${appLabel(app.appId)} access revoked")
-                        }) { Text("Revoke") }
-                    }
+                    Text(
+                        "›",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
         item { Spacer(Modifier.height(24.dp)) }
     }
+    selected?.let { app ->
+        AppDetailsDialog(
+            app = app,
+            engine = engine,
+            onDismiss = { selected = null },
+            onNotify = onNotify,
+        )
+    }
+}
+
+private fun appStatus(app: AppView): String = when {
+    app.revoked -> "Access revoked"
+    !app.approved -> "Waiting for your approval"
+    app.running -> "Access allowed · running"
+    else -> "Access allowed · not running"
+}
+
+@Composable
+private fun AppDetailsDialog(
+    app: AppView,
+    engine: MithaqEngine,
+    onDismiss: () -> Unit,
+    onNotify: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val label = appLabel(app.appId)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(label) },
+        text = {
+            Column {
+                Text(
+                    app.appId,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    appStatus(app),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = when {
+                        app.revoked -> MaterialTheme.colorScheme.error
+                        !app.approved -> MaterialTheme.colorScheme.tertiary
+                        else -> MaterialTheme.colorScheme.primary
+                    },
+                )
+                if (app.approved) {
+                    if (app.approvedAtEpochMs > 0L) {
+                        AppDetail("Granted", dateTime(app.approvedAtEpochMs))
+                    }
+                    if (app.lastActiveEpochMs > 0L) {
+                        AppDetail("Last active", relativeTime(app.lastActiveEpochMs))
+                    }
+                    AppDetail(
+                        "Connections",
+                        if (app.openStreams == 0) {
+                            "None"
+                        } else {
+                            "${app.activeContacts} contact" +
+                                (if (app.activeContacts == 1) "" else "s") +
+                                " · ${app.openStreams} open"
+                        },
+                    )
+                    if (app.protocolVersion > 0) {
+                        AppDetail("Protocol", "v${app.protocolVersion}")
+                    }
+                } else if (app.lastActiveEpochMs > 0L) {
+                    AppDetail("Requested", relativeTime(app.lastActiveEpochMs))
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (app.approved) {
+                    engine.revokeApplication(app.appId)
+                    MithaqNotifier.cancelAccess(context, app.appId)
+                    onNotify("$label access revoked")
+                } else {
+                    engine.allowApplication(app.appId)
+                    MithaqNotifier.cancelAccess(context, app.appId)
+                    onNotify("$label allowed")
+                }
+                onDismiss()
+            }) {
+                Text(if (app.approved) "Revoke" else "Allow")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
 }
 
 @Composable
@@ -1223,9 +1283,18 @@ private fun formatTime(epochMs: Long): String {
         .format(java.util.Date(epochMs))
 }
 
-private fun appLabel(appId: String): String =
-    if (appId == "najwa.messaging") "Najwa"
-    else appId.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+@Composable
+private fun appLabel(appId: String): String {
+    val context = LocalContext.current
+    return remember(appId) {
+        runCatching {
+            val pm = context.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(appId, 0)).toString()
+        }.getOrElse {
+            appId.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+        }
+    }
+}
 
 private enum class AddMode { NEARBY, IP, INVITE }
 

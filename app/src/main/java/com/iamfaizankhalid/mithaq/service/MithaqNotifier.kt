@@ -26,10 +26,13 @@ object MithaqNotifier {
     const val ACTION_DENY = "com.iamfaizankhalid.mithaq.APP_ACCESS_DENY"
     const val EXTRA_APP_ID = "com.iamfaizankhalid.mithaq.extra.APP_ID"
 
-    fun appLabel(appId: String): String = when (appId) {
-        "najwa.messaging" -> "Najwa"
-        else -> appId
-    }
+    fun appLabel(context: Context, appId: String): String =
+        runCatching {
+            val pm = context.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(appId, 0)).toString()
+        }.getOrElse {
+            appId.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+        }
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -85,7 +88,7 @@ object MithaqNotifier {
         ) {
             return
         }
-        val label = appLabel(appId)
+        val label = appLabel(context, appId)
         val open = Intent(context, MainActivity::class.java)
             .putExtra(MithaqSdk.EXTRA_TAB, MithaqSdk.TAB_APPS)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
