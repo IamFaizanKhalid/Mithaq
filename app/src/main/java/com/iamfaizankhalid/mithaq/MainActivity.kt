@@ -1,6 +1,7 @@
 package com.iamfaizankhalid.mithaq
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -80,6 +81,8 @@ import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
+import com.iamfaizankhalid.mithaq.service.MithaqNotifier
+import com.iamfaizankhalid.mithaq.service.MithaqService
 import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.ui.BrandMark
 import com.iamfaizankhalid.mithaq.ui.MithaqTheme
@@ -128,6 +131,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var showScanner by remember { mutableStateOf(false) }
     var qrBaseline by remember { mutableStateOf(emptySet<String>()) }
     var selectedId by remember { mutableStateOf<String?>(null) }
+    var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
 
     fun notify(text: String) {
         scope.launch { snackbar.showSnackbar(text) }
@@ -400,6 +404,41 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 }
             },
             onDismiss = { showScanner = false },
+        )
+    }
+
+    val pendingApp = state.apps.firstOrNull { !it.approved && !it.revoked }
+    if (pendingApp != null && pendingApp.appId != dismissedAccess) {
+        AlertDialog(
+            onDismissRequest = { dismissedAccess = pendingApp.appId },
+            title = { Text("Allow ${appLabel(pendingApp.appId)}?") },
+            text = {
+                Text(
+                    "${appLabel(pendingApp.appId)} wants to see your contacts and open " +
+                        "connections. Nothing is shared until you allow it.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    engine.allowApplication(pendingApp.appId)
+                    MithaqNotifier.cancelAccess(context, pendingApp.appId)
+                    dismissedAccess = pendingApp.appId
+                    notify("${appLabel(pendingApp.appId)} allowed")
+                }) { Text("Allow") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        dismissedAccess = pendingApp.appId
+                    }) { Text("Not now") }
+                    TextButton(onClick = {
+                        engine.revokeApplication(pendingApp.appId)
+                        MithaqNotifier.cancelAccess(context, pendingApp.appId)
+                        dismissedAccess = pendingApp.appId
+                        notify("${appLabel(pendingApp.appId)} blocked")
+                    }) { Text("Block") }
+                }
+            },
         )
     }
 }
@@ -715,6 +754,7 @@ private fun AppsScreen(
     modifier: Modifier,
     onNotify: (String) -> Unit,
 ) {
+    val context = LocalContext.current
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(16.dp),
@@ -789,11 +829,13 @@ private fun AppsScreen(
                     if (!app.approved) {
                         TextButton(onClick = {
                             engine.allowApplication(app.appId)
+                            MithaqNotifier.cancelAccess(context, app.appId)
                             onNotify("${appLabel(app.appId)} allowed")
                         }) { Text("Allow") }
                     } else {
                         TextButton(onClick = {
                             engine.revokeApplication(app.appId)
+                            MithaqNotifier.cancelAccess(context, app.appId)
                             onNotify("${appLabel(app.appId)} access revoked")
                         }) { Text("Revoke") }
                     }

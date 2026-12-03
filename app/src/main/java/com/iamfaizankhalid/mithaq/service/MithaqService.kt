@@ -68,6 +68,7 @@ class MithaqService : Service() {
         applications.remove(appId)?.detach()
         registeredUids.entries.removeIf { it.value == appId }
         streamOwners.entries.removeIf { it.value == appId }
+        MithaqNotifier.cancelAccess(this, appId)
         engine.unregisterApplication(appId)
     }
 
@@ -120,6 +121,9 @@ class MithaqService : Service() {
                     }
                 },
             )
+            if (engine.applicationState(appId) == MithaqEngine.STATE_PENDING) {
+                MithaqNotifier.notifyAccessRequest(this@MithaqService, appId)
+            }
         }
 
         override fun unregisterApplication(appId: String?) {
