@@ -91,6 +91,9 @@ import com.iamfaizankhalid.mithaq.ui.QrGlyph
 import com.iamfaizankhalid.mithaq.ui.QrScannerDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -809,10 +812,18 @@ private fun AppsScreen(
                             fontWeight = FontWeight.Medium,
                         )
                         Text(
+                            app.appId,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
                             when {
                                 app.revoked -> "Access revoked"
                                 !app.approved -> "Waiting for your approval"
-                                else -> "Access allowed"
+                                app.running -> "Access allowed · running"
+                                else -> "Access allowed · not running"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = when {
@@ -821,12 +832,28 @@ private fun AppsScreen(
                                 else -> MaterialTheme.colorScheme.primary
                             },
                         )
-                        if (app.approved && app.openStreams > 0) {
-                            Text(
-                                "${app.openStreams} open connection${if (app.openStreams == 1) "" else "s"}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
+                        if (app.approved) {
+                            if (app.approvedAtEpochMs > 0L) {
+                                AppDetail("Granted", dateTime(app.approvedAtEpochMs))
+                            }
+                            if (app.lastActiveEpochMs > 0L) {
+                                AppDetail("Last active", relativeTime(app.lastActiveEpochMs))
+                            }
+                            AppDetail(
+                                "Connections",
+                                if (app.openStreams == 0) {
+                                    "None"
+                                } else {
+                                    "${app.activeContacts} contact" +
+                                        (if (app.activeContacts == 1) "" else "s") +
+                                        " · ${app.openStreams} open"
+                                },
                             )
+                            if (app.protocolVersion > 0) {
+                                AppDetail("Protocol", "v${app.protocolVersion}")
+                            }
+                        } else if (app.lastActiveEpochMs > 0L) {
+                            AppDetail("Requested", relativeTime(app.lastActiveEpochMs))
                         }
                     }
                     if (!app.approved) {
@@ -846,6 +873,36 @@ private fun AppsScreen(
             }
         }
         item { Spacer(Modifier.height(24.dp)) }
+    }
+}
+
+@Composable
+private fun AppDetail(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth().padding(top = 3.dp)) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(84.dp),
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
+
+private fun dateTime(epochMs: Long): String =
+    SimpleDateFormat("d MMM, HH:mm", Locale.getDefault()).format(Date(epochMs))
+
+private fun relativeTime(epochMs: Long): String {
+    val seconds = ((System.currentTimeMillis() - epochMs) / 1000).coerceAtLeast(0)
+    return when {
+        seconds < 60 -> "Just now"
+        seconds < 3_600 -> "${seconds / 60} min ago"
+        seconds < 86_400 -> "${seconds / 3_600} h ago"
+        else -> "${seconds / 86_400} d ago"
     }
 }
 

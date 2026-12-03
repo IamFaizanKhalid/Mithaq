@@ -74,8 +74,11 @@ data class AppView(
     val protocolVersion: Int,
     val lastActiveEpochMs: Long,
     val openStreams: Int,
+    val activeContacts: Int,
     val approved: Boolean,
     val revoked: Boolean,
+    val approvedAtEpochMs: Long,
+    val running: Boolean,
 )
 
 data class EngineSnapshot(
@@ -145,6 +148,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
     private val appLastActive = ConcurrentHashMap<String, Long>()
+    private val appApprovedAt = ConcurrentHashMap<String, Long>()
     private val revokedApps: MutableSet<String> =
         java.util.Collections.synchronizedSet(
             prefs.getStringSet(KEY_REVOKED_APPS, emptySet())!!.toMutableSet(),
@@ -162,6 +166,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val remoteApps = ConcurrentHashMap<String, List<String>>()
     private val logLines = ArrayDeque<String>()
     private val logLock = Any()
+
+    init {
+        prefs.all.forEach { (key, value) ->
+            if (key.startsWith(KEY_APP_APPROVED_AT_PREFIX) && value is Long) {
+                appApprovedAt[key.removePrefix(KEY_APP_APPROVED_AT_PREFIX)] = value
+            }
+        }
+    }
 
     private val _state = MutableStateFlow(emptySnapshot())
     val state: StateFlow<EngineSnapshot> = _state.asStateFlow()
@@ -526,6 +538,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun revokeApplication(appId: String) {
         revokedApps.add(appId)
         approvedApps.remove(appId)
+        appApprovedAt.remove(appId)
+        prefs.edit().remove(KEY_APP_APPROVED_AT_PREFIX + appId).apply()
         persistAppAccess()
         appLastActive[appId] = System.currentTimeMillis()
         closeStreamsFor(appId, "access revoked")
@@ -538,8 +552,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun allowApplication(appId: String) {
         revokedApps.remove(appId)
         approvedApps.add(appId)
+        val now = System.currentTimeMillis()
+        appApprovedAt[appId] = now
+        prefs.edit().putLong(KEY_APP_APPROVED_AT_PREFIX + appId, now).apply()
         persistAppAccess()
-        appLastActive[appId] = System.currentTimeMillis()
+        appLastActive[appId] = now
         callbacks[appId]?.callback?.onServiceState(STATE_REGISTERED)
         log("app: allowed $appId")
         connections.broadcastAvailability()
@@ -575,13 +592,17 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             ).toSortedSet()
         return ids.map { appId ->
             val app = callbacks[appId]
+            val appStreams = streams.values.filter { it.appId == appId }
             AppView(
                 appId = appId,
                 protocolVersion = app?.protocolVersion ?: 0,
                 lastActiveEpochMs = appLastActive[appId] ?: 0L,
-                openStreams = streams.values.count { it.appId == appId },
+                openStreams = appStreams.size,
+                activeContacts = appStreams.mapTo(HashSet()) { it.contactId }.size,
                 approved = isApplicationApproved(appId),
                 revoked = synchronized(revokedApps) { revokedApps.contains(appId) },
+                approvedAtEpochMs = appApprovedAt[appId] ?: 0L,
+                running = app != null,
             )
         }
     }
@@ -1024,6 +1045,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_DISCOVERABLE = "discoverable"
         private const val KEY_REVOKED_APPS = "revokedApps"
         private const val KEY_APPROVED_APPS = "approvedApps"
+        private const val KEY_APP_APPROVED_AT_PREFIX = "appApprovedAt."
 
         @Volatile
         private var instance: MithaqEngine? = null
