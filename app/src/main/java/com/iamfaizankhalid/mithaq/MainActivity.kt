@@ -1607,9 +1607,9 @@ private fun contactStatusColor(contact: ContactView): Color = when {
 }
 
 private fun statusLabel(code: Int): String = when (code) {
-    Reachability.REACHABLE -> "Online"
+    Reachability.REACHABLE -> "Connected"
     Reachability.CONNECTING -> "Connecting…"
-    Reachability.UNREACHABLE -> "Offline"
+    Reachability.UNREACHABLE -> "Not available"
     else -> "Not connected"
 }
 
