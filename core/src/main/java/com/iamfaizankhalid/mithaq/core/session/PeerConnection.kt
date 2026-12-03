@@ -117,7 +117,8 @@ interface PeerConnectionHost {
  */
 enum class PeerTransport(val rank: Int, val label: String) {
     BLUETOOTH(0, "Bluetooth"),
-    WI_FI(1, "Wi-Fi"),
+    WIFI_DIRECT(1, "Wi-Fi Direct"),
+    WI_FI(2, "Wi-Fi"),
 }
 
 class PeerConnection(

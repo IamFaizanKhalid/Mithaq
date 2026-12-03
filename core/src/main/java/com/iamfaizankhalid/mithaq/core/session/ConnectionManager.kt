@@ -20,6 +20,7 @@ import com.iamfaizankhalid.mithaq.core.transport.BleTransport
 import com.iamfaizankhalid.mithaq.core.transport.DuplexChannel
 import com.iamfaizankhalid.mithaq.core.transport.TcpChannel
 import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
+import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
 import com.iamfaizankhalid.mithaq.core.util.Base32
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -54,6 +55,7 @@ class ConnectionManager(
     private val transport: TcpTransport,
     private val discovery: LanDiscovery,
     private val ble: BleTransport,
+    private val wifiDirect: WifiP2pTransport,
     private val localCard: () -> String,
     private val discoverable: () -> Boolean,
     private val scope: CoroutineScope,
@@ -77,17 +79,20 @@ class ConnectionManager(
         transport.start { channel -> handleInbound(channel) }
         discovery.start()
         ble.start { channel -> handleInboundBle(channel) }
+        wifiDirect.start()
     }
 
     fun restartBluetooth() {
         ble.stop()
         ble.start { channel -> handleInboundBle(channel) }
+        wifiDirect.start()
     }
 
     fun stop() {
         discovery.stop()
         transport.stop()
         ble.stop()
+        wifiDirect.stop()
         sessions.values.forEach { it.close("service stopped") }
         sessions.clear()
         upgrades.clear()
@@ -184,7 +189,17 @@ class ConnectionManager(
                 host.onLog("connect: ${contact.displayName} at ${endpoint.label()} failed: ${error.message}")
             }
         }
-        // No Wi-Fi path worked; wait for the peer to advertise over Bluetooth.
+        // No shared LAN worked. Wi-Fi Direct is router-independent and comes
+        // before Bluetooth because it has much more bandwidth.
+        try {
+            val session = dialWifiDirect(contact)
+            setReachability(contact.contactId, Reachability.REACHABLE)
+            return session
+        } catch (error: Exception) {
+            lastError = error
+            host.onLog("connect: ${contact.displayName} over Wi-Fi Direct failed: ${error.message}")
+        }
+        // Still nothing; wait for the peer to advertise over Bluetooth.
         // A previously cached sighting may be stale, so actively scan for a
         // fresh one before giving up.
         val tag = BleTransport.tagFor(contact.publicKey)
@@ -212,6 +227,7 @@ class ConnectionManager(
     private suspend fun dialAndHandshake(
         contact: com.iamfaizankhalid.mithaq.core.contacts.Contact,
         endpoint: Endpoint,
+        transportKind: PeerTransport = PeerTransport.WI_FI,
     ): PeerConnection {
         val channel = transport.dial(endpoint, timeoutMs = 3_000)
         try {
@@ -230,7 +246,7 @@ class ConnectionManager(
                 contactId = contact.contactId,
                 initiatedLocally = true,
                 endpoint = endpoint,
-                transport = PeerTransport.WI_FI,
+                transport = transportKind,
                 remotePublicKey = result.remoteStatic,
                 channel = channel,
                 codec = EncryptedFrameCodec(result.channel),
@@ -242,6 +258,55 @@ class ConnectionManager(
             runCatching { channel.close() }
             throw error
         }
+    }
+
+    /**
+     * Wi-Fi Direct has no router in the path. The lower ContactID starts
+     * group formation; the other side waits briefly for the incoming group,
+     * then initiates too if the first direction did not work. Only one group
+     * can exist at a time, so this is used for nearby peers without a shared
+     * LAN.
+     */
+    private suspend fun dialWifiDirect(contact: Contact): PeerConnection {
+        if (!wifiDirect.supported() || !wifiDirect.enabled() || !wifiDirect.permitted()) {
+            throw IOException("Wi-Fi Direct is not available")
+        }
+        val localIsLower = identity.contactId < contact.contactId
+        if (!localIsLower) {
+            val passiveUntil = System.currentTimeMillis() + P2P_PASSIVE_WAIT_MS
+            while (System.currentTimeMillis() < passiveUntil) {
+                sessions[contact.contactId]
+                    ?.takeIf { it.isAlive() && it.transport == PeerTransport.WIFI_DIRECT }
+                    ?.let { return it }
+                delay(200)
+            }
+        }
+        val device = wifiDirect.findDevice(contact.contactId, P2P_DISCOVER_WAIT_MS)
+            ?: throw IOException("${contact.displayName} is not visible over Wi-Fi Direct")
+        val info = wifiDirect.formGroup(
+            contactId = contact.contactId,
+            deviceAddress = device,
+            preferGroupOwner = localIsLower,
+            timeoutMs = P2P_GROUP_WAIT_MS,
+        ) ?: throw IOException("Wi-Fi Direct group did not form")
+        if (!info.groupFormed) throw IOException("Wi-Fi Direct group did not form")
+        if (info.isGroupOwner) {
+            val deadline = System.currentTimeMillis() + P2P_INBOUND_WAIT_MS
+            while (System.currentTimeMillis() < deadline) {
+                sessions[contact.contactId]
+                    ?.takeIf { it.isAlive() && it.transport == PeerTransport.WIFI_DIRECT }
+                    ?.let { return it }
+                delay(200)
+            }
+            throw IOException("Wi-Fi Direct group is up; the peer did not connect")
+        }
+        val owner = info.groupOwnerAddress?.hostAddress
+            ?: throw IOException("Wi-Fi Direct group owner address is missing")
+        return dialAndHandshake(
+            contact,
+            Endpoint(owner, transport.port),
+            PeerTransport.WIFI_DIRECT,
+        )
     }
 
     /** One-tap pairing and connection over Bluetooth LE, no Wi-Fi needed. */
@@ -550,7 +615,11 @@ class ConnectionManager(
                     contactId = initiatorId,
                     initiatedLocally = false,
                     endpoint = channel.remoteEndpoint,
-                    transport = PeerTransport.WI_FI,
+                    transport = if (WifiP2pTransport.isP2pRemote(remoteHost)) {
+                        PeerTransport.WIFI_DIRECT
+                    } else {
+                        PeerTransport.WI_FI
+                    },
                     remotePublicKey = result.remoteStatic,
                     channel = channel,
                     codec = EncryptedFrameCodec(result.channel),
@@ -639,56 +708,83 @@ class ConnectionManager(
      * connection initiated by the lower ContactID and closes the duplicate.
      */
     private fun maybeUpgrade(connection: PeerConnection) {
-        if (connection.transport != PeerTransport.BLUETOOTH) return
+        if (connection.transport.rank >= PeerTransport.WI_FI.rank) return
         if (!upgrades.add(connection.contactId)) return
         scope.launch(Dispatchers.IO) {
             try {
-                upgradeToWiFi(connection)
+                upgradePath(connection)
             } finally {
                 upgrades.remove(connection.contactId)
             }
         }
     }
 
-    private suspend fun upgradeToWiFi(bluetooth: PeerConnection) {
-        val contactId = bluetooth.contactId
+    private suspend fun upgradePath(initial: PeerConnection) {
+        val contactId = initial.contactId
+        var current = initial
         var waitMs = 750L
         var probes = 0
-        while (bluetooth.isAlive() && sessions[contactId] === bluetooth) {
+        var directLogged = false
+        while (current.isAlive() && sessions[contactId] === current) {
             delay(waitMs)
             waitMs = (waitMs * 2).coerceAtMost(60_000L)
-            if (!bluetooth.isAlive() || sessions[contactId] !== bluetooth) return
+            if (!current.isAlive() || sessions[contactId] !== current) return
             // Never interrupt a stream that an application is using. Check
             // again after discovery, because a stream can open in the gap.
             if (hasActiveStreams(contactId)) continue
             val contact = contacts.get(contactId) ?: return
+
             val found = runCatching { discovery.probe(2_000, contactId) }
                 .getOrDefault(emptyList())
                 .firstOrNull { it.contactId == contactId && it.endpoint.port > 0 }
             probes++
-            if (found == null) {
-                if (probes == 1) {
-                    host.onLog("upgrade: ${contact.displayName} not on Wi-Fi yet; will keep checking")
-                }
-                continue
-            }
-            if (hasActiveStreams(contactId) || !bluetooth.isAlive() ||
-                sessions[contactId] !== bluetooth
-            ) {
-                continue
-            }
-            contacts.updateEndpoint(contactId, found.endpoint)
-            host.onLog("upgrade: ${contact.displayName} found on Wi-Fi at ${found.endpoint.host}")
-            try {
-                val upgraded = dialAndHandshake(contact, found.endpoint)
-                if (upgraded.transport == PeerTransport.WI_FI &&
-                    sessions[contactId] === upgraded
+            if (found != null) {
+                if (hasActiveStreams(contactId) || !current.isAlive() ||
+                    sessions[contactId] !== current
                 ) {
-                    host.onLog("upgrade: ${contact.displayName} switched to Wi-Fi")
-                    return
+                    continue
                 }
-            } catch (error: Exception) {
-                host.onLog("upgrade: ${contact.displayName} Wi-Fi attempt failed: ${error.message}")
+                contacts.updateEndpoint(contactId, found.endpoint)
+                host.onLog("upgrade: ${contact.displayName} found on Wi-Fi at ${found.endpoint.host}")
+                try {
+                    val upgraded = dialAndHandshake(contact, found.endpoint)
+                    if (upgraded.transport == PeerTransport.WI_FI &&
+                        sessions[contactId] === upgraded
+                    ) {
+                        host.onLog("upgrade: ${contact.displayName} switched to Wi-Fi")
+                        return
+                    }
+                } catch (error: Exception) {
+                    host.onLog("upgrade: ${contact.displayName} Wi-Fi attempt failed: ${error.message}")
+                }
+                continue
+            }
+
+            if (current.transport == PeerTransport.BLUETOOTH) {
+                if (hasActiveStreams(contactId)) continue
+                try {
+                    val direct = dialWifiDirect(contact)
+                    if (direct.transport == PeerTransport.WIFI_DIRECT &&
+                        sessions[contactId] === direct
+                    ) {
+                        host.onLog("upgrade: ${contact.displayName} switched to Wi-Fi Direct")
+                        current = direct
+                        waitMs = 5_000L
+                    }
+                } catch (error: Exception) {
+                    if (!directLogged) {
+                        directLogged = true
+                        host.onLog(
+                            "upgrade: ${contact.displayName} Wi-Fi Direct unavailable: " +
+                                error.message,
+                        )
+                    }
+                }
+                continue
+            }
+
+            if (probes == 1) {
+                host.onLog("upgrade: ${contact.displayName} not on Wi-Fi yet; will keep checking")
             }
         }
     }
@@ -969,5 +1065,9 @@ class ConnectionManager(
         private const val MAX_REQUEST_BYTES = 4 * 1024
         private const val BLE_DISCOVERY_WAIT_MS = 9_000L
         private const val BLE_FRESHNESS_MS = 15_000L
+        private const val P2P_PASSIVE_WAIT_MS = 1_500L
+        private const val P2P_DISCOVER_WAIT_MS = 4_000L
+        private const val P2P_GROUP_WAIT_MS = 12_000L
+        private const val P2P_INBOUND_WAIT_MS = 8_000L
     }
 }

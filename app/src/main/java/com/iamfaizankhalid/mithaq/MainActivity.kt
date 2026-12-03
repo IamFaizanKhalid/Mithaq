@@ -190,14 +190,25 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
 
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val wanted = listOf(
+            val wanted = mutableListOf(
                 Manifest.permission.BLUETOOTH_SCAN,
                 Manifest.permission.BLUETOOTH_CONNECT,
                 Manifest.permission.BLUETOOTH_ADVERTISE,
-            ).filter {
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                wanted += Manifest.permission.NEARBY_WIFI_DEVICES
+            } else {
+                // Android 12 needs location for Wi-Fi Direct discovery.
+                wanted += Manifest.permission.ACCESS_FINE_LOCATION
+            }
+            val missing = wanted.filter {
                 ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
             }
-            if (wanted.isEmpty()) engine.retryBluetooth() else bluetoothPermissions.launch(wanted.toTypedArray())
+            if (missing.isEmpty()) {
+                engine.retryBluetooth()
+            } else {
+                bluetoothPermissions.launch(missing.toTypedArray())
+            }
         } else if (ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.ACCESS_FINE_LOCATION,

@@ -21,6 +21,7 @@ import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.core.session.StreamBuffer
 import com.iamfaizankhalid.mithaq.core.transport.BleTransport
 import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
+import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -122,6 +123,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         it.setLocalNameProvider { displayName() }
         it.setLocalTagProvider { BleTransport.tagFor(identity.publicKey) }
     }
+    private val wifiDirect = WifiP2pTransport(
+        appContext,
+        identity.contactId,
+        { displayName() },
+        ::log,
+    )
     private val discovery = LanDiscovery(
         identity = identity,
         localDisplayName = { displayName() },
@@ -137,6 +144,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         transport = transport,
         discovery = discovery,
         ble = ble,
+        wifiDirect = wifiDirect,
         localCard = { inviteCode() },
         discoverable = { discoverable },
         scope = scope,
