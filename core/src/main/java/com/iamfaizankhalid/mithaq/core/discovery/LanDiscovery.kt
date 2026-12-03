@@ -302,7 +302,14 @@ class LanDiscovery(
         if (publicKey.size != 32 || ContactId.fromPublicKey(publicKey) != contactId) return
         val mappedPort = json.optInt("extPort", 0)
         if (mappedPort in 1..65535) {
-            rememberReturn(contactId, packet.address, mappedPort)
+            // A response received over the LAN carries the peer's LAN source
+            // address, but the mapped port belongs to its router. Prefer the
+            // public address the peer advertised for that mapping.
+            val mappedHost = json.optString("extHost")
+                .takeIf { it.isNotBlank() }
+                ?.let { runCatching { InetAddress.getByName(it) }.getOrNull() }
+                ?: packet.address
+            rememberReturn(contactId, mappedHost, mappedPort)
         }
         val peer = DiscoveredPeer(
             contactId = contactId,

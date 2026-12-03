@@ -130,6 +130,8 @@ class WifiP2pTransport(
             m.initialize(context, Looper.getMainLooper()) {
                 log("wifi direct: channel disconnected")
             }
+        }.onFailure {
+            log("wifi direct: channel failed (${it.javaClass.simpleName}: ${it.message})")
         }.getOrNull() ?: run {
             log("wifi direct: could not open channel")
             return
@@ -177,7 +179,14 @@ class WifiP2pTransport(
                 object : WifiP2pManager.ActionListener {
                     override fun onSuccess() {
                         publishing = false
-                        published = true
+                        if (discoverable()) {
+                            published = true
+                        } else {
+                            published = false
+                            runCatching {
+                                m.clearLocalServices(ch, action("clear local services"))
+                            }
+                        }
                     }
 
                     override fun onFailure(reason: Int) {
