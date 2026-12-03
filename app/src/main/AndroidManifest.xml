@@ -67,6 +67,7 @@
             android:name=".service.MithaqService"
             android:exported="true"
             android:foregroundServiceType="connectedDevice"
+            android:stopWithTask="false"
             android:permission="com.iamfaizankhalid.mithaq.permission.ACCESS_SERVICE">
             <intent-filter>
                 <action android:name="com.iamfaizankhalid.mithaq.SERVICE" />
