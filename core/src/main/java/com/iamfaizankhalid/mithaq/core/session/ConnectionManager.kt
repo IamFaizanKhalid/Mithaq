@@ -184,18 +184,26 @@ class ConnectionManager(
                 host.onLog("connect: ${contact.displayName} at ${endpoint.label()} failed: ${error.message}")
             }
         }
-        // No Wi-Fi path worked; try the peer if it is advertising nearby.
-        repeat(3) { attempt ->
-            val peer = ble.freshest(BleTransport.tagFor(contact.publicKey)) ?: return@repeat
-            try {
-                val session = dialBluetooth(contact, Endpoint(peer.mac, peer.psm))
-                setReachability(contact.contactId, Reachability.REACHABLE)
-                return session
-            } catch (error: Exception) {
-                lastError = error
-                host.onLog("connect: ${contact.displayName} over Bluetooth failed: ${error.message}")
-                delay(600L * (attempt + 1))
+        // No Wi-Fi path worked; wait for the peer to advertise over Bluetooth.
+        // A previously cached sighting may be stale, so actively scan for a
+        // fresh one before giving up.
+        val tag = BleTransport.tagFor(contact.publicKey)
+        val bluetoothDeadline = System.currentTimeMillis() + BLE_DISCOVERY_WAIT_MS
+        val tried = HashSet<String>()
+        while (System.currentTimeMillis() < bluetoothDeadline) {
+            ble.startScanning()
+            val peer = ble.freshest(tag, maxAgeMs = BLE_FRESHNESS_MS)
+            if (peer != null && tried.add(peer.mac)) {
+                try {
+                    val session = dialBluetooth(contact, Endpoint(peer.mac, peer.psm))
+                    setReachability(contact.contactId, Reachability.REACHABLE)
+                    return session
+                } catch (error: Exception) {
+                    lastError = error
+                    host.onLog("connect: ${contact.displayName} over Bluetooth failed: ${error.message}")
+                }
             }
+            delay(500)
         }
         setReachability(contact.contactId, Reachability.UNREACHABLE)
         throw IOException("no reachable endpoint for ${contact.contactId}", lastError)
@@ -205,7 +213,7 @@ class ConnectionManager(
         contact: com.iamfaizankhalid.mithaq.core.contacts.Contact,
         endpoint: Endpoint,
     ): PeerConnection {
-        val channel = transport.dial(endpoint)
+        val channel = transport.dial(endpoint, timeoutMs = 3_000)
         try {
             channel.output.write(Base32.decode(identity.contactId))
             channel.output.flush()
@@ -926,10 +934,11 @@ class ConnectionManager(
         synchronized(sessionsLock) {
             if (sessions[connection.contactId] === connection) {
                 sessions.remove(connection.contactId)
-                reachability[connection.contactId] = Reachability.UNREACHABLE
             }
         }
-        host.onReachability(connection.contactId, Reachability.UNREACHABLE)
+        // The engine may keep application streams alive and transparently
+        // reconnect over another transport, so reachability is not downgraded
+        // here. It reports UNREACHABLE only after every path has failed.
         host.onConnectionClosed(connection, reason)
         host.onLog("session: ${connection.contactId} closed ($reason)")
     }
@@ -958,5 +967,7 @@ class ConnectionManager(
         private const val CHALLENGE_COOLDOWN_MS = 10_000L
         private const val REQUEST_COOLDOWN_MS = 1_000L
         private const val MAX_REQUEST_BYTES = 4 * 1024
+        private const val BLE_DISCOVERY_WAIT_MS = 9_000L
+        private const val BLE_FRESHNESS_MS = 15_000L
     }
 }

@@ -142,12 +142,17 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         }
         Thread({
             while (running) {
-                if (!advertising) startAdvertising(listener.psm)
+                // Keep advertising while scanning: discovery must work even
+                // when two devices happen to run their scan windows together.
+                // Some controllers drop advertisements when a scan starts, so
+                // re-register them at the top of every cycle.
+                stopAdvertisingOnly()
+                if (running) startAdvertising(listener.psm)
                 startScanning()
-                runCatching { Thread.sleep(4_000) }
+                runCatching { Thread.sleep(5_000) }
                 stopScanningOnly()
-                if (running && !advertising) startAdvertising(listener.psm)
-                runCatching { Thread.sleep(8_000) }
+                val jitter = java.util.concurrent.ThreadLocalRandom.current().nextInt(0, 4_000)
+                runCatching { Thread.sleep(7_000L + jitter) }
             }
         }, "mithaq-ble-scan").apply {
             isDaemon = true

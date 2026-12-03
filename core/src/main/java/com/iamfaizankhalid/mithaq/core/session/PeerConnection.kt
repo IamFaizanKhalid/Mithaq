@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
@@ -157,9 +158,15 @@ class PeerConnection(
     var lastChallengeSolvedAtEpochMs: Long = 0L
 
     private var readJob: Job? = null
+    private var keepaliveJob: Job? = null
+
+    /** Updated on every authenticated frame; its age drives the keepalive. */
+    @Volatile
+    private var lastInboundAtEpochMs = System.currentTimeMillis()
 
     fun start() {
         readJob = scope.launch { readLoop() }
+        keepaliveJob = scope.launch { keepaliveLoop() }
     }
 
     fun isAlive(): Boolean = alive
@@ -248,6 +255,7 @@ class PeerConnection(
             while (alive) {
                 val frame = codec.read(channel.input)
                 val now = System.currentTimeMillis()
+                lastInboundAtEpochMs = now
                 if (now - windowStart >= 1_000L) {
                     windowStart = now
                     windowFrames = 0
@@ -279,6 +287,8 @@ class PeerConnection(
                     FrameType.CONTACT_REQUEST -> host.onContactRequest(this, frame.payload)
                     FrameType.CONTACT_RESPONSE -> host.onContactResponse(this, frame.payload)
                     FrameType.CONTACT_CHALLENGE -> host.onContactChallenge(this, frame.payload)
+                    FrameType.PING -> write(FrameType.PONG, 0, frame.payload)
+                    FrameType.PONG -> Unit
                     FrameType.ERROR -> host.onLog(
                         "peer $contactId reported: ${frame.payload.toString(Charsets.UTF_8)}",
                     )
@@ -288,6 +298,27 @@ class PeerConnection(
             close("peer closed the connection")
         } catch (error: Exception) {
             if (alive) close("read failed: ${error.message}")
+        }
+    }
+
+    /**
+     * Detects a link that stopped passing traffic even though the socket still
+     * looks open. This is the usual failure when Wi-Fi drops while Bluetooth
+     * remains available: the dead session must close so the next request can
+     * reconnect over another transport.
+     */
+    private suspend fun keepaliveLoop() {
+        while (alive) {
+            delay(KEEPALIVE_CHECK_MS)
+            if (!alive) return
+            val idle = System.currentTimeMillis() - lastInboundAtEpochMs
+            if (idle >= KEEPALIVE_TIMEOUT_MS) {
+                close("keepalive timeout")
+                return
+            }
+            if (idle >= KEEPALIVE_PING_AFTER_MS) {
+                write(FrameType.PING, 0, ByteArray(0))
+            }
         }
     }
 
@@ -330,5 +361,8 @@ class PeerConnection(
 
     companion object {
         private const val MAX_FRAMES_PER_SECOND = 1_000
+        private const val KEEPALIVE_CHECK_MS = 5_000L
+        private const val KEEPALIVE_PING_AFTER_MS = 8_000L
+        private const val KEEPALIVE_TIMEOUT_MS = 22_000L
     }
 }

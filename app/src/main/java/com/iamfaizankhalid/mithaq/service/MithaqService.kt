@@ -216,7 +216,7 @@ class MithaqService : Service() {
             if (appId.isNullOrBlank() || contactId.isNullOrBlank()) return MithaqSdk.STREAM_UNKNOWN
             if (appId != callingAppId() || !callingApproved()) return MithaqSdk.STREAM_UNKNOWN
             val streamId = runBlocking {
-                withTimeoutOrNull(20_000) {
+                withTimeoutOrNull(35_000) {
                     runCatching {
                         engine.openStream(appId, contactId, streamName.orEmpty())
                     }.getOrNull()
