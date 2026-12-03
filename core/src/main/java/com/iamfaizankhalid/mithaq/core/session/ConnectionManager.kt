@@ -83,8 +83,10 @@ class ConnectionManager(
     }
 
     fun restartBluetooth() {
-        ble.stop()
-        ble.start { channel -> handleInboundBle(channel) }
+        if (!ble.isRunning()) {
+            ble.stop()
+            ble.start { channel -> handleInboundBle(channel) }
+        }
         wifiDirect.start()
     }
 
@@ -173,6 +175,11 @@ class ConnectionManager(
             discovery.probe(3_000, contact.contactId)
         }.getOrDefault(emptyList())
         probed.forEach { endpoints[it.endpoint.label()] = it.endpoint }
+        // A mapped port advertised by the peer's probe is a usable return
+        // path when both devices are on different routers.
+        discovery.returnEndpoint(contact.contactId)?.let {
+            endpoints[it.label()] = it
+        }
 
         var lastError: Exception? = null
         for (endpoint in endpoints.values) {

@@ -201,6 +201,14 @@ class WifiP2pTransport(
             groupInfo?.takeIf { it.groupFormed && groupPeer == contactId }?.let {
                 return@withContext it
             }
+            // The other side may already be forming the group. Join it instead
+            // of issuing a second connect request that the framework rejects.
+            val alreadyFormed = requestGroup(m, ch, 1_500)
+            if (alreadyFormed != null && (groupPeer == null || groupPeer == contactId)) {
+                groupInfo = alreadyFormed
+                groupPeer = contactId
+                return@withContext alreadyFormed
+            }
             if (groupInfo?.groupFormed == true) {
                 // A group for a different peer cannot be shared. Give its
                 // owner a moment to finish a stream open, then replace it.
@@ -248,6 +256,18 @@ class WifiP2pTransport(
             }
             info
         }
+    }
+
+    private suspend fun requestGroup(
+        m: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        timeoutMs: Long,
+    ): WifiP2pInfo? {
+        val result = CompletableDeferred<WifiP2pInfo?>()
+        runCatching {
+            m.requestConnectionInfo(ch) { info -> result.complete(info) }
+        }.onFailure { result.complete(null) }
+        return withTimeoutOrNull(timeoutMs) { result.await() }?.takeIf { it.groupFormed }
     }
 
     private fun installServiceListeners(m: WifiP2pManager, ch: WifiP2pManager.Channel) {

@@ -15,6 +15,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
 
 data class DiscoveredPeer(
     val contactId: String,
@@ -43,6 +44,8 @@ class LanDiscovery(
     private val contacts: ContactStore,
     private val discoverable: () -> Boolean = { true },
     private val onDiscovered: () -> Unit = {},
+    private val externalPort: () -> Int = { 0 },
+    private val externalHost: () -> String? = { null },
     private val log: (String) -> Unit,
 ) {
     @Volatile
@@ -52,6 +55,25 @@ class LanDiscovery(
     private var running = false
 
     private val discovered = LinkedHashMap<String, DiscoveredPeer>()
+
+    /**
+     * Endpoints learned from a peer's probe. Across routers the probe source
+     * address is the peer's public address and the probe carries the port the
+     * peer mapped for Mithaq, which gives a usable return path even though
+     * broadcast discovery cannot cross the router.
+     */
+    private val returnEndpoints = ConcurrentHashMap<String, TimedEndpoint>()
+
+    private data class TimedEndpoint(val endpoint: Endpoint, val atEpochMs: Long)
+
+    fun returnEndpoint(contactId: String): Endpoint? {
+        val entry = returnEndpoints[contactId] ?: return null
+        if (System.currentTimeMillis() - entry.atEpochMs > RETURN_ENDPOINT_TTL_MS) {
+            returnEndpoints.remove(contactId, entry)
+            return null
+        }
+        return entry.endpoint
+    }
 
     /** Contact IDs that probed us recently, with a small hard cap. */
     private val probers = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
@@ -90,6 +112,7 @@ class LanDiscovery(
         running = false
         runCatching { socket?.close() }
         socket = null
+        returnEndpoints.clear()
     }
 
     fun known(): List<DiscoveredPeer> = synchronized(discovered) { discovered.values.toList() }
@@ -135,7 +158,7 @@ class LanDiscovery(
     /** Sends one announce probe without waiting for answers. */
     fun announce() {
         val datagram = socket ?: return
-        sendProbe(datagram, probePacket(), null)
+        sendProbe(datagram, probePacket(), emptyList())
     }
 
     /**
@@ -154,7 +177,11 @@ class LanDiscovery(
         while (System.currentTimeMillis() - started < timeoutMs) {
             val now = System.currentTimeMillis()
             if (now >= nextProbe) {
-                sendProbe(datagram, packet, target?.lastEndpoint)
+                val known = buildList {
+                    target?.lastEndpoint?.let(::add)
+                    targetContactId?.let { returnEndpoint(it) }?.let(::add)
+                }
+                sendProbe(datagram, packet, known)
                 nextProbe = now + PROBE_INTERVAL_MS
             }
             delay(50)
@@ -174,14 +201,20 @@ class LanDiscovery(
         }
     }
 
-    private fun probePacket(): ByteArray =
-        "MTHQ-DISC-1:${identity.contactId}".toByteArray(Charsets.US_ASCII)
+    private fun probePacket(): ByteArray {
+        val mapped = externalPort().takeIf { it in 1..65535 } ?: 0
+        return "MTHQ-DISC-2:${identity.contactId}:$mapped".toByteArray(Charsets.US_ASCII)
+    }
 
-    private fun sendProbe(socket: DatagramSocket, packet: ByteArray, known: Endpoint?) {
+    private fun sendProbe(
+        socket: DatagramSocket,
+        packet: ByteArray,
+        known: List<Endpoint>,
+    ) {
         val destinations = LinkedHashMap<String, InetAddress>()
         broadcastAddresses().forEach { destinations[it.hostAddress ?: ""] = it }
-        if (known != null) {
-            runCatching { InetAddress.getByName(known.host) }
+        known.forEach { endpoint ->
+            runCatching { InetAddress.getByName(endpoint.host) }
                 .getOrNull()
                 ?.let { destinations[it.hostAddress ?: ""] = it }
         }
@@ -200,30 +233,58 @@ class LanDiscovery(
             if (!received) continue
             val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
             when {
-                text.startsWith(PROBE_PREFIX) -> handleProbe(socket, packet, text.removePrefix(PROBE_PREFIX))
-                text.startsWith(RESPONSE_PREFIX) -> handleResponse(packet, text.removePrefix(RESPONSE_PREFIX))
+                text.startsWith(PROBE_PREFIX_V1) ->
+                    handleProbe(socket, packet, text.removePrefix(PROBE_PREFIX_V1))
+                text.startsWith(PROBE_PREFIX_V2) ->
+                    handleProbe(socket, packet, text.removePrefix(PROBE_PREFIX_V2))
+                text.startsWith(RESPONSE_PREFIX) ->
+                    handleResponse(packet, text.removePrefix(RESPONSE_PREFIX))
             }
         }
     }
 
     private fun handleProbe(socket: DatagramSocket, packet: DatagramPacket, body: String) {
-        val contactId = body.trim()
+        val (contactId, mappedPort) = parseProbe(body)
         if (contactId.isEmpty() || contactId == identity.contactId) return
         // Known contacts always get an answer. Unknown peers only learn about a
         // device that has explicitly opted into nearby visibility.
         val known = contacts.get(contactId) != null
         if (!known && !discoverable()) return
+        if (mappedPort in 1..65535) {
+            rememberReturn(contactId, packet.address, mappedPort)
+        }
         synchronized(probers) { probers[contactId] = System.currentTimeMillis() }
         val response = JSONObject()
             .put("id", identity.contactId)
             .put("name", localDisplayName())
             .put("key", identity.identityKeyBase64())
             .put("port", tcpPort())
+            .apply {
+                externalPort().takeIf { it in 1..65535 }?.let { put("extPort", it) }
+                externalHost()?.takeIf { it.isNotBlank() }?.let { put("extHost", it) }
+            }
             .toString()
         val bytes = (RESPONSE_PREFIX + response).toByteArray(Charsets.UTF_8)
         runCatching {
             socket.send(DatagramPacket(bytes, bytes.size, packet.address, packet.port))
         }
+    }
+
+    private fun parseProbe(body: String): Pair<String, Int> {
+        val trimmed = body.trim()
+        val separator = trimmed.lastIndexOf(':')
+        if (separator <= 0) return trimmed to 0
+        val port = trimmed.substring(separator + 1).toIntOrNull() ?: return trimmed to 0
+        return trimmed.substring(0, separator) to port
+    }
+
+    private fun rememberReturn(contactId: String, address: InetAddress, port: Int) {
+        val host = address.hostAddress ?: return
+        if (host == "0.0.0.0" || host.startsWith("127.") || host.startsWith("0:")) return
+        returnEndpoints[contactId] = TimedEndpoint(
+            Endpoint(host, port),
+            System.currentTimeMillis(),
+        )
     }
 
     private fun handleResponse(packet: DatagramPacket, body: String) {
@@ -239,6 +300,10 @@ class LanDiscovery(
         // unsigned/broken cards are dropped before they reach the UI.
         val publicKey = runCatching { Base64.decode(key, Base64.NO_WRAP) }.getOrNull() ?: return
         if (publicKey.size != 32 || ContactId.fromPublicKey(publicKey) != contactId) return
+        val mappedPort = json.optInt("extPort", 0)
+        if (mappedPort in 1..65535) {
+            rememberReturn(contactId, packet.address, mappedPort)
+        }
         val peer = DiscoveredPeer(
             contactId = contactId,
             displayName = json.optString("name", contactId),
@@ -279,9 +344,11 @@ class LanDiscovery(
 
     companion object {
         const val DISCOVERY_PORT = 47820
-        private const val PROBE_PREFIX = "MTHQ-DISC-1:"
+        private const val PROBE_PREFIX_V1 = "MTHQ-DISC-1:"
+        private const val PROBE_PREFIX_V2 = "MTHQ-DISC-2:"
         private const val RESPONSE_PREFIX = "MTHQ-RESP-1:"
         private const val PROBE_INTERVAL_MS = 600L
         private const val PROBER_TTL_MS = 30_000L
+        private const val RETURN_ENDPOINT_TTL_MS = 30 * 60 * 1_000L
     }
 }

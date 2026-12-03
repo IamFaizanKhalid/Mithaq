@@ -14,6 +14,7 @@ import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.net.NatTraversal
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
 import com.iamfaizankhalid.mithaq.core.session.PeerConnection
 import com.iamfaizankhalid.mithaq.core.session.PeerConnectionHost
@@ -129,6 +130,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         { displayName() },
         ::log,
     )
+    private val nat = NatTraversal(appContext, ::log)
     private val discovery = LanDiscovery(
         identity = identity,
         localDisplayName = { displayName() },
@@ -136,6 +138,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         contacts = contacts,
         discoverable = { discoverable },
         onDiscovered = { refresh() },
+        externalPort = { nat.externalPort() },
+        externalHost = { nat.externalHost() },
         log = ::log,
     )
     private val connections = ConnectionManager(
@@ -257,11 +261,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         started = true
         contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         connections.start()
+        nat.start(transport.port)
         log("engine: identity ${identity.contactId}, tcp ${transport.port}")
         refresh()
     }
 
     fun stop() {
+        nat.stop()
         connections.stop()
         started = false
     }
@@ -353,9 +359,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         scope.launch { discovery.announce() }
     }
 
-    /** Retries Bluetooth after runtime permissions are granted. */
+    /** Retries nearby transports after runtime permissions are granted. */
     fun retryBluetooth() {
-        if (ble.isRunning()) return
         connections.restartBluetooth()
         refresh()
     }
