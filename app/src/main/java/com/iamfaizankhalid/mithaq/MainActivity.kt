@@ -48,6 +48,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -657,6 +658,7 @@ private fun SettingsScreen(
 ) {
     val clipboard = LocalClipboardManager.current
     var ip by remember { mutableStateOf(engine.localAddress()) }
+    var newServer by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -723,6 +725,74 @@ private fun SettingsScreen(
                         checked = state.nearbyVisible,
                         onCheckedChange = { engine.setDiscoverable(it) },
                     )
+                }
+            }
+        }
+
+        item {
+            SectionLabel("Connection servers")
+            SettingsCard {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text(
+                        "Only used to exchange one-time pairing codes. Messages never pass through this server.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    engine.servers().forEach { url ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { engine.selectServer(url) }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = url == engine.selectedServer(),
+                                onClick = { engine.selectServer(url) },
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    url.substringAfter("://"),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                if (engine.isDefaultServer(url)) {
+                                    Text(
+                                        "Default",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (!engine.isDefaultServer(url)) {
+                                TextButton(onClick = {
+                                    if (engine.removeServer(url)) onNotify("Server removed")
+                                }) { Text("Remove") }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = newServer,
+                        onValueChange = { newServer = it },
+                        label = { Text("Add server address") },
+                        placeholder = { Text("https://example.com") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            val value = newServer.trim()
+                            if (engine.addServer(value)) {
+                                engine.selectServer(value)
+                                newServer = ""
+                                onNotify("Server saved")
+                            } else {
+                                onNotify("Enter a full http:// or https:// address")
+                            }
+                        }) { Text("Save") }
+                    }
                 }
             }
         }
@@ -1307,7 +1377,7 @@ private fun appLabel(appId: String): String {
     }
 }
 
-private enum class AddMode { NEARBY, IP, INVITE }
+private enum class AddMode { NEARBY, IP, INVITE, CODE }
 
 @Composable
 private fun AddContactDialog(
@@ -1345,6 +1415,7 @@ private fun AddContactDialog(
                 onNotify = onNotify,
                 onEnterIp = { mode = AddMode.IP },
                 onEnterInvite = { mode = AddMode.INVITE },
+                onEnterCode = { mode = AddMode.CODE },
             )
             AddMode.IP -> IpSection(
                 ip = ip,
@@ -1362,6 +1433,12 @@ private fun AddContactDialog(
                         }
                     }
                 },
+            )
+            AddMode.CODE -> PairingSection(
+                engine = engine,
+                onBack = { mode = AddMode.NEARBY },
+                onAdded = onAdded,
+                onNotify = onNotify,
             )
             AddMode.INVITE -> InviteSection(
                 code = code,
@@ -1405,10 +1482,15 @@ private fun NearbySection(
     onNotify: (String) -> Unit,
     onEnterIp: () -> Unit,
     onEnterInvite: () -> Unit,
+    onEnterCode: () -> Unit,
 ) {
     val nearby = state.discovered
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(onClick = onScanQr) { Text("Scan QR") }
+        OutlinedButton(onClick = onEnterCode) { Text("6-character code") }
+    }
+    Spacer(Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(onClick = onEnterIp) { Text("Enter IP") }
         OutlinedButton(onClick = onEnterInvite) { Text("Invite code") }
     }
@@ -1518,6 +1600,95 @@ private fun NearbySection(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PairingSection(
+    engine: MithaqEngine,
+    onBack: () -> Unit,
+    onAdded: (String, String) -> Unit,
+    onNotify: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    var offer by remember { mutableStateOf<String?>(null) }
+    var code by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+
+    Text("6-character code", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Works over the internet when the other device is not nearby. You can also create a code and read it to them.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(16.dp))
+
+    if (offer == null) {
+        Button(
+            onClick = {
+                busy = true
+                scope.launch {
+                    engine.createPairingCode()
+                        .onSuccess { offer = it.code }
+                        .onFailure { onNotify(it.message ?: "Could not create a code") }
+                    busy = false
+                }
+            },
+            enabled = !busy,
+        ) { Text(if (busy) "Preparing…" else "Create a code") }
+    } else {
+        Text(
+            offer!!,
+            style = MaterialTheme.typography.headlineMedium,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            "Share this code. It works once and expires in about 5 minutes.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                clipboard.setText(AnnotatedString(offer!!))
+                onNotify("Code copied")
+            }) { Text("Copy") }
+            TextButton(onClick = { offer = null }) { Text("New code") }
+        }
+    }
+
+    Spacer(Modifier.height(20.dp))
+    HorizontalDivider()
+    Spacer(Modifier.height(20.dp))
+    Text("Have a code?", style = MaterialTheme.typography.titleSmall)
+    Spacer(Modifier.height(8.dp))
+    OutlinedTextField(
+        value = code,
+        onValueChange = { code = it.uppercase().filter { c -> c.isLetterOrDigit() }.take(6) },
+        label = { Text("Code from the other device") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Spacer(Modifier.height(12.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = {
+                busy = true
+                scope.launch {
+                    engine.joinWithCode(code)
+                        .onSuccess { contact ->
+                            onAdded(contact.contactId, contact.displayName)
+                            onNotify("Connecting to ${contact.displayName}…")
+                        }
+                        .onFailure { onNotify(it.message ?: "Could not use that code") }
+                    busy = false
+                }
+            },
+            enabled = !busy && code.length == 6,
+        ) { Text(if (busy) "Connecting…" else "Connect") }
+        TextButton(onClick = onBack) { Text("Back") }
     }
 }
 
