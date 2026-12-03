@@ -28,6 +28,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.io.InputStream
@@ -200,30 +201,50 @@ class ConnectionManager(
                 host.onLog("connect: ${contact.displayName} at ${endpoint.label()} failed: ${error.message}")
             }
         }
-        // No shared LAN worked. Wi-Fi Direct is router-independent and comes
-        // before Bluetooth because it has much more bandwidth.
+        // Wi-Fi Direct and Bluetooth are independent fallbacks. Run them
+        // together so a Bluetooth-only peer does not wait for a P2P timeout,
+        // and so either direction can succeed across a router.
+        val direct = scope.async { runCatching { dialWifiDirect(contact) } }
+        val bluetooth = scope.async { runCatching { dialBluetoothFallback(contact) } }
         try {
-            val session = dialWifiDirect(contact)
-            setReachability(contact.contactId, Reachability.REACHABLE)
-            return session
-        } catch (error: Exception) {
-            lastError = error
-            host.onLog("connect: ${contact.displayName} over Wi-Fi Direct failed: ${error.message}")
+            val first = select<Result<PeerConnection>> {
+                direct.onAwait { it }
+                bluetooth.onAwait { it }
+            }
+            first.getOrNull()?.let {
+                setReachability(contact.contactId, Reachability.REACHABLE)
+                return it
+            }
+            lastError = (first.exceptionOrNull() as? Exception) ?: lastError
+            val second = if (direct.isActive) direct.await() else bluetooth.await()
+            second.getOrNull()?.let {
+                setReachability(contact.contactId, Reachability.REACHABLE)
+                return it
+            }
+            lastError = (second.exceptionOrNull() as? Exception) ?: lastError
+        } finally {
+            direct.cancel()
+            bluetooth.cancel()
         }
-        // Still nothing; wait for the peer to advertise over Bluetooth.
-        // A previously cached sighting may be stale, so actively scan for a
-        // fresh one before giving up.
+        setReachability(contact.contactId, Reachability.UNREACHABLE)
+        throw IOException("no reachable endpoint for ${contact.contactId}", lastError)
+    }
+
+    /**
+     * Waits for the peer to advertise over Bluetooth. A previously cached
+     * sighting may be stale, so actively scan for a fresh one.
+     */
+    private suspend fun dialBluetoothFallback(contact: Contact): PeerConnection {
         val tag = BleTransport.tagFor(contact.publicKey)
         val bluetoothDeadline = System.currentTimeMillis() + BLE_DISCOVERY_WAIT_MS
         val tried = HashSet<String>()
+        var lastError: Exception? = null
         while (System.currentTimeMillis() < bluetoothDeadline) {
             ble.startScanning()
             val peer = ble.freshest(tag, maxAgeMs = BLE_FRESHNESS_MS)
             if (peer != null && tried.add(peer.mac)) {
                 try {
-                    val session = dialBluetooth(contact, Endpoint(peer.mac, peer.psm))
-                    setReachability(contact.contactId, Reachability.REACHABLE)
-                    return session
+                    return dialBluetooth(contact, Endpoint(peer.mac, peer.psm))
                 } catch (error: Exception) {
                     lastError = error
                     host.onLog("connect: ${contact.displayName} over Bluetooth failed: ${error.message}")
@@ -231,8 +252,7 @@ class ConnectionManager(
             }
             delay(500)
         }
-        setReachability(contact.contactId, Reachability.UNREACHABLE)
-        throw IOException("no reachable endpoint for ${contact.contactId}", lastError)
+        throw IOException("${contact.displayName} is not on Bluetooth", lastError)
     }
 
     private suspend fun dialAndHandshake(
