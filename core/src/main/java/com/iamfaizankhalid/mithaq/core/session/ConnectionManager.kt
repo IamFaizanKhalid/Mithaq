@@ -90,6 +90,10 @@ class ConnectionManager(
         wifiDirect.start()
     }
 
+    fun setDiscoverable(visible: Boolean) {
+        wifiDirect.setDiscoverable(visible)
+    }
+
     fun stop() {
         discovery.stop()
         transport.stop()

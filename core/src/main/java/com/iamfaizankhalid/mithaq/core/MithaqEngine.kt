@@ -128,6 +128,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         appContext,
         identity.contactId,
         { displayName() },
+        { discoverable },
         ::log,
     )
     private val nat = NatTraversal(appContext, ::log)
@@ -348,6 +349,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         discoverable = visible
         prefs.edit().putBoolean(KEY_DISCOVERABLE, visible).apply()
         log(if (visible) "discovery: visible to nearby devices" else "discovery: hidden from nearby devices")
+        connections.setDiscoverable(visible)
         refresh()
     }
 

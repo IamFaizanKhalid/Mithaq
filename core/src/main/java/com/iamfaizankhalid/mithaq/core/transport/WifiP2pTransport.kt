@@ -42,6 +42,7 @@ class WifiP2pTransport(
     private val context: Context,
     private val localContactId: String,
     private val localDisplayName: () -> String,
+    private val discoverable: () -> Boolean,
     private val log: (String) -> Unit,
 ) {
     private val manager =
@@ -67,6 +68,9 @@ class WifiP2pTransport(
 
     @Volatile
     private var pendingGroup: CompletableDeferred<WifiP2pInfo?>? = null
+
+    @Volatile
+    private var published = false
 
     private val groupLock = Mutex()
     private val discovered = ConcurrentHashMap<String, String>()
@@ -111,6 +115,10 @@ class WifiP2pTransport(
             log("wifi direct: permission or location services missing")
             return
         }
+        if (!discoverable()) {
+            log("wifi direct: hidden")
+            return
+        }
         val m = manager ?: return
         val ch = runCatching {
             m.initialize(context, Looper.getMainLooper()) {
@@ -126,18 +134,43 @@ class WifiP2pTransport(
         registerReceiver(m, ch)
         installServiceListeners(m, ch)
         running = true
+        publishService(m, ch)
+        log("wifi direct: ready")
+    }
+
+    /** Hiding from nearby devices also stops P2P service discovery. */
+    fun setDiscoverable(visible: Boolean) {
+        if (visible) {
+            if (!running) {
+                start()
+            } else {
+                val m = manager ?: return
+                val ch = channel ?: return
+                publishService(m, ch)
+            }
+        } else {
+            published = false
+            val m = manager ?: return
+            val ch = channel ?: return
+            runCatching { m.clearLocalServices(ch, action("clear local services")) }
+        }
+    }
+
+    private fun publishService(m: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        if (published) return
         val service = WifiP2pDnsSdServiceInfo.newInstance(
             localContactId,
             SERVICE_TYPE,
             mapOf("id" to localContactId, "name" to localDisplayName().take(32)),
         )
         m.addLocalService(ch, service, action("add local service"))
-        log("wifi direct: ready")
+        published = true
     }
 
     fun stop() {
         if (!running && channel == null) return
         running = false
+        published = false
         pendingGroup?.complete(null)
         pendingGroup = null
         groupInfo = null
