@@ -16,7 +16,7 @@ import android.os.Looper
  */
 object MithaqSdk {
     /** Bumped only when the AIDL contract changes incompatibly. */
-    const val API_VERSION: Int = 4
+    const val API_VERSION: Int = 5
 
     const val SERVICE_ACTION: String = "com.iamfaizankhalid.mithaq.SERVICE"
     const val SERVICE_PACKAGE: String = "com.iamfaizankhalid.mithaq"
@@ -33,10 +33,6 @@ object MithaqSdk {
     const val REACHABILITY_UNREACHABLE: Int = 1
     const val REACHABILITY_CONNECTING: Int = 2
     const val REACHABILITY_REACHABLE: Int = 3
-
-    const val ADD_CONTACT_ADDED: Int = 0
-    const val ADD_CONTACT_ALREADY_PRESENT: Int = 1
-    const val ADD_CONTACT_INVALID: Int = 2
 
     const val STREAM_UNKNOWN: Int = -1
     const val STREAM_CLOSED: Int = -2
@@ -182,19 +178,19 @@ class MithaqClient(
         const val REBIND_INTERVAL_MS = 2_000L
     }
 
-    fun register(appId: String, protocolVersion: Int, discoverable: Boolean): Boolean {
+    fun register(protocolVersion: Int, discoverable: Boolean): Boolean {
         val boundService = service ?: return false
         return runCatching {
-            boundService.registerApplication(appId, protocolVersion, discoverable, callback)
+            boundService.registerApplication(protocolVersion, discoverable, callback)
             true
         }.getOrDefault(false)
     }
 
-    fun unregister(appId: String) {
-        runCatching { service?.unregisterApplication(appId) }
+    fun unregister() {
+        runCatching { service?.unregisterApplication() }
     }
 
-    fun applicationState(appId: String): Int =
-        service?.let { runCatching { it.getApplicationState(appId) }.getOrDefault(MithaqSdk.APP_STATE_UNAVAILABLE) }
+    fun applicationState(): Int =
+        service?.let { runCatching { it.getApplicationState() }.getOrDefault(MithaqSdk.APP_STATE_UNAVAILABLE) }
             ?: MithaqSdk.APP_STATE_UNAVAILABLE
 }

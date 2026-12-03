@@ -168,6 +168,22 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val logLock = Any()
 
     init {
+        // App identity is now the caller's package. Approvals stored under the
+        // old self-declared IDs cannot be transferred safely, so ask once more.
+        if (prefs.getInt(KEY_APP_ACCESS_SCHEMA, 1) < 2) {
+            synchronized(approvedApps) { approvedApps.clear() }
+            synchronized(revokedApps) { revokedApps.clear() }
+            appLastActive.clear()
+            appApprovedAt.clear()
+            prefs.edit()
+                .putInt(KEY_APP_ACCESS_SCHEMA, 2)
+                .putStringSet(KEY_APPROVED_APPS, emptySet())
+                .putStringSet(KEY_REVOKED_APPS, emptySet())
+                .apply()
+            prefs.all.keys
+                .filter { it.startsWith(KEY_APP_APPROVED_AT_PREFIX) }
+                .forEach { prefs.edit().remove(it).apply() }
+        }
         prefs.all.forEach { (key, value) ->
             if (key.startsWith(KEY_APP_APPROVED_AT_PREFIX) && value is Long) {
                 appApprovedAt[key.removePrefix(KEY_APP_APPROVED_AT_PREFIX)] = value
@@ -1046,6 +1062,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_REVOKED_APPS = "revokedApps"
         private const val KEY_APPROVED_APPS = "approvedApps"
         private const val KEY_APP_APPROVED_AT_PREFIX = "appApprovedAt."
+        private const val KEY_APP_ACCESS_SCHEMA = "appAccessSchema"
 
         @Volatile
         private var instance: MithaqEngine? = null

@@ -51,6 +51,10 @@ class MithaqService : Service() {
 
     private fun callingAppId(): String? = registeredUids[Binder.getCallingUid()]
 
+    /** Identity comes from the OS, never from a caller-supplied string. */
+    private fun callingPackage(): String? =
+        packageManager.getPackagesForUid(Binder.getCallingUid())?.firstOrNull()
+
     private fun callingApproved(): Boolean {
         val appId = callingAppId() ?: return false
         return engine.isApplicationApproved(appId)
@@ -76,13 +80,13 @@ class MithaqService : Service() {
         override fun getApiVersion(): Int = MithaqSdk.API_VERSION
 
         override fun registerApplication(
-            appId: String?,
             protocolVersion: Int,
             discoverable: Boolean,
             callback: IMithaqCallback?,
         ) {
-            if (appId.isNullOrBlank() || callback == null) return
+            if (callback == null) return
             val uid = Binder.getCallingUid()
+            val appId = callingPackage() ?: return
             applications.remove(appId)?.detach()
             registeredUids.entries.removeIf { it.value == appId }
             registeredUids[uid] = appId
@@ -126,75 +130,21 @@ class MithaqService : Service() {
             }
         }
 
-        override fun unregisterApplication(appId: String?) {
-            if (appId.isNullOrBlank()) return
-            if (callingAppId() != appId) return
+        override fun unregisterApplication() {
+            val appId = callingAppId() ?: return
             forgetApplication(appId)
         }
 
-        override fun getApplicationState(appId: String?): Int =
-            engine.applicationState(appId.orEmpty())
-
-        override fun getContactId(): String = gated("") { engine.identity.contactId }
-
-        override fun getDisplayName(): String = gated("") { engine.displayName() }
-
-        override fun setDisplayName(displayName: String?) {
-            if (!callingApproved()) return
-            engine.setDisplayName(displayName.orEmpty())
-        }
-
-        override fun getInviteCode(): String = gated("") { engine.inviteCode() }
-
-        override fun addContact(inviteCode: String?): Int = gated(MithaqSdk.ADD_CONTACT_INVALID) {
-            when (val result = engine.addContact(inviteCode.orEmpty())) {
-                is com.iamfaizankhalid.mithaq.core.contacts.AddContactResult.Added ->
-                    MithaqSdk.ADD_CONTACT_ADDED
-                is com.iamfaizankhalid.mithaq.core.contacts.AddContactResult.AlreadyExists ->
-                    MithaqSdk.ADD_CONTACT_ALREADY_PRESENT
-                is com.iamfaizankhalid.mithaq.core.contacts.AddContactResult.Invalid ->
-                    MithaqSdk.ADD_CONTACT_INVALID
-            }
-        }
-
-        override fun removeContact(contactId: String?) {
-            if (!callingApproved()) return
-            engine.removeContact(contactId.orEmpty())
-        }
-
-        override fun setContactBlocked(contactId: String?, blocked: Boolean) {
-            if (!callingApproved()) return
-            engine.setBlocked(contactId.orEmpty(), blocked)
-        }
-
-        override fun approveContact(contactId: String?) {
-            if (!callingApproved()) return
-            engine.approveContact(contactId.orEmpty())
-        }
-
-        override fun denyContact(contactId: String?) {
-            if (!callingApproved()) return
-            engine.denyContact(contactId.orEmpty())
+        override fun getApplicationState(): Int {
+            val appId = callingAppId() ?: return MithaqSdk.APP_STATE_UNAVAILABLE
+            return engine.applicationState(appId)
         }
 
         override fun listContacts(): String = gated("[]") { engine.contactsJson() }
 
-        override fun scan(timeoutMs: Long) {
-            if (!callingApproved()) return
-            engine.scan(timeoutMs.coerceIn(500, 10_000))
-        }
+        override fun getContactId(): String = gated("") { engine.identity.contactId }
 
-        override fun listDiscovered(): String = gated("[]") { engine.discoveredJson() }
-
-        override fun isDiscoverable(): Boolean = gated(false) { engine.isDiscoverable() }
-
-        override fun setDiscoverable(visible: Boolean) {
-            if (!callingApproved()) return
-            engine.setDiscoverable(visible)
-        }
-
-        override fun addContactFromNearby(contactId: String?): String =
-            gated("") { engine.addNearby(contactId.orEmpty()) }
+        override fun getDisplayName(): String = gated("") { engine.displayName() }
 
         override fun requestReachability(contactId: String?): Int =
             gated(MithaqSdk.REACHABILITY_UNKNOWN) {
@@ -209,12 +159,11 @@ class MithaqService : Service() {
             }
 
         override fun openStream(
-            appId: String?,
             contactId: String?,
             streamName: String?,
         ): Int {
-            if (appId.isNullOrBlank() || contactId.isNullOrBlank()) return MithaqSdk.STREAM_UNKNOWN
-            if (appId != callingAppId() || !callingApproved()) return MithaqSdk.STREAM_UNKNOWN
+            val appId = callingAppId() ?: return MithaqSdk.STREAM_UNKNOWN
+            if (contactId.isNullOrBlank() || !callingApproved()) return MithaqSdk.STREAM_UNKNOWN
             val streamId = runBlocking {
                 withTimeoutOrNull(35_000) {
                     runCatching {
