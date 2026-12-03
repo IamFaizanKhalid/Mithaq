@@ -72,9 +72,14 @@ class WifiP2pTransport(
     @Volatile
     private var published = false
 
+    @Volatile
+    private var publishing = false
+
     private val groupLock = Mutex()
-    private val discovered = ConcurrentHashMap<String, String>()
+    private val discovered = ConcurrentHashMap<String, PeerService>()
     private val names = ConcurrentHashMap<String, String>()
+
+    private data class PeerService(val contactId: String, val atEpochMs: Long)
 
     fun supported(): Boolean = manager != null
 
@@ -101,6 +106,7 @@ class WifiP2pTransport(
         return granted(Manifest.permission.ACCESS_FINE_LOCATION)
     }
 
+    @Synchronized
     fun start() {
         if (running) return
         if (!supported()) {
@@ -157,20 +163,43 @@ class WifiP2pTransport(
     }
 
     private fun publishService(m: WifiP2pManager, ch: WifiP2pManager.Channel) {
-        if (published) return
+        if (published || publishing) return
         val service = WifiP2pDnsSdServiceInfo.newInstance(
             localContactId,
             SERVICE_TYPE,
             mapOf("id" to localContactId, "name" to localDisplayName().take(32)),
         )
-        m.addLocalService(ch, service, action("add local service"))
-        published = true
+        publishing = true
+        runCatching {
+            m.addLocalService(
+                ch,
+                service,
+                object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        publishing = false
+                        published = true
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        publishing = false
+                        published = false
+                        if (reason != WifiP2pManager.BUSY) {
+                            log("wifi direct: add local service failed ($reason)")
+                        }
+                    }
+                },
+            )
+        }.onFailure {
+            publishing = false
+            log("wifi direct: add local service failed (${it.message})")
+        }
     }
 
     fun stop() {
         if (!running && channel == null) return
         running = false
         published = false
+        publishing = false
         pendingGroup?.complete(null)
         pendingGroup = null
         groupInfo = null
@@ -202,19 +231,37 @@ class WifiP2pTransport(
             if (!running) return@withContext null
             val m = manager ?: return@withContext null
             val ch = channel ?: return@withContext null
-            discovered.entries.firstOrNull { it.value == contactId }?.key?.let {
-                return@withContext it
-            }
+            cachedDevice(contactId)?.let { return@withContext it }
             requestDiscovery(m, ch)
             val deadline = System.currentTimeMillis() + timeoutMs
             while (running && System.currentTimeMillis() < deadline) {
                 delay(250)
-                discovered.entries.firstOrNull { it.value == contactId }?.key?.let {
-                    return@withContext it
-                }
+                cachedDevice(contactId)?.let { return@withContext it }
             }
             null
         }
+
+    /**
+     * P2P device addresses can be randomised and a stale cached address makes
+     * every later attempt fail instantly, so only trust a recent sighting.
+     */
+    private fun cachedDevice(contactId: String): String? {
+        val now = System.currentTimeMillis()
+        discovered.forEach { (address, service) ->
+            if (now - service.atEpochMs > SERVICE_TTL_MS) {
+                discovered.remove(address, service)
+            }
+        }
+        return discovered.entries
+            .firstOrNull { it.value.contactId == contactId }
+            ?.key
+    }
+
+    private fun forgetDevice(contactId: String) {
+        discovered.forEach { (address, service) ->
+            if (service.contactId == contactId) discovered.remove(address, service)
+        }
+    }
 
     /**
      * Forms (or joins) a group with the discovered device. The returned info
@@ -271,6 +318,7 @@ class WifiP2pTransport(
                     override fun onFailure(reason: Int) {
                         if (reason != WifiP2pManager.BUSY) {
                             log("wifi direct: connect failed ($reason)")
+                            forgetDevice(contactId)
                             waiter.complete(null)
                         }
                     }
@@ -283,6 +331,7 @@ class WifiP2pTransport(
             pendingGroup = null
             if (info == null) {
                 groupPeer = null
+                forgetDevice(contactId)
                 log("wifi direct: group did not form")
             } else {
                 groupInfo = info
@@ -325,7 +374,11 @@ class WifiP2pTransport(
                 val id = txt?.get("id") ?: return@setDnsSdResponseListeners
                 if (id == localContactId) return@setDnsSdResponseListeners
                 val address = srcDevice?.deviceAddress ?: return@setDnsSdResponseListeners
-                if (discovered.put(address, id) != id) {
+                val previous = discovered.put(
+                    address,
+                    PeerService(id, System.currentTimeMillis()),
+                )
+                if (previous?.contactId != id) {
                     val name = txt["name"] ?: srcDevice.deviceName ?: id
                     names[address] = name
                     log("wifi direct: saw $name")
@@ -405,6 +458,7 @@ class WifiP2pTransport(
 
     companion object {
         private const val SERVICE_TYPE = "_mithaq._tcp"
+        private const val SERVICE_TTL_MS = 3 * 60 * 1_000L
 
         /**
          * Android normally gives the P2P interface an address in this subnet.

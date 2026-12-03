@@ -299,9 +299,14 @@ class ConnectionManager(
      * LAN.
      */
     private suspend fun dialWifiDirect(contact: Contact): PeerConnection {
-        if (!wifiDirect.supported() || !wifiDirect.enabled() || !wifiDirect.permitted()) {
-            throw IOException("Wi-Fi Direct is not available")
+        // Wi-Fi may have been turned on after Mithaq started. The user owns
+        // the radio, so only notice and use it; never switch it on.
+        if (!wifiDirect.isRunning() && wifiDirect.supported() &&
+            wifiDirect.enabled() && wifiDirect.permitted() && discoverable()
+        ) {
+            wifiDirect.start()
         }
+        if (!wifiDirect.isRunning()) throw IOException("Wi-Fi Direct is not available")
         val localIsLower = identity.contactId < contact.contactId
         if (!localIsLower) {
             val passiveUntil = System.currentTimeMillis() + P2P_PASSIVE_WAIT_MS
