@@ -157,13 +157,29 @@ class NatTraversal(
     }
 
     private fun onLocalNetwork(): Boolean {
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return false
+        val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+        if (wifi?.isWifiEnabled != true) {
+            val ethernet = runCatching {
+                NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().any { network ->
+                    network.isUp && !network.isLoopback &&
+                        network.name.startsWith("eth")
+                }
+            }.getOrDefault(false)
+            if (!ethernet) return false
+        }
+        // A mapped port is only useful when this device has a LAN address on
+        // the interface that faces the router. The default network can be a
+        // VPN, so look at the interfaces rather than at activeNetwork.
         return runCatching {
-            val network = cm.activeNetwork ?: return@runCatching false
-            val capabilities = cm.getNetworkCapabilities(network) ?: return@runCatching false
-            capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
-                capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().any { network ->
+                network.isUp && !network.isLoopback &&
+                    !network.name.startsWith("p2p") &&
+                    (network.name.startsWith("wlan") || network.name.startsWith("eth")) &&
+                    network.inetAddresses.toList().any { address ->
+                        address is Inet4Address && !address.isLoopbackAddress &&
+                            address.isSiteLocalAddress
+                    }
+            }
         }.getOrDefault(false)
     }
 
