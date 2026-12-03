@@ -22,6 +22,7 @@ object FrameType {
     const val CONTACT_CHALLENGE = 11
     const val PING = 12
     const val PONG = 13
+    const val ENDPOINT_INFO = 14
 }
 
 data class WireFrame(

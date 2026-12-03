@@ -18,10 +18,13 @@ import com.iamfaizankhalid.mithaq.core.transport.BleChannel
 import com.iamfaizankhalid.mithaq.core.transport.BlePeer
 import com.iamfaizankhalid.mithaq.core.transport.BleTransport
 import com.iamfaizankhalid.mithaq.core.transport.DuplexChannel
+import com.iamfaizankhalid.mithaq.core.transport.IrohChannel
+import com.iamfaizankhalid.mithaq.core.transport.IrohTransport
 import com.iamfaizankhalid.mithaq.core.transport.TcpChannel
 import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
 import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
 import com.iamfaizankhalid.mithaq.core.util.Base32
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -57,6 +60,9 @@ class ConnectionManager(
     private val discovery: LanDiscovery,
     private val ble: BleTransport,
     private val wifiDirect: WifiP2pTransport,
+    private val iroh: IrohTransport,
+    private val localIrohTicket: () -> String?,
+    private val pairingOpen: () -> Boolean = { false },
     private val localCard: () -> String,
     private val discoverable: () -> Boolean,
     private val scope: CoroutineScope,
@@ -75,12 +81,14 @@ class ConnectionManager(
     private val requestGuard = RequestGuard()
     private val inboundPermits = Semaphore(MAX_INBOUND_HANDSHAKES)
     private val inboundPerHost = ConcurrentHashMap<String, AtomicInteger>()
+    private val pendingIroh = ConcurrentHashMap<String, String>()
 
     fun start() {
         transport.start { channel -> handleInbound(channel) }
         discovery.start()
         ble.start { channel -> handleInboundBle(channel) }
         wifiDirect.start()
+        iroh.start { channel -> handleInbound(channel) }
     }
 
     fun restartBluetooth() {
@@ -100,6 +108,7 @@ class ConnectionManager(
         transport.stop()
         ble.stop()
         wifiDirect.stop()
+        iroh.stop()
         sessions.values.forEach { it.close("service stopped") }
         sessions.clear()
         upgrades.clear()
@@ -172,6 +181,12 @@ class ConnectionManager(
 
     fun allSessions(): List<PeerConnection> = sessions.values.filter { it.isAlive() }
 
+    /** Re-announces our current internet ticket to every live session. */
+    fun broadcastEndpointInfo() {
+        val ticket = localIrohTicket() ?: return
+        allSessions().forEach { runCatching { it.sendEndpointInfo(ticket) } }
+    }
+
     private suspend fun connect(contact: com.iamfaizankhalid.mithaq.core.contacts.Contact): PeerConnection {
         setReachability(contact.contactId, Reachability.CONNECTING)
         val endpoints = LinkedHashMap<String, Endpoint>()
@@ -201,30 +216,41 @@ class ConnectionManager(
                 host.onLog("connect: ${contact.displayName} at ${endpoint.label()} failed: ${error.message}")
             }
         }
-        // Wi-Fi Direct and Bluetooth are independent fallbacks. Run them
-        // together so a Bluetooth-only peer does not wait for a P2P timeout,
-        // and so either direction can succeed across a router.
+        // Wi-Fi Direct, Bluetooth and iroh are independent fallbacks. Run
+        // them together so a Bluetooth-only peer does not wait for a P2P
+        // timeout, and so an internet path can be found while the local
+        // transports are still trying.
         val direct = scope.async { runCatching { dialWifiDirect(contact) } }
         val bluetooth = scope.async { runCatching { dialBluetoothFallback(contact) } }
+        val internet = contact.irohTicket?.let { ticket ->
+            scope.async { runCatching { dialIroh(contact, ticket) } }
+        }
+        val never = CompletableDeferred<Result<PeerConnection>>()
         try {
             val first = select<Result<PeerConnection>> {
                 direct.onAwait { it }
                 bluetooth.onAwait { it }
+                (internet ?: never).onAwait { it }
             }
             first.getOrNull()?.let {
                 setReachability(contact.contactId, Reachability.REACHABLE)
                 return it
             }
             lastError = (first.exceptionOrNull() as? Exception) ?: lastError
-            val second = if (direct.isActive) direct.await() else bluetooth.await()
-            second.getOrNull()?.let {
-                setReachability(contact.contactId, Reachability.REACHABLE)
-                return it
+            val remaining = listOfNotNull(direct, bluetooth, internet).filter { it.isActive }
+            for (attempt in remaining) {
+                val result = runCatching { attempt.await() }
+                    .getOrElse { Result.failure(it) }
+                result.getOrNull()?.let {
+                    setReachability(contact.contactId, Reachability.REACHABLE)
+                    return it
+                }
+                lastError = (result.exceptionOrNull() as? Exception) ?: lastError
             }
-            lastError = (second.exceptionOrNull() as? Exception) ?: lastError
         } finally {
             direct.cancel()
             bluetooth.cancel()
+            internet?.cancel()
         }
         setReachability(contact.contactId, Reachability.UNREACHABLE)
         throw IOException("no reachable endpoint for ${contact.contactId}", lastError)
@@ -261,6 +287,28 @@ class ConnectionManager(
         transportKind: PeerTransport = PeerTransport.WI_FI,
     ): PeerConnection {
         val channel = transport.dial(endpoint, timeoutMs = 3_000)
+        return handshake(contact, channel, endpoint, transportKind)
+    }
+
+    /** Dials a saved internet address ticket and authenticates as usual. */
+    private suspend fun dialIroh(contact: Contact, ticket: String): PeerConnection {
+        val channel = try {
+            iroh.dial(ticket, timeoutMs = 12_000)
+        } catch (error: Exception) {
+            host.onLog("iroh: ${contact.displayName} dial failed: ${error.message}")
+            throw error
+        }
+        val kind = if (channel.relayed) PeerTransport.RELAY else PeerTransport.IROH
+        host.onLog("iroh: ${contact.displayName} connected (${kind.label.lowercase()})")
+        return handshake(contact, channel, channel.remoteEndpoint, kind)
+    }
+
+    private suspend fun handshake(
+        contact: Contact,
+        channel: DuplexChannel,
+        endpoint: Endpoint,
+        transportKind: PeerTransport,
+    ): PeerConnection {
         try {
             channel.output.write(Base32.decode(identity.contactId))
             channel.output.flush()
@@ -614,7 +662,7 @@ class ConnectionManager(
                 // Unknown peers are accepted only while we are visible. The
                 // Noise handshake proves the static key; the contact request
                 // itself still needs a proof of work and user approval.
-                if (contact == null && !discoverable()) {
+                if (contact == null && !discoverable() && !pairingOpen()) {
                     host.onLog("inbound: unknown initiator $initiatorId (hidden)")
                     channel.close()
                     return@launch
@@ -651,10 +699,11 @@ class ConnectionManager(
                     contactId = initiatorId,
                     initiatedLocally = false,
                     endpoint = channel.remoteEndpoint,
-                    transport = if (WifiP2pTransport.isP2pRemote(remoteHost)) {
-                        PeerTransport.WIFI_DIRECT
-                    } else {
-                        PeerTransport.WI_FI
+                    transport = when {
+                        channel is IrohChannel ->
+                            if (channel.relayed) PeerTransport.RELAY else PeerTransport.IROH
+                        WifiP2pTransport.isP2pRemote(remoteHost) -> PeerTransport.WIFI_DIRECT
+                        else -> PeerTransport.WI_FI
                     },
                     remotePublicKey = result.remoteStatic,
                     channel = channel,
@@ -697,6 +746,10 @@ class ConnectionManager(
                 // sides compute the same answer, so simultaneous dials cannot
                 // leave two sessions in place.
                 val keepExisting = when {
+                    existing.transport.internet != session.transport.internet ->
+                        !existing.transport.internet
+                    existing.transport.internet && session.transport.internet ->
+                        existing.transport.rank < session.transport.rank
                     existing.transport != session.transport ->
                         existing.transport.rank > session.transport.rank
                     else -> existing.initiatedLocally == localIsInitiator
@@ -717,6 +770,7 @@ class ConnectionManager(
             val approved = contact?.approved == true && !contact.blocked
             if (approved) contacts.markConnected(session.contactId)
             session.sendHello()
+            localIrohTicket()?.let { session.sendEndpointInfo(it) }
             if (approved) session.sendAvailability(localApps())
             session.start()
             if (contact != null && !contact.approved && contact.pendingOutgoing) {
@@ -744,6 +798,7 @@ class ConnectionManager(
      * connection initiated by the lower ContactID and closes the duplicate.
      */
     private fun maybeUpgrade(connection: PeerConnection) {
+        if (connection.transport.internet) return
         if (connection.transport.rank >= PeerTransport.WI_FI.rank) return
         if (!upgrades.add(connection.contactId)) return
         scope.launch(Dispatchers.IO) {
@@ -911,6 +966,7 @@ class ConnectionManager(
             return
         }
         if (existing?.approved == true) {
+            pendingIroh.remove(contactId)?.let { contacts.setIroh(contactId, it) }
             connection.sendContactResponse(approved = true, pending = false)
             host.onLog("contact: ${existing.displayName} is already approved")
             return
@@ -976,6 +1032,7 @@ class ConnectionManager(
             connection.close("invalid request")
             return
         }
+        pendingIroh.remove(contactId)?.let { contacts.setIroh(contactId, it) }
         if (added.approved) {
             connection.sendContactResponse(approved = true, pending = false)
             return
@@ -1000,6 +1057,9 @@ class ConnectionManager(
             approved -> {
                 if (contact.blocked) return
                 if (contact.approved) return
+                pendingIroh.remove(connection.contactId)?.let {
+                    contacts.setIroh(connection.contactId, it)
+                }
                 contacts.approve(connection.contactId)
                 contacts.markConnected(connection.contactId)
                 host.onContactDecision(connection.contactId, true)
@@ -1012,6 +1072,18 @@ class ConnectionManager(
                 host.onLog("contact: ${contact.displayName} denied the connection")
                 scheduleClose(connection, "request denied")
             }
+        }
+    }
+
+    override fun onEndpointInfo(connection: PeerConnection, payload: ByteArray) {
+        if (payload.size > MAX_ENDPOINT_BYTES) return
+        val ticket = payload.toString(Charsets.UTF_8).trim()
+        if (!ticket.startsWith("{")) return
+        val contact = contacts.get(connection.contactId)
+        if (contact == null) {
+            pendingIroh[connection.contactId] = ticket
+        } else {
+            contacts.setIroh(connection.contactId, ticket)
         }
     }
 
@@ -1092,6 +1164,7 @@ class ConnectionManager(
     companion object {
         private val MAC = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
         private val BT_MAGIC = "MTHQ-BT1".toByteArray(Charsets.US_ASCII)
+        private const val MAX_ENDPOINT_BYTES = 4 * 1024
         private const val MAX_INBOUND_HANDSHAKES = 6
         private const val MAX_INBOUND_PER_HOST = 3
         private const val CONTACT_REQUEST_TIMEOUT_MS = 12_000L

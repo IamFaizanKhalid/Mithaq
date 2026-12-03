@@ -20,7 +20,11 @@ import com.iamfaizankhalid.mithaq.core.session.PeerConnection
 import com.iamfaizankhalid.mithaq.core.session.PeerConnectionHost
 import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.core.session.StreamBuffer
+import com.iamfaizankhalid.mithaq.core.rendezvous.PairingTicket
+import com.iamfaizankhalid.mithaq.core.rendezvous.RendezvousClient
+import com.iamfaizankhalid.mithaq.core.rendezvous.ServerStore
 import com.iamfaizankhalid.mithaq.core.transport.BleTransport
+import com.iamfaizankhalid.mithaq.core.transport.IrohTransport
 import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
 import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
 import kotlinx.coroutines.CoroutineScope
@@ -128,16 +132,20 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         appContext,
         identity.contactId,
         { displayName() },
-        { discoverable },
+        ::isVisible,
         ::log,
     )
     private val nat = NatTraversal(appContext, ::log)
+    private val iroh = IrohTransport(appContext, scope, ::log)
+    private val servers = ServerStore(appContext)
+    @Volatile
+    private var pairingWindowUntil = 0L
     private val discovery = LanDiscovery(
         identity = identity,
         localDisplayName = { displayName() },
         tcpPort = { transport.port },
         contacts = contacts,
-        discoverable = { discoverable },
+        discoverable = ::isVisible,
         onDiscovered = { refresh() },
         externalPort = { nat.externalPort() },
         externalHost = { nat.externalHost() },
@@ -150,8 +158,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         discovery = discovery,
         ble = ble,
         wifiDirect = wifiDirect,
+        iroh = iroh,
+        localIrohTicket = { localIrohTicket() },
+        pairingOpen = ::pairingOpen,
         localCard = { inviteCode() },
-        discoverable = { discoverable },
+        discoverable = ::isVisible,
         scope = scope,
         localApps = ::registeredAppIds,
         localDisplayName = ::displayName,
@@ -264,6 +275,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         connections.start()
         nat.start(transport.port)
         log("engine: identity ${identity.contactId}, tcp ${transport.port}")
+        scope.launch {
+            if (iroh.awaitReady(30_000)) connections.broadcastEndpointInfo()
+        }
         refresh()
     }
 
@@ -341,6 +355,115 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
             is AddContactResult.Invalid -> "INVALID"
         }
+    }
+
+    /**
+     * True while this device should accept an unknown peer: either the user
+     * turned on nearby visibility, or they just created a pairing code and the
+     * other side is expected to arrive over the internet.
+     */
+    private fun isVisible(): Boolean = discoverable || pairingOpen()
+
+    private fun pairingOpen(): Boolean = pairingWindowUntil > System.currentTimeMillis()
+
+    /**
+     * The full internet ticket: iroh's dial address plus this device's Mithaq
+     * identity, so a code can introduce both halves in one step.
+     */
+    private fun localIrohTicket(): String? {
+        val base = iroh.ticket() ?: return null
+        return runCatching {
+            org.json.JSONObject(base)
+                .put("v", 1)
+                .put("cid", identity.contactId)
+                .put("pk", Base64.encodeToString(identity.publicKey, Base64.NO_WRAP))
+                .put("name", displayName())
+                .toString()
+        }.getOrNull()
+    }
+
+    // ---- Internet pairing ------------------------------------------------------
+
+    data class PairingOffer(val code: String, val expiresAt: String)
+
+    /**
+     * Publishes this device's ticket under a short, one-time code. The code is
+     * valid for a few minutes and can be used by exactly one other device.
+     */
+    suspend fun createPairingCode(): Result<PairingOffer> = runCatching {
+        if (!iroh.awaitReady(25_000)) throw java.io.IOException("Internet connection is not ready")
+        val ticket = localIrohTicket() ?: throw java.io.IOException("Internet connection is not ready")
+        val client = RendezvousClient(servers.selected())
+        val offer = client.register(ticket)
+        pairingWindowUntil = System.currentTimeMillis() + PAIRING_WINDOW_MS
+        log("pairing: code ${offer.code} created")
+        PairingOffer(offer.code, offer.expiresAt)
+    }.onFailure { log("pairing: could not create a code: ${it.message}") }
+
+    /**
+     * Claims a code and connects to the device behind it. The ticket carries
+     * the peer's identity, so the usual contact request and approval flow runs
+     * unchanged and no manual address entry is needed.
+     */
+    suspend fun joinWithCode(code: String): Result<Contact> = runCatching {
+        val normalized = RendezvousClient.normalizeCode(code)
+        if (!iroh.awaitReady(25_000)) throw java.io.IOException("Internet connection is not ready")
+        val client = RendezvousClient(servers.selected())
+        val raw = client.claim(normalized)
+        val ticket = PairingTicket.parse(raw)
+            ?: throw java.io.IOException("That code is no longer valid")
+        if (ticket.contactId == identity.contactId) {
+            throw java.io.IOException("That is this device's own code")
+        }
+        if (ticket.publicKey.size != 32 ||
+            ContactId.fromPublicKey(ticket.publicKey) != ticket.contactId
+        ) {
+            throw java.io.IOException("That code belongs to an incompatible device")
+        }
+        val result = contacts.add(
+            ticket.contactId,
+            ticket.displayName,
+            ticket.publicKey,
+            null,
+            approved = false,
+            pendingOutgoing = true,
+        )
+        val contact = when (result) {
+            is AddContactResult.Added -> result.contact
+            is AddContactResult.AlreadyExists -> result.contact
+            is AddContactResult.Invalid -> throw java.io.IOException(result.reason)
+        }
+        contacts.setIroh(ticket.contactId, raw)
+        log("pairing: claimed code for ${contact.displayName}")
+        runCatching {
+            connections.ensureConnection(ticket.contactId, allowUnapproved = true)
+        }.onFailure { log("pairing: connect failed: ${it.message}") }
+        contact
+    }.onFailure { log("pairing: ${it.message}") }
+
+    // ---- Rendezvous servers ----------------------------------------------------
+
+    fun servers(): List<String> = servers.servers()
+
+    fun selectedServer(): String = servers.selected()
+
+    fun isDefaultServer(url: String): Boolean =
+        url.trim().trimEnd('/') == RendezvousClient.DEFAULT_SERVER
+
+    fun selectServer(url: String) {
+        servers.select(url)
+        log("servers: using $url")
+        refresh()
+    }
+
+    fun addServer(url: String): Boolean = servers.add(url).also { added ->
+        if (added) log("servers: saved $url")
+        refresh()
+    }
+
+    fun removeServer(url: String): Boolean = servers.remove(url).also { removed ->
+        if (removed) log("servers: removed $url")
+        refresh()
     }
 
     fun isDiscoverable(): Boolean = discoverable
@@ -1074,6 +1197,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val NEARBY_TTL_MS = 20_000L
         private const val PENDING_REQUEST_TTL_MS = 24L * 60 * 60 * 1000
         private const val KEY_DISCOVERABLE = "discoverable"
+        private const val PAIRING_WINDOW_MS = 5 * 60_000L
         private const val KEY_REVOKED_APPS = "revokedApps"
         private const val KEY_APPROVED_APPS = "approvedApps"
         private const val KEY_APP_APPROVED_AT_PREFIX = "appApprovedAt."

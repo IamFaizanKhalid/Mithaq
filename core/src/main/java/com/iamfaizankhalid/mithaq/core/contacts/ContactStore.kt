@@ -26,6 +26,7 @@ data class Contact(
     val requestEndpoint: Endpoint? = null,
     val requestTransport: String? = null,
     val requestedAtEpochMs: Long = 0L,
+    val irohTicket: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("contactId", contactId)
@@ -39,6 +40,7 @@ data class Contact(
         .put("pendingOutgoing", pendingOutgoing)
         .put("requestedAt", requestedAtEpochMs)
         .apply {
+            irohTicket?.let { put("iroh", it) }
             lastEndpoint?.let {
                 put("endpointHost", it.host)
                 put("endpointPort", it.port)
@@ -74,6 +76,7 @@ data class Contact(
                 },
                 requestTransport = json.optString("requestTransport").takeIf { it.isNotEmpty() },
                 requestedAtEpochMs = json.optLong("requestedAt", 0L),
+                irohTicket = json.optString("iroh").takeIf { it.isNotEmpty() },
             )
         }
     }
@@ -125,6 +128,17 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
             val existing = contacts[contactId] ?: return
             if (existing.lastEndpoint == endpoint) return
             contacts[contactId] = existing.copy(lastEndpoint = endpoint)
+            persist()
+        }
+        onChange()
+    }
+
+    fun setIroh(contactId: String, ticket: String?) {
+        if (ticket.isNullOrBlank()) return
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            if (existing.irohTicket == ticket) return
+            contacts[contactId] = existing.copy(irohTicket = ticket)
             persist()
         }
         onChange()

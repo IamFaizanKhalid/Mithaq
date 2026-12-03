@@ -109,16 +109,21 @@ interface PeerConnectionHost {
 
     /** A pending request was answered, locally or by the peer. */
     fun onContactDecision(contactId: String, approved: Boolean) = Unit
+
+    /** The peer advertised its internet address ticket. */
+    fun onEndpointInfo(connection: PeerConnection, payload: ByteArray) = Unit
 }
 
 /**
  * One authenticated Noise connection to one contact, carrying multiplexed
  * virtual streams. It never inspects application payloads.
  */
-enum class PeerTransport(val rank: Int, val label: String) {
+enum class PeerTransport(val rank: Int, val label: String, val internet: Boolean = false) {
     BLUETOOTH(0, "Bluetooth"),
     WIFI_DIRECT(1, "Wi-Fi Direct"),
     WI_FI(2, "Wi-Fi"),
+    IROH(3, "Iroh"),
+    RELAY(4, "Relay"),
 }
 
 class PeerConnection(
@@ -174,6 +179,11 @@ class PeerConnection(
 
     fun sendHello() {
         write(FrameType.HELLO, 0, handshakeHash)
+    }
+
+    /** Advertises this device's current iroh address ticket to the peer. */
+    fun sendEndpointInfo(ticket: String) {
+        write(FrameType.ENDPOINT_INFO, 0, ticket.toByteArray(Charsets.UTF_8))
     }
 
     fun sendAvailability(apps: List<String>) {
@@ -288,6 +298,7 @@ class PeerConnection(
                     FrameType.CONTACT_REQUEST -> host.onContactRequest(this, frame.payload)
                     FrameType.CONTACT_RESPONSE -> host.onContactResponse(this, frame.payload)
                     FrameType.CONTACT_CHALLENGE -> host.onContactChallenge(this, frame.payload)
+                    FrameType.ENDPOINT_INFO -> host.onEndpointInfo(this, frame.payload)
                     FrameType.PING -> write(FrameType.PONG, 0, frame.payload)
                     FrameType.PONG -> Unit
                     FrameType.ERROR -> host.onLog(

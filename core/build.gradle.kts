@@ -28,4 +28,5 @@ kotlin {
 dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.noise.java)
+    implementation(libs.iroh)
 }
