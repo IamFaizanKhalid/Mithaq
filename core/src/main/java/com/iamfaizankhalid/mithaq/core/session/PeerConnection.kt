@@ -172,12 +172,16 @@ class PeerConnection(
 
     private var readJob: Job? = null
     private var keepaliveJob: Job? = null
+    private var started = false
 
     /** Updated on every authenticated frame; its age drives the keepalive. */
     @Volatile
     private var lastInboundAtEpochMs = System.currentTimeMillis()
 
+    /** Safe to call more than once: a session may move from backup to active. */
     fun start() {
+        if (started) return
+        started = true
         readJob = scope.launch { readLoop() }
         keepaliveJob = scope.launch { keepaliveLoop() }
     }

@@ -29,7 +29,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
@@ -72,9 +74,15 @@ class ConnectionManager(
     private val localDisplayName: () -> String,
     private val host: PeerConnectionHost,
     private val hasActiveStreams: (String) -> Boolean = { false },
+    private val bluetoothEnabled: () -> Boolean = { true },
 ) : PeerConnectionHost {
 
     private val sessions = ConcurrentHashMap<String, PeerConnection>()
+    /** One warm link per transport, kept ready for an instant path change. */
+    private val standbys = ConcurrentHashMap<String, MutableMap<PeerTransport, PeerConnection>>()
+    private val maintenanceJobs = ConcurrentHashMap<String, Job>()
+    private val maintenanceSignals = ConcurrentHashMap<String, Channel<Unit>>()
+    private val maintenanceLock = Any()
     private val connecting = ConcurrentHashMap<String, Deferred<PeerConnection>>()
     private val reachability = ConcurrentHashMap<String, Int>()
     private val upgrades: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -113,6 +121,14 @@ class ConnectionManager(
         iroh.stop()
         sessions.values.forEach { it.close("service stopped") }
         sessions.clear()
+        standbys.values.forEach { map -> map.values.forEach { it.close("service stopped") } }
+        standbys.clear()
+        synchronized(maintenanceLock) {
+            maintenanceJobs.values.forEach { it.cancel() }
+            maintenanceJobs.clear()
+        }
+        maintenanceSignals.values.forEach { it.close() }
+        maintenanceSignals.clear()
         upgrades.clear()
     }
 
@@ -189,15 +205,23 @@ class ConnectionManager(
 
     fun allSessions(): List<PeerConnection> = sessions.values.filter { it.isAlive() }
 
-    /** Closes any live session with a contact that is no longer in the book. */
+    /** Closes the active link and every warm backup for a contact. */
     fun disconnect(contactId: String, reason: String) {
-        synchronized(sessionsLock) { sessions.remove(contactId) }?.close(reason)
+        val targets = mutableListOf<PeerConnection>()
+        synchronized(sessionsLock) {
+            sessions.remove(contactId)?.let { targets += it }
+            standbys.remove(contactId)?.values?.let { targets += it }
+        }
+        targets.forEach { it.close(reason) }
     }
 
     /** Re-announces our current internet ticket to every live session. */
     fun broadcastEndpointInfo() {
         val ticket = localIrohTicket() ?: return
         allSessions().forEach { runCatching { it.sendEndpointInfo(ticket) } }
+        standbys.values.forEach { map ->
+            map.values.forEach { runCatching { it.sendEndpointInfo(ticket) } }
+        }
     }
 
     private suspend fun connect(contact: Contact): PeerConnection {
@@ -822,41 +846,73 @@ class ConnectionManager(
 
     private fun adopt(session: PeerConnection): PeerConnection {
         var chosen = session
+        var becameActive = false
+        var replaced: PeerConnection? = null
+        val toClose = mutableListOf<PeerConnection>()
+        val standbyStarts = mutableListOf<PeerConnection>()
         synchronized(sessionsLock) {
-            val existing = sessions[session.contactId]
-            val localIsInitiator = identity.contactId < session.contactId
-            if (existing != null && existing.isAlive() && existing !== session) {
-                // A faster path always wins. Between two links of the same
-                // kind, keep the one initiated by the lower ContactID. Both
-                // sides compute the same answer, so simultaneous dials cannot
-                // leave two sessions in place.
-                val keepExisting = when {
-                    existing.transport.internet != session.transport.internet ->
-                        !existing.transport.internet
-                    existing.transport.internet && session.transport.internet ->
-                        existing.transport.rank < session.transport.rank
-                    existing.transport != session.transport ->
-                        existing.transport.rank > session.transport.rank
-                    else -> existing.initiatedLocally == localIsInitiator
-                }
-                if (keepExisting) {
-                    session.close("duplicate connection")
-                    chosen = existing
-                } else {
-                    // Install the replacement first so the stream layer's
-                    // rebind finds it immediately instead of dialing again.
+            // A session that is about to become active must not stay in the
+            // backup map, or it would be trimmed as a duplicate.
+            val standbyMap = standbys[session.contactId]
+            if (standbyMap != null && standbyMap[session.transport] === session) {
+                standbyMap.remove(session.transport)
+            }
+            val existing = sessions[session.contactId]?.takeIf { it.isAlive() }
+            when {
+                existing == null -> {
                     sessions[session.contactId] = session
-                    existing.close("superseded by ${session.transport.label.lowercase()}")
-                    host.onConnectionClosed(
-                        existing,
-                        "superseded by ${session.transport.label.lowercase()}",
-                    )
+                    chosen = session
+                    becameActive = true
                 }
-            } else {
-                sessions[session.contactId] = session
+                existing === session -> chosen = existing
+                isBetterTransport(session.transport, existing.transport) -> {
+                    // Promote the better link and keep the old one warm. A
+                    // path change then costs a rebind, not a fresh handshake.
+                    sessions[session.contactId] = session
+                    chosen = session
+                    becameActive = true
+                    replaced = existing
+                    if (keepAsStandbyLocked(session.contactId, existing, toClose)) {
+                        standbyStarts += existing
+                    }
+                }
+                isBetterTransport(existing.transport, session.transport) -> {
+                    chosen = existing
+                    if (keepAsStandbyLocked(session.contactId, session, toClose)) {
+                        standbyStarts += session
+                    }
+                }
+                else -> {
+                    // Same kind of link: keep the one initiated by the lower
+                    // ContactID. Both sides compute the same answer, so
+                    // simultaneous dials cannot leave two active sessions.
+                    val localIsInitiator = identity.contactId < session.contactId
+                    val keepExisting = existing.initiatedLocally == localIsInitiator
+                    if (keepExisting) {
+                        chosen = existing
+                        toClose += session
+                    } else {
+                        sessions[session.contactId] = session
+                        chosen = session
+                        becameActive = true
+                        replaced = existing
+                        if (keepAsStandbyLocked(session.contactId, existing, toClose)) {
+                            standbyStarts += existing
+                        }
+                    }
+                }
             }
         }
-        if (chosen === session) {
+        toClose.forEach { it.close("duplicate connection") }
+        standbyStarts.forEach {
+            it.start()
+            it.sendHello()
+            localIrohTicket()?.let { ticket -> it.sendEndpointInfo(ticket) }
+            host.onLog(
+                "session: ${it.transport.label} ready as backup for ${it.contactId}",
+            )
+        }
+        if (becameActive && chosen === session) {
             val contact = contacts.get(session.contactId)
             val approved = contact?.approved == true && !contact.blocked
             if (approved) contacts.markConnected(session.contactId)
@@ -875,10 +931,138 @@ class ConnectionManager(
                 "session: connected to ${session.contactId} over " +
                     "${session.transport.label} (${session.remoteApps.size} apps)",
             )
+            if (replaced?.isAlive() == true) {
+                host.onLog(
+                    "session: ${replaced!!.transport.label} kept as backup for " +
+                        session.contactId,
+                )
+            }
             setReachability(session.contactId, Reachability.REACHABLE)
+            maintainPaths(session.contactId)
             if (approved) maybeUpgrade(session)
+        } else if (chosen === session) {
+            session.start()
         }
         return chosen
+    }
+
+    /**
+     * Keeps a link that is not the active path as a warm backup. At most one
+     * local and one internet backup are kept, so a contact has an upgraded
+     * and a downgraded path ready without accumulating sockets.
+     */
+    private fun keepAsStandbyLocked(
+        contactId: String,
+        session: PeerConnection,
+        toClose: MutableList<PeerConnection>,
+    ): Boolean {
+        if (!session.isAlive()) return false
+        val map = standbys.getOrPut(contactId) { ConcurrentHashMap() }
+        val current = map[session.transport]
+        if (current != null && current !== session && current.isAlive()) {
+            val localIsInitiator = identity.contactId < contactId
+            val keepCurrent = current.initiatedLocally == localIsInitiator
+            if (keepCurrent) {
+                toClose += session
+                return false
+            }
+            map[session.transport] = session
+            toClose += current
+        } else {
+            map[session.transport] = session
+        }
+        val local = map.values
+            .filter { !it.transport.internet }
+            .maxByOrNull { it.transport.rank }
+        val internet = map.values
+            .filter { it.transport.internet }
+            .minByOrNull { it.transport.rank }
+        val keep = setOfNotNull(local, internet)
+        map.values.filter { it !in keep }.forEach {
+            map.remove(it.transport)
+            toClose += it
+        }
+        return session in keep
+    }
+
+    private fun takeBestStandbyLocked(contactId: String): PeerConnection? {
+        val map = standbys.remove(contactId) ?: return null
+        val alive = map.values.filter { it.isAlive() }
+        if (alive.isEmpty()) return null
+        val best = alive.reduce { a, b ->
+            if (isBetterTransport(a.transport, b.transport)) a else b
+        }
+        val remaining = alive.filter { it !== best }
+        if (remaining.isNotEmpty()) {
+            val next = ConcurrentHashMap<PeerTransport, PeerConnection>()
+            remaining.forEach { next[it.transport] = it }
+            standbys[contactId] = next
+        }
+        return best
+    }
+
+    private fun hasStandby(
+        contactId: String,
+        predicate: (PeerConnection) -> Boolean,
+    ): Boolean = standbys[contactId]?.values?.any { it.isAlive() && predicate(it) } == true
+
+    /**
+     * Keeps a local and an internet backup warm for as long as the contact is
+     * in use. Without this a Bluetooth-only session has no relay path ready
+     * when the user walks away; with it the switch is immediate.
+     */
+    private fun maintainPaths(contactId: String) {
+        val signal = maintenanceSignals.getOrPut(contactId) { Channel(Channel.CONFLATED) }
+        synchronized(maintenanceLock) {
+            if (maintenanceJobs[contactId] != null) {
+                signal.trySend(Unit)
+                return
+            }
+            val job = scope.launch(Dispatchers.IO) {
+                try {
+                    var nextBluetoothAt = 0L
+                    var internetBackoffMs = 2_000L
+                    while (true) {
+                        val active = sessions[contactId]?.takeIf { it.isAlive() } ?: break
+                        val contact = contacts.get(contactId) ?: break
+                        var waitMs = 15_000L
+                        val ticket = contact.irohTicket
+                        if (!active.transport.internet && ticket != null &&
+                            !hasStandby(contactId) { it.transport.internet }
+                        ) {
+                            val ok = runCatching { dialIroh(contact, ticket) }.isSuccess
+                            internetBackoffMs = if (ok) {
+                                2_000L
+                            } else {
+                                (internetBackoffMs * 2).coerceAtMost(30_000L)
+                            }
+                            waitMs = internetBackoffMs.coerceAtLeast(5_000L)
+                        } else {
+                            internetBackoffMs = 2_000L
+                        }
+                        val now = System.currentTimeMillis()
+                        if (!active.transport.internet &&
+                            active.transport != PeerTransport.BLUETOOTH &&
+                            bluetoothEnabled() &&
+                            now >= nextBluetoothAt &&
+                            !hasStandby(contactId) { it.transport == PeerTransport.BLUETOOTH }
+                        ) {
+                            nextBluetoothAt = now + 60_000L
+                            runCatching { dialBluetoothFallback(contact) }
+                        }
+                        withTimeoutOrNull(waitMs) { signal.receive() }
+                    }
+                } finally {
+                    synchronized(maintenanceLock) { maintenanceJobs.remove(contactId) }
+                    if (sessions[contactId]?.isAlive() == true) maintainPaths(contactId)
+                }
+            }
+            maintenanceJobs[contactId] = job
+        }
+    }
+
+    private fun wakeMaintenance(contactId: String) {
+        maintenanceSignals[contactId]?.trySend(Unit)
     }
 
     /**
@@ -1280,17 +1464,44 @@ class ConnectionManager(
     }
 
     override fun onConnectionClosed(connection: PeerConnection, reason: String) {
-        val wasActive = synchronized(sessionsLock) {
+        var wasActive = false
+        var promoted: PeerConnection? = null
+        synchronized(sessionsLock) {
             if (sessions[connection.contactId] === connection) {
                 sessions.remove(connection.contactId)
-                true
+                wasActive = true
+                // A warm backup is already authenticated, so failover does not
+                // wait for discovery, a handshake, or a new relay dial.
+                promoted = takeBestStandbyLocked(connection.contactId)
+                if (promoted != null) {
+                    sessions[connection.contactId] = promoted
+                }
             } else {
-                false
+                standbys[connection.contactId]?.let { map ->
+                    map.entries
+                        .filter { it.value === connection }
+                        .map { it.key }
+                        .forEach { map.remove(it) }
+                    if (map.isEmpty()) standbys.remove(connection.contactId)
+                }
             }
         }
-        // A duplicate that lost adoption must not tear down the streams of the
-        // session that stayed. Only the active physical link reports upward.
-        if (wasActive) host.onConnectionClosed(connection, reason)
+        // The stream layer only detaches streams attached to this exact link.
+        // A backup that carried no streams is a no-op; a promoted link is
+        // found immediately by the rebind loop.
+        host.onConnectionClosed(connection, reason)
+        if (wasActive) {
+            val replacement = promoted
+            if (replacement != null) {
+                host.onLog(
+                    "session: ${connection.contactId} failed over to " +
+                        replacement.transport.label,
+                )
+                setReachability(connection.contactId, Reachability.REACHABLE)
+                maintainPaths(connection.contactId)
+                maybeUpgrade(replacement)
+            }
+        }
         host.onLog("session: ${connection.contactId} closed ($reason)")
     }
 
@@ -1305,10 +1516,17 @@ class ConnectionManager(
 
     override fun onNetworkAvailable() {
         host.onNetworkAvailable()
+        // A network just appeared (mobile data, Wi-Fi, or a new route). Try to
+        // fill the missing backup immediately instead of waiting for the
+        // periodic maintenance tick.
+        sessions.keys.toList().forEach { wakeMaintenance(it) }
     }
 
     private fun closeSessionsOn(predicate: (PeerConnection) -> Boolean) {
-        allSessions().filter(predicate).forEach { it.close("transport unavailable") }
+        val targets = mutableListOf<PeerConnection>()
+        allSessions().filterTo(targets, predicate)
+        standbys.values.forEach { map -> map.values.filterTo(targets, predicate) }
+        targets.distinct().forEach { it.close("transport unavailable") }
     }
 
     override fun onReachability(contactId: String, code: Int) = host.onReachability(contactId, code)

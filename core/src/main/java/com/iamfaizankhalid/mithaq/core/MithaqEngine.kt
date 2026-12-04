@@ -172,6 +172,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         localDisplayName = ::displayName,
         host = this,
         hasActiveStreams = ::hasOpenStreams,
+        bluetoothEnabled = {
+            appContext.getSystemService(android.bluetooth.BluetoothManager::class.java)
+                ?.adapter?.isEnabled == true
+        },
     )
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
