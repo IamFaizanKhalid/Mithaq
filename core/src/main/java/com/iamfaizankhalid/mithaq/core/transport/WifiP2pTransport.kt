@@ -241,9 +241,16 @@ class WifiP2pTransport(
             val m = manager ?: return@withContext null
             val ch = channel ?: return@withContext null
             cachedDevice(contactId)?.let { return@withContext it }
-            requestDiscovery(m, ch)
             val deadline = System.currentTimeMillis() + timeoutMs
+            var nextDiscoverAt = 0L
             while (running && System.currentTimeMillis() < deadline) {
+                // The first discover call can race the service request and
+                // return ERROR. Keep asking while this search is alive.
+                val now = System.currentTimeMillis()
+                if (now >= nextDiscoverAt) {
+                    requestDiscovery(m, ch)
+                    nextDiscoverAt = now + 1_000
+                }
                 delay(250)
                 cachedDevice(contactId)?.let { return@withContext it }
             }
