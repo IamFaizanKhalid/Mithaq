@@ -10,6 +10,7 @@ import android.location.LocationManager
 import android.net.NetworkInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
+import android.net.wifi.p2p.WifiP2pDeviceList
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
@@ -68,6 +69,7 @@ class WifiP2pTransport(
 
     @Volatile
     private var pendingGroup: CompletableDeferred<WifiP2pInfo?>? = null
+    private var discoverFailureLogged = false
 
     @Volatile
     private var published = false
@@ -192,9 +194,7 @@ class WifiP2pTransport(
                     override fun onFailure(reason: Int) {
                         publishing = false
                         published = false
-                        if (reason != WifiP2pManager.BUSY) {
-                            log("wifi direct: add local service failed ($reason)")
-                        }
+                        log("wifi direct: add local service failed ($reason)")
                     }
                 },
             )
@@ -232,27 +232,44 @@ class WifiP2pTransport(
     }
 
     /**
-     * Looks for a peer that publishes [contactId] in its DNS-SD record. The
-     * discovery window is deliberately short; callers fall back to Bluetooth.
+     * Looks for a peer that publishes [contactId] in its DNS-SD record. Some
+     * builds never deliver DNS-SD answers, so the peer list is checked too:
+     * the device name is only a hint and the Noise handshake still proves the
+     * identity. The discovery window is deliberately short; callers fall back
+     * to Bluetooth.
      */
-    suspend fun findDevice(contactId: String, timeoutMs: Long): String? =
+    suspend fun findDevice(contactId: String, expectedName: String?, timeoutMs: Long): String? =
         withContext(Dispatchers.IO) {
             if (!running) return@withContext null
             val m = manager ?: return@withContext null
             val ch = channel ?: return@withContext null
             cachedDevice(contactId)?.let { return@withContext it }
+            log("wifi direct: searching for $contactId")
+            discoverFailureLogged = false
+            val peers = java.util.concurrent.atomic.AtomicReference<WifiP2pDeviceList?>()
+            m.discoverPeers(ch, action("discover peers"))
             val deadline = System.currentTimeMillis() + timeoutMs
             var nextDiscoverAt = 0L
             while (running && System.currentTimeMillis() < deadline) {
-                // The first discover call can race the service request and
-                // return ERROR. Keep asking while this search is alive.
                 val now = System.currentTimeMillis()
                 if (now >= nextDiscoverAt) {
+                    // addLocalService can answer BUSY while P2P is still
+                    // starting; retry it instead of staying invisible.
+                    publishService(m, ch)
                     requestDiscovery(m, ch)
+                    m.requestPeers(ch) { peers.set(it) }
                     nextDiscoverAt = now + 1_000
                 }
                 delay(250)
                 cachedDevice(contactId)?.let { return@withContext it }
+                // Samsung's DNS-SD service discovery often never answers,
+                // but peer discovery does. The P2P device name is the phone
+                // name, so use it as a hint; Noise still proves the identity.
+                peers.get()?.deviceList?.firstOrNull { device ->
+                    val name = device.deviceName ?: return@firstOrNull false
+                    name.contains(contactId) ||
+                        (expectedName != null && name.equals(expectedName, ignoreCase = true))
+                }?.deviceAddress?.let { return@withContext it }
             }
             null
         }
@@ -348,6 +365,11 @@ class WifiP2pTransport(
             if (info == null) {
                 groupPeer = null
                 forgetDevice(contactId)
+                // Leave the P2P state machine clean. A failed negotiation can
+                // otherwise sit in GroupNegotiation for minutes and silently
+                // reject every later attempt.
+                runCatching { m.cancelConnect(ch, action("cancel connect")) }
+                runCatching { m.removeGroup(ch, action("reset group")) }
                 log("wifi direct: group did not form")
             } else {
                 groupInfo = info
@@ -404,13 +426,29 @@ class WifiP2pTransport(
     }
 
     private fun requestDiscovery(m: WifiP2pManager, ch: WifiP2pManager.Channel) {
-        m.discoverPeers(ch, action("discover peers"))
         if (serviceRequest == null) {
             val request = WifiP2pDnsSdServiceRequest.newInstance(SERVICE_TYPE)
             m.addServiceRequest(ch, request, action("add service request"))
             serviceRequest = request
         }
-        m.discoverServices(ch, action("discover services"))
+        m.discoverServices(
+            ch,
+            object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    discoverFailureLogged = false
+                }
+
+                override fun onFailure(reason: Int) {
+                    // Some Samsung builds always answer ERROR here. Peer
+                    // discovery still works, so report it once, not every
+                    // retry of the search loop.
+                    if (!discoverFailureLogged) {
+                        discoverFailureLogged = true
+                        log("wifi direct: service discovery failed ($reason)")
+                    }
+                }
+            },
+        )
     }
 
     private fun registerReceiver(m: WifiP2pManager, ch: WifiP2pManager.Channel) {
@@ -437,7 +475,11 @@ class WifiP2pTransport(
                                     pendingGroup?.complete(info)
                                 }
                             }
-                        } else {
+                        } else if (groupInfo != null) {
+                            // A disconnect only cancels a wait if a group was
+                            // actually up. The framework also broadcasts
+                            // "disconnected" just before a new group forms,
+                            // which used to abort the wait immediately.
                             groupInfo = null
                             groupPeer = null
                             pendingGroup?.complete(null)
@@ -468,7 +510,7 @@ class WifiP2pTransport(
         override fun onSuccess() = Unit
 
         override fun onFailure(reason: Int) {
-            if (reason != WifiP2pManager.BUSY) log("wifi direct: $label failed ($reason)")
+            log("wifi direct: $label failed ($reason)")
         }
     }
 
