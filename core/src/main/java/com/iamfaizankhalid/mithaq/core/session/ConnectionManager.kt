@@ -285,6 +285,11 @@ class ConnectionManager(
      * sighting may be stale, so actively scan for a fresh one.
      */
     private suspend fun dialBluetoothFallback(contact: Contact): PeerConnection {
+        if (!ble.isRunning()) {
+            ble.stop()
+            ble.start { channel -> handleInboundBle(channel) }
+            if (!ble.isRunning()) throw IOException("Bluetooth is not available")
+        }
         val tag = BleTransport.tagFor(contact.publicKey)
         val bluetoothDeadline = System.currentTimeMillis() + BLE_DISCOVERY_WAIT_MS
         val tried = HashSet<String>()

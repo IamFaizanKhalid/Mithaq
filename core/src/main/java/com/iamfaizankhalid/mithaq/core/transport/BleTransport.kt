@@ -100,8 +100,8 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     fun canAdvertise(): Boolean = permitted(Manifest.permission.BLUETOOTH_ADVERTISE)
 
     fun start(accept: (BleChannel) -> Unit) {
-        if (!enabled() || !canConnect() || !canAdvertise()) {
-            log("bluetooth: unavailable (enabled=${enabled()}, connect=${canConnect()}, advertise=${canAdvertise()})")
+        if (!enabled() || !canConnect() || !canAdvertise() || !canScan()) {
+            log("bluetooth: unavailable (enabled=${enabled()}, connect=${canConnect()}, advertise=${canAdvertise()}, scan=${canScan()})")
             return
         }
         if (running) return

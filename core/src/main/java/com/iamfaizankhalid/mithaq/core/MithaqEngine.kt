@@ -481,6 +481,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /** One foreground tick of the nearby list: announce, expire, repaint. */
     fun nearbyTick() {
+        if (!started) return
+        connections.restartBluetooth()
         contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         discovery.prune(NEARBY_TTL_MS)
         refresh()
