@@ -863,10 +863,21 @@ class ConnectionManager(
         var waitMs = 750L
         var probes = 0
         var directLogged = false
-        while (current.isAlive() && sessions[contactId] === current) {
+        while (true) {
             delay(waitMs)
+            // The path may have been replaced while this loop slept or dialed.
+            // Follow the session that is actually current instead of giving up
+            // and leaving the contact stuck on a slower path.
+            val active = sessions[contactId] ?: return
+            if (!active.isAlive()) return
+            if (active.transport == PeerTransport.WI_FI) return
+            if (active !== current) {
+                current = active
+                waitMs = 750L
+                probes = 0
+                directLogged = false
+            }
             waitMs = (waitMs * 2).coerceAtMost(60_000L)
-            if (!current.isAlive() || sessions[contactId] !== current) return
             val contact = contacts.get(contactId) ?: return
 
             val found = runCatching { discovery.probe(2_000, contactId) }

@@ -129,8 +129,8 @@ enum class PeerTransport(val rank: Int, val label: String, val internet: Boolean
     BLUETOOTH(0, "Bluetooth"),
     WIFI_DIRECT(1, "Wi-Fi Direct"),
     WI_FI(2, "Wi-Fi"),
-    IROH(3, "Iroh"),
-    RELAY(4, "Relay"),
+    IROH(3, "Iroh", internet = true),
+    RELAY(4, "Relay", internet = true),
 }
 
 class PeerConnection(
