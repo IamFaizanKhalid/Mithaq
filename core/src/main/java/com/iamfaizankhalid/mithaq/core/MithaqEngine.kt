@@ -57,6 +57,9 @@ data class ContactView(
     val reachability: Int,
     val remoteApps: List<String>,
     val endpoint: String?,
+    val transport: String?,
+    val pathKind: String?,
+    val pathAddress: String?,
     val blocked: Boolean,
     val addedAtEpochMs: Long,
     val lastConnectedAtEpochMs: Long,
@@ -1121,12 +1124,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             tcpPort = transport.port,
             contacts = contacts.all().map { contact ->
                 val activeEndpoint = connections.activeEndpoint(contact.contactId)
+                val activePath = connections.activePath(contact.contactId)
                 ContactView(
                     contactId = contact.contactId,
                     displayName = contact.displayName,
                     reachability = connections.currentReachability(contact.contactId),
                     remoteApps = remoteApps[contact.contactId] ?: emptyList(),
                     endpoint = (activeEndpoint ?: contact.lastEndpoint)?.label(),
+                    transport = connections.activeTransport(contact.contactId)?.label,
+                    pathKind = activePath?.kind,
+                    pathAddress = activePath?.address,
                     blocked = contact.blocked,
                     addedAtEpochMs = contact.addedAtEpochMs,
                     lastConnectedAtEpochMs = contact.lastConnectedAtEpochMs,

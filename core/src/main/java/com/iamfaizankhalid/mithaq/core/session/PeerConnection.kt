@@ -12,7 +12,9 @@ import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.protocol.EncryptedFrameCodec
 import com.iamfaizankhalid.mithaq.core.protocol.FrameType
 import com.iamfaizankhalid.mithaq.core.protocol.WireFrame
+import com.iamfaizankhalid.mithaq.core.transport.ConnectionPathInfo
 import com.iamfaizankhalid.mithaq.core.transport.DuplexChannel
+import com.iamfaizankhalid.mithaq.core.transport.IrohChannel
 import org.json.JSONArray
 import java.io.EOFException
 import java.util.concurrent.ConcurrentHashMap
@@ -176,6 +178,25 @@ class PeerConnection(
     }
 
     fun isAlive(): Boolean = alive
+
+    /** Snapshot of the path in use, suitable for display. */
+    fun connectionPath(): ConnectionPathInfo {
+        if (channel is IrohChannel) {
+            (channel as IrohChannel).path()?.let { return it }
+            return ConnectionPathInfo(
+                if (transport == PeerTransport.RELAY) "relay" else "p2p",
+                "",
+            )
+        }
+        val kind = when (transport) {
+            PeerTransport.BLUETOOTH -> "bluetooth"
+            PeerTransport.WIFI_DIRECT -> "wifi_direct"
+            else -> "wifi"
+        }
+        // A Bluetooth address is the MAC; a colon-suffixed PSM is not useful.
+        val address = if (transport == PeerTransport.BLUETOOTH) endpoint.host else endpoint.label()
+        return ConnectionPathInfo(kind, address)
+    }
 
     fun sendHello() {
         write(FrameType.HELLO, 0, handshakeHash)

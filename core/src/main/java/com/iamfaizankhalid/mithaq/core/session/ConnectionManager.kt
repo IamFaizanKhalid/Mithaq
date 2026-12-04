@@ -17,6 +17,7 @@ import com.iamfaizankhalid.mithaq.core.security.RequestGuard
 import com.iamfaizankhalid.mithaq.core.transport.BleChannel
 import com.iamfaizankhalid.mithaq.core.transport.BlePeer
 import com.iamfaizankhalid.mithaq.core.transport.BleTransport
+import com.iamfaizankhalid.mithaq.core.transport.ConnectionPathInfo
 import com.iamfaizankhalid.mithaq.core.transport.DuplexChannel
 import com.iamfaizankhalid.mithaq.core.transport.IrohChannel
 import com.iamfaizankhalid.mithaq.core.transport.IrohTransport
@@ -33,6 +34,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.io.InputStream
 import java.net.SocketTimeoutException
@@ -117,6 +119,12 @@ class ConnectionManager(
     fun activeEndpoint(contactId: String): Endpoint? =
         sessions[contactId]?.takeIf { it.isAlive() }?.endpoint
 
+    fun activeTransport(contactId: String): PeerTransport? =
+        sessions[contactId]?.takeIf { it.isAlive() }?.transport
+
+    fun activePath(contactId: String): ConnectionPathInfo? =
+        sessions[contactId]?.takeIf { it.isAlive() }?.connectionPath()
+
     fun currentReachability(contactId: String): Int =
         if (sessions[contactId]?.isAlive() == true) Reachability.REACHABLE
         else reachability[contactId] ?: Reachability.UNKNOWN
@@ -181,79 +189,95 @@ class ConnectionManager(
 
     fun allSessions(): List<PeerConnection> = sessions.values.filter { it.isAlive() }
 
+    /** Closes any live session with a contact that is no longer in the book. */
+    fun disconnect(contactId: String, reason: String) {
+        synchronized(sessionsLock) { sessions.remove(contactId) }?.close(reason)
+    }
+
     /** Re-announces our current internet ticket to every live session. */
     fun broadcastEndpointInfo() {
         val ticket = localIrohTicket() ?: return
         allSessions().forEach { runCatching { it.sendEndpointInfo(ticket) } }
     }
 
-    private suspend fun connect(contact: com.iamfaizankhalid.mithaq.core.contacts.Contact): PeerConnection {
+    private suspend fun connect(contact: Contact): PeerConnection {
         setReachability(contact.contactId, Reachability.CONNECTING)
-        val endpoints = LinkedHashMap<String, Endpoint>()
-        contact.lastEndpoint?.let { endpoints[it.label()] = it }
-        val probed = runCatching {
-            discovery.probe(3_000, contact.contactId)
-        }.getOrDefault(emptyList())
-        probed.forEach { endpoints[it.endpoint.label()] = it.endpoint }
-        // A mapped port advertised by the peer's probe is a usable return
-        // path when both devices are on different routers.
-        discovery.returnEndpoint(contact.contactId)?.let {
-            endpoints[it.label()] = it
-        }
+        val known = LinkedHashMap<String, Endpoint>()
+        contact.lastEndpoint?.let { known[it.label()] = it }
+        discovery.returnEndpoint(contact.contactId)?.let { known[it.label()] = it }
 
-        var lastError: Exception? = null
-        for (endpoint in endpoints.values) {
-            try {
-                val session = if (isBluetooth(endpoint.host)) {
-                    dialBluetooth(contact, endpoint)
-                } else {
-                    dialAndHandshake(contact, endpoint)
+        // Everything runs at once: a slow probe or a stale local address must
+        // not delay the internet path, and whichever transport answers first
+        // wins. Local paths get a short head start in the result so a nearby
+        // peer stays on Wi-Fi instead of falling back to iroh.
+        val lan = scope.async {
+            val endpoints = LinkedHashMap(known)
+            runCatching { discovery.probe(3_000, contact.contactId) }
+                .getOrDefault(emptyList())
+                .forEach { endpoints[it.endpoint.label()] = it.endpoint }
+            for (endpoint in endpoints.values) {
+                try {
+                    return@async if (isBluetooth(endpoint.host)) {
+                        dialBluetooth(contact, endpoint)
+                    } else {
+                        dialAndHandshake(contact, endpoint)
+                    }
+                } catch (error: Exception) {
+                    host.onLog("connect: ${contact.displayName} at ${endpoint.label()} failed: ${error.message}")
                 }
-                setReachability(contact.contactId, Reachability.REACHABLE)
-                return session
-            } catch (error: Exception) {
-                lastError = error
-                host.onLog("connect: ${contact.displayName} at ${endpoint.label()} failed: ${error.message}")
             }
+            null
         }
-        // Wi-Fi Direct, Bluetooth and iroh are independent fallbacks. Run
-        // them together so a Bluetooth-only peer does not wait for a P2P
-        // timeout, and so an internet path can be found while the local
-        // transports are still trying.
-        val direct = scope.async { runCatching { dialWifiDirect(contact) } }
-        val bluetooth = scope.async { runCatching { dialBluetoothFallback(contact) } }
-        val internet = contact.irohTicket?.let { ticket ->
-            scope.async { runCatching { dialIroh(contact, ticket) } }
-        }
-        val never = CompletableDeferred<Result<PeerConnection>>()
+        val localAttempts = mutableListOf<Deferred<PeerConnection?>>(lan)
+        localAttempts += scope.async { runCatching { dialWifiDirect(contact) }.getOrNull() }
+        localAttempts += scope.async { runCatching { dialBluetoothFallback(contact) }.getOrNull() }
+        val internetAttempts = contact.irohTicket?.let { ticket ->
+            listOf(
+                scope.async {
+                    // A network that just came up often drops the first dial;
+                    // keep trying for as long as this attempt is allowed to run.
+                    var last: Exception? = null
+                    for (attempt in 0 until IROH_DIAL_ATTEMPTS) {
+                        try {
+                            return@async dialIroh(contact, ticket)
+                        } catch (error: Exception) {
+                            last = error
+                            if (attempt + 1 < IROH_DIAL_ATTEMPTS) delay(IROH_DIAL_BACKOFF_MS)
+                        }
+                    }
+                    throw last ?: IOException("iroh dial failed")
+                },
+            )
+        }.orEmpty()
+        val all = localAttempts + internetAttempts
         try {
-            val first = select<Result<PeerConnection>> {
-                direct.onAwait { it }
-                bluetooth.onAwait { it }
-                (internet ?: never).onAwait { it }
-            }
-            first.getOrNull()?.let {
-                setReachability(contact.contactId, Reachability.REACHABLE)
-                return it
-            }
-            lastError = (first.exceptionOrNull() as? Exception) ?: lastError
-            val remaining = listOfNotNull(direct, bluetooth, internet).filter { it.isActive }
-            for (attempt in remaining) {
-                val result = runCatching { attempt.await() }
-                    .getOrElse { Result.failure(it) }
-                result.getOrNull()?.let {
-                    setReachability(contact.contactId, Reachability.REACHABLE)
-                    return it
+            var winner = awaitFirst(all)
+            if (winner != null && winner.transport.internet) {
+                val nearby = withTimeoutOrNull(LOCAL_PREFERENCE_MS) {
+                    awaitFirst(localAttempts)
                 }
-                lastError = (result.exceptionOrNull() as? Exception) ?: lastError
+                if (nearby != null) winner = nearby
+            }
+            if (winner != null) {
+                setReachability(contact.contactId, Reachability.REACHABLE)
+                return winner
             }
         } finally {
-            direct.cancel()
-            bluetooth.cancel()
-            internet?.cancel()
+            all.forEach { it.cancel() }
         }
         setReachability(contact.contactId, Reachability.UNREACHABLE)
-        throw IOException("no reachable endpoint for ${contact.contactId}", lastError)
+        throw IOException("no reachable endpoint for ${contact.contactId}")
+    }
+
+    private suspend fun awaitFirst(attempts: List<Deferred<PeerConnection?>>): PeerConnection? {
+        while (true) {
+            val active = attempts.filter { it.isActive }
+            if (active.isEmpty()) return null
+            val value = select<PeerConnection?> {
+                active.forEach { attempt -> attempt.onAwait { it } }
+            }
+            if (value != null) return value
+        }
     }
 
     /**
@@ -1173,6 +1197,9 @@ class ConnectionManager(
         private const val REQUEST_COOLDOWN_MS = 1_000L
         private const val MAX_REQUEST_BYTES = 4 * 1024
         private const val BLE_DISCOVERY_WAIT_MS = 9_000L
+        private const val IROH_DIAL_ATTEMPTS = 3
+        private const val IROH_DIAL_BACKOFF_MS = 1_500L
+        private const val LOCAL_PREFERENCE_MS = 1_500L
         private const val BLE_FRESHNESS_MS = 15_000L
         private const val P2P_PASSIVE_WAIT_MS = 1_500L
         private const val P2P_DISCOVER_WAIT_MS = 4_000L

@@ -1248,22 +1248,17 @@ private fun ContactDialog(
                         SettingsCard {
                             InfoRow("Status", contactStatus(contact))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow(
-                                "Connected via",
-                                when {
-                                    contact.reachability == Reachability.REACHABLE &&
-                                        contact.usesBluetooth() -> "Bluetooth · direct"
-                                    contact.reachability == Reachability.REACHABLE ->
-                                        "Wi-Fi · local network"
-                                    contact.usesBluetooth() -> "Bluetooth · last used"
-                                    contact.endpoint != null -> "Wi-Fi · last used"
-                                    else -> "Not connected yet"
-                                },
-                            )
+                            InfoRow("Connection", connectionLabel(contact))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             InfoRow(
-                                if (contact.usesBluetooth()) "Bluetooth address" else "IP address",
-                                contact.endpoint?.substringBeforeLast(":") ?: "—",
+                                "Address",
+                                contact.pathAddress?.takeIf { it.isNotBlank() }?.let { address ->
+                                    when (contact.pathKind) {
+                                        "relay" -> cleanRelayUrl(address)
+                                        "wifi", "wifi_direct" -> hostOnly(address)
+                                        else -> address
+                                    }
+                                } ?: contact.endpoint ?: "—",
                             )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             InfoRow("Last connected", formatTime(contact.lastConnectedAtEpochMs))
@@ -1459,6 +1454,42 @@ private fun AddContactDialog(
             )
         }
     }
+}
+
+/** Mirrors Wisp's path wording: "P2P direct via …" or "Via relay: …". */
+private fun connectionLabel(contact: ContactView): String {
+    if (contact.reachability == Reachability.REACHABLE) {
+        return when (contact.pathKind) {
+            "p2p" -> "P2P direct via ${hostOnly(contact.pathAddress.orEmpty())}"
+            "relay" -> "Via relay: ${relayHost(contact.pathAddress.orEmpty())}"
+            "wifi" -> "Wi-Fi · ${hostOnly(contact.pathAddress.orEmpty())}"
+            "wifi_direct" -> "Wi-Fi Direct · ${hostOnly(contact.pathAddress.orEmpty())}"
+            "bluetooth" -> "Bluetooth · ${contact.pathAddress.orEmpty()}"
+            else -> contact.transport ?: "Connected"
+        }
+    }
+    return when {
+        contact.usesBluetooth() -> "Bluetooth · last used"
+        contact.endpoint != null -> "Last used · ${contact.endpoint}"
+        else -> "Not connected yet"
+    }
+}
+
+private fun hostOnly(address: String): String {
+    if (address.startsWith("[")) {
+        return address.substringAfter("[").substringBefore("]").ifEmpty { address }
+    }
+    return address.substringBeforeLast(":").ifEmpty { address }
+}
+
+private fun relayHost(url: String): String = runCatching {
+    java.net.URI(url).host?.trimEnd('.')
+}.getOrNull()?.takeIf { it.isNotEmpty() } ?: url
+
+private fun cleanRelayUrl(url: String): String {
+    val host = runCatching { java.net.URI(url).host }.getOrNull() ?: return url
+    val clean = host.trimEnd('.')
+    return if (clean.isEmpty() || clean == host) url else url.replaceFirst(host, clean)
 }
 
 @Composable

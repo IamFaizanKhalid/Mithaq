@@ -165,6 +165,9 @@ class IrohTransport(
     }
 }
 
+/** The active path of a session, in the same terms Wisp reports it. */
+data class ConnectionPathInfo(val kind: String, val address: String)
+
 /**
  * Adapts one iroh QUIC bi-directional stream to the blocking byte channel the
  * rest of Mithaq already speaks.
@@ -184,6 +187,17 @@ class IrohChannel(
     val relayed: Boolean = runCatching {
         connection.paths().firstOrNull { it.isSelected }?.isRelay == true
     }.getOrDefault(false)
+
+    /** The path iroh is using right now: "p2p" or "relay", plus its address. */
+    fun path(): ConnectionPathInfo? = runCatching {
+        val selected = connection.paths().firstOrNull { it.isSelected } ?: return null
+        val kind = when {
+            selected.isRelay -> "relay"
+            selected.isIp -> "p2p"
+            else -> "unknown"
+        }
+        ConnectionPathInfo(kind, selected.remoteAddr)
+    }.getOrNull()
 
     private val writer: Job = scope.launch(Dispatchers.IO) {
         try {
