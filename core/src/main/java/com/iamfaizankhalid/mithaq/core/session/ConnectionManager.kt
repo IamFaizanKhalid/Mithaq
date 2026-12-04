@@ -1244,7 +1244,7 @@ class ConnectionManager(
         private const val REQUEST_COOLDOWN_MS = 1_000L
         private const val MAX_REQUEST_BYTES = 4 * 1024
         private const val BLE_DISCOVERY_WAIT_MS = 9_000L
-        private const val IROH_DIAL_ATTEMPTS = 3
+        private const val IROH_DIAL_ATTEMPTS = 2
         private const val IROH_DIAL_BACKOFF_MS = 1_500L
         private const val LOCAL_PREFERENCE_MS = 1_500L
         private const val BLE_FRESHNESS_MS = 15_000L
