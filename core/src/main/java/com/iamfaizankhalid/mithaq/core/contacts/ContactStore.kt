@@ -85,8 +85,15 @@ data class Contact(
 /** Durable contact book. Contacts are keyed by the 16-byte Mithaq ContactID. */
 class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
     private val file = File(context.filesDir, "contacts.json")
+    private val removedFile = File(context.filesDir, "removed.json")
     private val lock = Any()
     private val contacts = LinkedHashMap<String, Contact>()
+
+    /**
+     * Contacts the user removed. Their sessions and requests are refused until
+     * the user adds them again, so a removal cannot be undone by the peer.
+     */
+    private val removed = LinkedHashSet<String>()
 
     init {
         load()
@@ -100,6 +107,26 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                 val contact = Contact.fromJson(array.getJSONObject(i))
                 contacts[contact.contactId] = contact
             }
+        }
+        runCatching {
+            if (!removedFile.exists()) return@runCatching
+            val array = JSONArray(removedFile.readText())
+            for (i in 0 until array.length()) {
+                removed += array.getString(i)
+            }
+        }
+    }
+
+    fun isRemoved(contactId: String): Boolean = synchronized(lock) { contactId in removed }
+
+    private fun rememberRemoved(contactId: String) {
+        removed += contactId
+        runCatching { removedFile.writeText(JSONArray(removed.toList()).toString()) }
+    }
+
+    private fun forgetRemoved(contactId: String) {
+        if (removed.remove(contactId)) {
+            runCatching { removedFile.writeText(JSONArray(removed.toList()).toString()) }
         }
     }
 
@@ -118,6 +145,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
     fun remove(contactId: String) {
         synchronized(lock) {
             contacts.remove(contactId)
+            rememberRemoved(contactId)
             persist()
         }
         onChange()
@@ -187,6 +215,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         if (ContactId.fromPublicKey(publicKey) != contactId) return null
         val now = System.currentTimeMillis()
         val result = synchronized(lock) {
+            if (contactId in removed) return null
             val existing = contacts[contactId]
             if (existing != null) {
                 if (!existing.publicKey.contentEquals(publicKey)) return null
@@ -315,6 +344,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         val derived = ContactId.fromPublicKey(publicKey)
         if (derived != contactId) return AddContactResult.Invalid("contact id does not match key")
         val result = synchronized(lock) {
+            forgetRemoved(contactId)
             val existing = contacts[contactId]
             if (existing != null) {
                 if (!existing.publicKey.contentEquals(publicKey)) {

@@ -563,6 +563,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     fun removeContact(contactId: String) {
+        connections.disconnect(contactId, "contact removed")
         contacts.remove(contactId)
         refresh()
     }

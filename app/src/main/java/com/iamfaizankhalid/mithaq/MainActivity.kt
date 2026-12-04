@@ -1129,6 +1129,7 @@ private fun ContactDialog(
     onApprove: () -> Unit,
     onDeny: () -> Unit,
 ) {
+    var confirmRemove by remember { mutableStateOf(false) }
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
@@ -1146,11 +1147,7 @@ private fun ContactDialog(
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(
-                        onClick = {
-                            engine.removeContact(contact.contactId)
-                            onNotify("Contact removed")
-                            onDismiss()
-                        },
+                        onClick = { confirmRemove = true },
                     ) { Text("Remove", color = MaterialTheme.colorScheme.error) }
                 }
                 LazyColumn(
@@ -1343,6 +1340,29 @@ private fun ContactDialog(
                 }
             }
         }
+    }
+    if (confirmRemove) {
+        AlertDialog(
+            onDismissRequest = { confirmRemove = false },
+            title = { Text("Remove contact?") },
+            text = {
+                Text(
+                    "This removes ${contact.displayName} from Mithaq and closes the connection. " +
+                        "Chats in connected apps stay on this device.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmRemove = false
+                    engine.removeContact(contact.contactId)
+                    onNotify("Contact removed")
+                    onDismiss()
+                }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmRemove = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 

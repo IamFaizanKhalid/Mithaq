@@ -549,6 +549,11 @@ class ConnectionManager(
                 require(type == 1) { "not a Mithaq initiator ($type)" }
                 val card = readCard(channel)
                 val existing = contacts.get(card.contactId)
+                if (existing == null && contacts.isRemoved(card.contactId)) {
+                    host.onLog("bluetooth: removed initiator ${card.contactId}")
+                    channel.close()
+                    return@launch
+                }
                 if (existing?.blocked == true && !existing.pendingIncoming) {
                     host.onLog("bluetooth: blocked initiator ${card.contactId}")
                     channel.close()
@@ -683,6 +688,11 @@ class ConnectionManager(
                 val initiatorBytes = readFully(channel.input, ContactId.BYTE_LENGTH)
                 val initiatorId = Base32.encode(initiatorBytes)
                 val contact = contacts.get(initiatorId)
+                if (contact == null && contacts.isRemoved(initiatorId)) {
+                    host.onLog("inbound: removed initiator $initiatorId")
+                    channel.close()
+                    return@launch
+                }
                 if (contact?.blocked == true && !contact.pendingIncoming) {
                     host.onLog("inbound: blocked initiator $initiatorId")
                     channel.close()
