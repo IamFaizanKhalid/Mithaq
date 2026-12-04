@@ -315,8 +315,19 @@ class ConnectionManager(
         endpoint: Endpoint,
         transportKind: PeerTransport = PeerTransport.WI_FI,
     ): PeerConnection {
+        // The LAN discovery socket also runs on the Wi-Fi Direct interface.
+        // An address on that interface is a P2P path even though it arrived
+        // through the same broadcast probe as a shared Wi-Fi address.
+        val kind = if (
+            transportKind == PeerTransport.WI_FI &&
+            WifiP2pTransport.isP2pRemote(endpoint.host)
+        ) {
+            PeerTransport.WIFI_DIRECT
+        } else {
+            transportKind
+        }
         val channel = transport.dial(endpoint, timeoutMs = 3_000)
-        return handshake(contact, channel, endpoint, transportKind)
+        return handshake(contact, channel, endpoint, kind)
     }
 
     /** Dials a saved internet address ticket and authenticates as usual. */
@@ -394,7 +405,11 @@ class ConnectionManager(
                 delay(200)
             }
         }
-        val device = wifiDirect.findDevice(contact.contactId, P2P_DISCOVER_WAIT_MS)
+        val device = wifiDirect.findDevice(
+            contact.contactId,
+            contact.displayName,
+            P2P_DISCOVER_WAIT_MS,
+        )
             ?: throw IOException("${contact.displayName} is not visible over Wi-Fi Direct")
         val info = wifiDirect.formGroup(
             contactId = contact.contactId,
@@ -405,10 +420,41 @@ class ConnectionManager(
         if (!info.groupFormed) throw IOException("Wi-Fi Direct group did not form")
         if (info.isGroupOwner) {
             val deadline = System.currentTimeMillis() + P2P_INBOUND_WAIT_MS
+            var nextProbeAt = System.currentTimeMillis() + 2_000
             while (System.currentTimeMillis() < deadline) {
                 sessions[contact.contactId]
                     ?.takeIf { it.isAlive() && it.transport == PeerTransport.WIFI_DIRECT }
                     ?.let { return it }
+                // The client only dials when it has something to send. If it
+                // is idle, a reconnect attempt from this side would wait
+                // forever, so find the client on the P2P interface and dial
+                // it ourselves. Duplicate connections are resolved in adopt.
+                val now = System.currentTimeMillis()
+                if (now >= nextProbeAt) {
+                    nextProbeAt = now + 5_000
+                    val client = runCatching { discovery.probe(1_500, contact.contactId) }
+                        .getOrDefault(emptyList())
+                        .firstOrNull {
+                            it.contactId == contact.contactId &&
+                                it.endpoint.port > 0 &&
+                                WifiP2pTransport.isP2pRemote(it.endpoint.host)
+                        }
+                    if (client != null) {
+                        try {
+                            val dialed = dialAndHandshake(
+                                contact,
+                                client.endpoint,
+                                PeerTransport.WIFI_DIRECT,
+                            )
+                            if (sessions[contact.contactId] === dialed) return dialed
+                        } catch (error: Exception) {
+                            host.onLog(
+                                "connect: ${contact.displayName} over Wi-Fi Direct failed: " +
+                                    error.message,
+                            )
+                        }
+                    }
+                }
                 delay(200)
             }
             throw IOException("Wi-Fi Direct group is up; the peer did not connect")
@@ -882,24 +928,48 @@ class ConnectionManager(
 
             val found = runCatching { discovery.probe(2_000, contactId) }
                 .getOrDefault(emptyList())
-                .firstOrNull { it.contactId == contactId && it.endpoint.port > 0 }
+                .filter { it.contactId == contactId && it.endpoint.port > 0 }
+                .maxByOrNull {
+                    // The probe runs on every interface, including the P2P
+                    // one. Prefer a real shared-LAN address when both exist.
+                    if (WifiP2pTransport.isP2pRemote(it.endpoint.host)) 1 else 2
+                }
             probes++
             if (found != null) {
                 if (!current.isAlive() || sessions[contactId] !== current) {
                     continue
                 }
+                val foundKind = if (WifiP2pTransport.isP2pRemote(found.endpoint.host)) {
+                    PeerTransport.WIFI_DIRECT
+                } else {
+                    PeerTransport.WI_FI
+                }
+                if (foundKind.rank <= current.transport.rank) {
+                    // Already on this path (or a better one); the probe will
+                    // keep reporting it, so do not dial it again.
+                    continue
+                }
                 contacts.updateEndpoint(contactId, found.endpoint)
-                host.onLog("upgrade: ${contact.displayName} found on Wi-Fi at ${found.endpoint.host}")
+                host.onLog(
+                    "upgrade: ${contact.displayName} found on " +
+                        "${foundKind.label} at ${found.endpoint.host}",
+                )
                 try {
                     val upgraded = dialAndHandshake(contact, found.endpoint)
-                    if (upgraded.transport == PeerTransport.WI_FI &&
+                    if (upgraded.transport.rank > current.transport.rank &&
                         sessions[contactId] === upgraded
                     ) {
-                        host.onLog("upgrade: ${contact.displayName} switched to Wi-Fi")
+                        host.onLog(
+                            "upgrade: ${contact.displayName} switched to " +
+                                upgraded.transport.label,
+                        )
                         return
                     }
                 } catch (error: Exception) {
-                    host.onLog("upgrade: ${contact.displayName} Wi-Fi attempt failed: ${error.message}")
+                    host.onLog(
+                        "upgrade: ${contact.displayName} ${foundKind.label} attempt failed: " +
+                            error.message,
+                    )
                 }
                 continue
             }
@@ -1259,9 +1329,9 @@ class ConnectionManager(
         private const val IROH_DIAL_BACKOFF_MS = 1_500L
         private const val LOCAL_PREFERENCE_MS = 1_500L
         private const val BLE_FRESHNESS_MS = 15_000L
-        private const val P2P_PASSIVE_WAIT_MS = 1_500L
-        private const val P2P_DISCOVER_WAIT_MS = 4_000L
-        private const val P2P_GROUP_WAIT_MS = 12_000L
+        private const val P2P_PASSIVE_WAIT_MS = 5_000L
+        private const val P2P_DISCOVER_WAIT_MS = 10_000L
+        private const val P2P_GROUP_WAIT_MS = 20_000L
         private const val P2P_INBOUND_WAIT_MS = 8_000L
     }
 }
