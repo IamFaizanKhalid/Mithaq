@@ -1170,6 +1170,36 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
+    override fun onActiveConnectionChanged(
+        contactId: String,
+        previous: PeerConnection,
+        current: PeerConnection,
+    ) {
+        // The previous link is still alive as a backup. Move its streams to the
+        // new active path and replay from the last acknowledged offset, so an
+        // in-flight message is not stuck on the slower link.
+        streamsByRemote.keys
+            .filter { it.connection === previous }
+            .forEach { streamsByRemote.remove(it) }
+        val contactStreams = streams.values.filter {
+            it.contactId == contactId && it.connection === previous
+        }
+        val incoming = contactStreams.filter { it.incoming }
+        val outgoing = contactStreams.filter { !it.incoming }
+        incoming.forEach {
+            it.connection = null
+            it.remoteStreamId = -1
+            it.unboundSinceEpochMs = System.currentTimeMillis()
+        }
+        outgoing.forEach {
+            it.connection = null
+            it.remoteStreamId = -1
+        }
+        if (incoming.isNotEmpty()) scheduleInboundExpiry(contactId)
+        if (outgoing.isNotEmpty()) scheduleRebind(contactId)
+        refresh()
+    }
+
     override fun onConnectionClosed(connection: PeerConnection, reason: String) {
         val contactId = connection.contactId
         // Drop mappings that belong to the physical session that just died.

@@ -96,6 +96,17 @@ interface PeerConnectionHost {
     fun onStreamClosed(connection: PeerConnection, remoteStreamId: Int, reason: String?)
     fun onAvailability(contactId: String, apps: List<String>)
     fun onConnectionClosed(connection: PeerConnection, reason: String)
+
+    /**
+     * A better path became active while the previous link stayed alive as a
+     * warm backup. Streams move to [current] without the old link dying.
+     */
+    fun onActiveConnectionChanged(
+        contactId: String,
+        previous: PeerConnection,
+        current: PeerConnection,
+    ) = Unit
+
     fun onReachability(contactId: String, code: Int)
     fun onLog(message: String)
 

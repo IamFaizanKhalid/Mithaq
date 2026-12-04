@@ -938,6 +938,15 @@ class ConnectionManager(
                 )
             }
             setReachability(session.contactId, Reachability.REACHABLE)
+            if (replaced?.isAlive() == true) {
+                // The old link stays as a backup, but existing streams should
+                // use the faster path now instead of waiting for it to die.
+                host.onActiveConnectionChanged(
+                    session.contactId,
+                    replaced!!,
+                    session,
+                )
+            }
             maintainPaths(session.contactId)
             if (approved) maybeUpgrade(session)
         } else if (chosen === session) {
