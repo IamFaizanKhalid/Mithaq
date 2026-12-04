@@ -903,6 +903,18 @@ class ConnectionManager(
         }
     }
 
+    /**
+     * Local paths always beat internet paths. Between two local paths the
+     * higher rank wins (Wi-Fi over Wi-Fi Direct over Bluetooth); between two
+     * internet paths the lower rank wins (direct iroh over relay).
+     */
+    private fun isBetterTransport(candidate: PeerTransport, current: PeerTransport): Boolean =
+        when {
+            candidate.internet != current.internet -> !candidate.internet
+            candidate.internet -> candidate.rank < current.rank
+            else -> candidate.rank > current.rank
+        }
+
     private suspend fun upgradePath(initial: PeerConnection) {
         val contactId = initial.contactId
         var current = initial
@@ -944,7 +956,7 @@ class ConnectionManager(
                 } else {
                     PeerTransport.WI_FI
                 }
-                if (foundKind.rank <= current.transport.rank) {
+                if (!isBetterTransport(foundKind, current.transport)) {
                     // Already on this path (or a better one); the probe will
                     // keep reporting it, so do not dial it again.
                     continue
@@ -956,7 +968,7 @@ class ConnectionManager(
                 )
                 try {
                     val upgraded = dialAndHandshake(contact, found.endpoint)
-                    if (upgraded.transport.rank > current.transport.rank &&
+                    if (isBetterTransport(upgraded.transport, current.transport) &&
                         sessions[contactId] === upgraded
                     ) {
                         host.onLog(
