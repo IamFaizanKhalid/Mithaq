@@ -1255,7 +1255,9 @@ private fun ContactDialog(
                                         "wifi", "wifi_direct" -> hostOnly(address)
                                         else -> address
                                     }
-                                } ?: contact.endpoint ?: "—",
+                                } ?: contact.endpoint?.let {
+                                    if (contact.usesBluetooth()) hostOnly(it) else it
+                                } ?: "—",
                             )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             InfoRow("Last connected", formatTime(contact.lastConnectedAtEpochMs))

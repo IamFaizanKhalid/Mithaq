@@ -23,36 +23,51 @@ object FrameType {
     const val PING = 12
     const val PONG = 13
     const val ENDPOINT_INFO = 14
+    const val ACK = 15
 }
 
+/**
+ * One control or data frame. [offset] is the absolute byte position of the
+ * payload inside its stream, so a stream can resume on a new physical path
+ * without duplicating or reordering bytes the peer already consumed.
+ */
 data class WireFrame(
     val type: Int,
     val streamId: Int,
     val payload: ByteArray,
+    val offset: Long = 0L,
 ) {
     fun encode(): ByteArray {
-        val out = ByteArray(1 + 4 + payload.size)
+        val out = ByteArray(HEADER + payload.size)
         out[0] = type.toByte()
         out[1] = (streamId ushr 24).toByte()
         out[2] = (streamId ushr 16).toByte()
         out[3] = (streamId ushr 8).toByte()
         out[4] = streamId.toByte()
-        payload.copyInto(out, 5)
+        for (i in 0 until 8) {
+            out[5 + i] = (offset ushr (56 - i * 8)).toByte()
+        }
+        payload.copyInto(out, HEADER)
         return out
     }
 
     companion object {
         const val MAX_PAYLOAD = 512 * 1024
+        private const val HEADER = 13
 
         fun decode(bytes: ByteArray): WireFrame {
-            require(bytes.size >= 5) { "short frame" }
+            require(bytes.size >= HEADER) { "short frame" }
             val type = bytes[0].toInt() and 0xff
             val streamId = ((bytes[1].toInt() and 0xff) shl 24) or
                 ((bytes[2].toInt() and 0xff) shl 16) or
                 ((bytes[3].toInt() and 0xff) shl 8) or
                 (bytes[4].toInt() and 0xff)
-            require(bytes.size - 5 <= MAX_PAYLOAD) { "frame too large" }
-            return WireFrame(type, streamId, bytes.copyOfRange(5, bytes.size))
+            var offset = 0L
+            for (i in 0 until 8) {
+                offset = (offset shl 8) or (bytes[5 + i].toLong() and 0xff)
+            }
+            require(bytes.size - HEADER <= MAX_PAYLOAD) { "frame too large" }
+            return WireFrame(type, streamId, bytes.copyOfRange(HEADER, bytes.size), offset)
         }
     }
 }

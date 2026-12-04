@@ -88,9 +88,11 @@ interface PeerConnectionHost {
         remoteStreamId: Int,
         appId: String,
         streamName: String,
+        token: Long,
     ): Boolean
 
-    fun onStreamData(connection: PeerConnection, remoteStreamId: Int, data: ByteArray)
+    fun onStreamData(connection: PeerConnection, remoteStreamId: Int, offset: Long, data: ByteArray)
+    fun onStreamAck(connection: PeerConnection, remoteStreamId: Int, offset: Long) = Unit
     fun onStreamClosed(connection: PeerConnection, remoteStreamId: Int, reason: String?)
     fun onAvailability(contactId: String, apps: List<String>)
     fun onConnectionClosed(connection: PeerConnection, reason: String)
@@ -114,6 +116,9 @@ interface PeerConnectionHost {
 
     /** The peer advertised its internet address ticket. */
     fun onEndpointInfo(connection: PeerConnection, payload: ByteArray) = Unit
+
+    /** A new network is available; retry any streams waiting for a path. */
+    fun onNetworkAvailable() = Unit
 }
 
 /**
@@ -236,6 +241,7 @@ class PeerConnection(
     suspend fun openRemoteStream(
         appId: String,
         streamName: String,
+        token: Long,
         timeoutMs: Long = 8_000,
     ): Int {
         check(alive) { "connection is closed" }
@@ -244,11 +250,14 @@ class PeerConnection(
         pendingOpens[streamId] = ack
         val name = streamName.toByteArray(Charsets.UTF_8)
         val app = appId.toByteArray(Charsets.UTF_8)
-        val payload = ByteArray(2 + app.size + name.size)
+        val payload = ByteArray(2 + app.size + name.size + 8)
         payload[0] = (app.size ushr 8).toByte()
         payload[1] = app.size.toByte()
         app.copyInto(payload, 2)
         name.copyInto(payload, 2 + app.size)
+        for (i in 0 until 8) {
+            payload[2 + app.size + name.size + i] = (token ushr (56 - i * 8)).toByte()
+        }
         write(FrameType.OPEN, streamId, payload)
         val accepted = try {
             withTimeoutOrNull(timeoutMs) { ack.await() }
@@ -261,19 +270,24 @@ class PeerConnection(
         return streamId
     }
 
-    fun sendData(remoteStreamId: Int, data: ByteArray) {
-        write(FrameType.DATA, remoteStreamId, data)
+    fun sendData(remoteStreamId: Int, offset: Long, data: ByteArray) {
+        write(FrameType.DATA, remoteStreamId, data, offset)
+    }
+
+    /** Tells the peer how many stream bytes we have safely buffered. */
+    fun sendAck(remoteStreamId: Int, offset: Long) {
+        write(FrameType.ACK, remoteStreamId, ByteArray(0), offset)
     }
 
     fun closeRemoteStream(remoteStreamId: Int) {
         runCatching { write(FrameType.CLOSE, remoteStreamId, ByteArray(0)) }
     }
 
-    private fun write(type: Int, streamId: Int, payload: ByteArray) {
+    private fun write(type: Int, streamId: Int, payload: ByteArray, offset: Long = 0L) {
         if (!alive) return
         synchronized(writeLock) {
             try {
-                codec.write(channel.output, WireFrame(type, streamId, payload))
+                codec.write(channel.output, WireFrame(type, streamId, payload, offset))
             } catch (error: Exception) {
                 close("write failed: ${error.message}")
             }
@@ -314,7 +328,13 @@ class PeerConnection(
                     FrameType.OPEN -> handleOpen(frame)
                     FrameType.OPEN_ACK -> pendingOpens.remove(frame.streamId)?.complete(true)
                     FrameType.OPEN_REJECT -> pendingOpens.remove(frame.streamId)?.complete(false)
-                    FrameType.DATA -> host.onStreamData(this, frame.streamId, frame.payload)
+                    FrameType.DATA -> host.onStreamData(
+                        this,
+                        frame.streamId,
+                        frame.offset,
+                        frame.payload,
+                    )
+                    FrameType.ACK -> host.onStreamAck(this, frame.streamId, frame.offset)
                     FrameType.CLOSE -> host.onStreamClosed(this, frame.streamId, null)
                     FrameType.CONTACT_REQUEST -> host.onContactRequest(this, frame.payload)
                     FrameType.CONTACT_RESPONSE -> host.onContactResponse(this, frame.payload)
@@ -362,18 +382,23 @@ class PeerConnection(
         }
         val appSize = ((frame.payload[0].toInt() and 0xff) shl 8) or
             (frame.payload[1].toInt() and 0xff)
-        if (appSize <= 0 || frame.payload.size < 2 + appSize) {
+        if (appSize <= 0 || frame.payload.size < 2 + appSize + 8) {
             write(FrameType.OPEN_REJECT, frame.streamId, "malformed open".toByteArray())
             return
         }
         val appId = String(frame.payload, 2, appSize, Charsets.UTF_8)
+        val nameEnd = frame.payload.size - 8
         val streamName = String(
             frame.payload,
             2 + appSize,
-            frame.payload.size - 2 - appSize,
+            nameEnd - 2 - appSize,
             Charsets.UTF_8,
         )
-        val accepted = host.onIncomingStream(this, frame.streamId, appId, streamName)
+        var token = 0L
+        for (i in nameEnd until frame.payload.size) {
+            token = (token shl 8) or (frame.payload[i].toLong() and 0xff)
+        }
+        val accepted = host.onIncomingStream(this, frame.streamId, appId, streamName, token)
         if (accepted) {
             write(FrameType.OPEN_ACK, frame.streamId, ByteArray(0))
         } else {
@@ -394,8 +419,8 @@ class PeerConnection(
 
     companion object {
         private const val MAX_FRAMES_PER_SECOND = 1_000
-        private const val KEEPALIVE_CHECK_MS = 5_000L
-        private const val KEEPALIVE_PING_AFTER_MS = 8_000L
-        private const val KEEPALIVE_TIMEOUT_MS = 22_000L
+        private const val KEEPALIVE_CHECK_MS = 3_000L
+        private const val KEEPALIVE_PING_AFTER_MS = 5_000L
+        private const val KEEPALIVE_TIMEOUT_MS = 12_000L
     }
 }

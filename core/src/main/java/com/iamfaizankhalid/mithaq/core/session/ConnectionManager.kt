@@ -797,8 +797,14 @@ class ConnectionManager(
                     session.close("duplicate connection")
                     chosen = existing
                 } else {
-                    existing.close("superseded by ${session.transport.label.lowercase()}")
+                    // Install the replacement first so the stream layer's
+                    // rebind finds it immediately instead of dialing again.
                     sessions[session.contactId] = session
+                    existing.close("superseded by ${session.transport.label.lowercase()}")
+                    host.onConnectionClosed(
+                        existing,
+                        "superseded by ${session.transport.label.lowercase()}",
+                    )
                 }
             } else {
                 sessions[session.contactId] = session
@@ -837,8 +843,10 @@ class ConnectionManager(
      * connection initiated by the lower ContactID and closes the duplicate.
      */
     private fun maybeUpgrade(connection: PeerConnection) {
-        if (connection.transport.internet) return
-        if (connection.transport.rank >= PeerTransport.WI_FI.rank) return
+        // Wi-Fi is the best local path. Bluetooth, Wi-Fi Direct, iroh and
+        // relay can all be improved, even while an app is streaming: the
+        // stream layer rebinds across the switch and replays by offset.
+        if (connection.transport == PeerTransport.WI_FI) return
         if (!upgrades.add(connection.contactId)) return
         scope.launch(Dispatchers.IO) {
             try {
@@ -859,9 +867,6 @@ class ConnectionManager(
             delay(waitMs)
             waitMs = (waitMs * 2).coerceAtMost(60_000L)
             if (!current.isAlive() || sessions[contactId] !== current) return
-            // Never interrupt a stream that an application is using. Check
-            // again after discovery, because a stream can open in the gap.
-            if (hasActiveStreams(contactId)) continue
             val contact = contacts.get(contactId) ?: return
 
             val found = runCatching { discovery.probe(2_000, contactId) }
@@ -869,9 +874,7 @@ class ConnectionManager(
                 .firstOrNull { it.contactId == contactId && it.endpoint.port > 0 }
             probes++
             if (found != null) {
-                if (hasActiveStreams(contactId) || !current.isAlive() ||
-                    sessions[contactId] !== current
-                ) {
+                if (!current.isAlive() || sessions[contactId] !== current) {
                     continue
                 }
                 contacts.updateEndpoint(contactId, found.endpoint)
@@ -890,8 +893,7 @@ class ConnectionManager(
                 continue
             }
 
-            if (current.transport == PeerTransport.BLUETOOTH) {
-                if (hasActiveStreams(contactId)) continue
+            if (current.transport == PeerTransport.BLUETOOTH || current.transport.internet) {
                 try {
                     val direct = dialWifiDirect(contact)
                     if (direct.transport == PeerTransport.WIFI_DIRECT &&
@@ -924,17 +926,28 @@ class ConnectionManager(
         remoteStreamId: Int,
         appId: String,
         streamName: String,
+        token: Long,
     ): Boolean {
         val contact = contacts.get(connection.contactId)
         if (contact == null || !contact.approved || contact.blocked) {
             host.onLog("stream: rejected ${connection.contactId}/$appId (not approved)")
             return false
         }
-        return host.onIncomingStream(connection, remoteStreamId, appId, streamName)
+        return host.onIncomingStream(connection, remoteStreamId, appId, streamName, token)
     }
 
-    override fun onStreamData(connection: PeerConnection, remoteStreamId: Int, data: ByteArray) =
-        host.onStreamData(connection, remoteStreamId, data)
+    override fun onStreamData(
+        connection: PeerConnection,
+        remoteStreamId: Int,
+        offset: Long,
+        data: ByteArray,
+    ) = host.onStreamData(connection, remoteStreamId, offset, data)
+
+    override fun onStreamAck(
+        connection: PeerConnection,
+        remoteStreamId: Int,
+        offset: Long,
+    ) = host.onStreamAck(connection, remoteStreamId, offset)
 
     override fun onStreamClosed(connection: PeerConnection, remoteStreamId: Int, reason: String?) =
         host.onStreamClosed(connection, remoteStreamId, reason)
@@ -1174,16 +1187,35 @@ class ConnectionManager(
     }
 
     override fun onConnectionClosed(connection: PeerConnection, reason: String) {
-        synchronized(sessionsLock) {
+        val wasActive = synchronized(sessionsLock) {
             if (sessions[connection.contactId] === connection) {
                 sessions.remove(connection.contactId)
+                true
+            } else {
+                false
             }
         }
-        // The engine may keep application streams alive and transparently
-        // reconnect over another transport, so reachability is not downgraded
-        // here. It reports UNREACHABLE only after every path has failed.
-        host.onConnectionClosed(connection, reason)
+        // A duplicate that lost adoption must not tear down the streams of the
+        // session that stayed. Only the active physical link reports upward.
+        if (wasActive) host.onConnectionClosed(connection, reason)
         host.onLog("session: ${connection.contactId} closed ($reason)")
+    }
+
+    /** A radio that a path depends on went away; drop those paths now. */
+    fun onWifiLost() {
+        closeSessionsOn { it.transport == PeerTransport.WI_FI || it.transport == PeerTransport.WIFI_DIRECT }
+    }
+
+    fun onBluetoothLost() {
+        closeSessionsOn { it.transport == PeerTransport.BLUETOOTH }
+    }
+
+    override fun onNetworkAvailable() {
+        host.onNetworkAvailable()
+    }
+
+    private fun closeSessionsOn(predicate: (PeerConnection) -> Boolean) {
+        allSessions().filter(predicate).forEach { it.close("transport unavailable") }
     }
 
     override fun onReachability(contactId: String, code: Int) = host.onReachability(contactId, code)
