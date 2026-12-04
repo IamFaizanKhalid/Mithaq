@@ -1021,7 +1021,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             return false
         }
         val app = callbacks[appId]?.takeIf { isApplicationApproved(appId) } ?: run {
-            log("stream: rejected ${connection.contactId}/$appId (not approved)")
+            // The peer asked for an app that is not running on this phone.
+            // This is not a path problem, so say so instead of implying the
+            // contact or the connection was rejected.
+            log("stream: rejected ${connection.contactId}/$appId (app not running)")
             return false
         }
         // The peer may be reopening a stream it had before the previous path
@@ -1142,6 +1145,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     override fun onAvailability(contactId: String, apps: List<String>) {
         remoteApps[contactId] = apps
         refresh()
+        // A queued send may have been waiting for the peer application to
+        // start. Tell local apps as soon as the peer app list changes so they
+        // can retry immediately instead of on the next periodic sweep.
+        val reachability = connections.currentReachability(contactId)
+        callbacks.values.forEach { app ->
+            runCatching { app.callback.onContactChanged(contactId, reachability) }
+        }
     }
 
     override fun onContactRequested(contactId: String, displayName: String) {
