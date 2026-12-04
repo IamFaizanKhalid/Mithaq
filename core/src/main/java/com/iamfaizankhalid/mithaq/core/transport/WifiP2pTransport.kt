@@ -194,7 +194,11 @@ class WifiP2pTransport(
                     override fun onFailure(reason: Int) {
                         publishing = false
                         published = false
-                        log("wifi direct: add local service failed ($reason)")
+                        // BUSY is normal while P2P starts; the search loop
+                        // retries this call anyway.
+                        if (reason != WifiP2pManager.BUSY) {
+                            log("wifi direct: add local service failed ($reason)")
+                        }
                     }
                 },
             )
@@ -510,7 +514,7 @@ class WifiP2pTransport(
         override fun onSuccess() = Unit
 
         override fun onFailure(reason: Int) {
-            log("wifi direct: $label failed ($reason)")
+            if (reason != WifiP2pManager.BUSY) log("wifi direct: $label failed ($reason)")
         }
     }
 
