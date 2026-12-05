@@ -43,6 +43,11 @@ class Identity private constructor(
             return Identity(privateKey, publicKey)
         }
 
+        /** Replaces the on-disk identity. The running engine must be restarted. */
+        fun persist(context: Context, identity: Identity) {
+            write(File(context.filesDir, FILE_NAME), identity)
+        }
+
         fun fromPrivateKey(privateKey: ByteArray): Identity {
             require(privateKey.size == 32) { "X25519 private key must be 32 bytes" }
             val publicKey = ByteArray(32)
