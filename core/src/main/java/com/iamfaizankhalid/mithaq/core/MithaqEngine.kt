@@ -36,6 +36,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -69,6 +70,7 @@ data class ContactView(
     val pendingIncoming: Boolean = false,
     val pendingOutgoing: Boolean = false,
     val requestedAtEpochMs: Long = 0L,
+    val paths: List<PathView> = emptyList(),
 )
 
 data class BluetoothPeerView(
@@ -89,7 +91,65 @@ data class AppView(
     val revoked: Boolean,
     val approvedAtEpochMs: Long,
     val running: Boolean,
+    val streamsOpened: Int = 0,
+    val bytesSent: Long = 0L,
+    val bytesReceived: Long = 0L,
 )
+
+data class ConnectionOptions(
+    val bluetooth: Boolean = true,
+    val autoBluetooth: Boolean = false,
+    val wifi: Boolean = true,
+    val autoWifi: Boolean = false,
+    val wifiDirect: Boolean = true,
+    val rendezvous: Boolean = true,
+    val iroh: Boolean = true,
+    val relay: Boolean = true,
+)
+
+/** One physical route to a contact, for the contact details list. */
+data class PathView(
+    val transport: String,
+    val address: String,
+    val active: Boolean,
+    val standby: Boolean,
+    val mac: String? = null,
+    val ip: String? = null,
+    val relay: String? = null,
+    val note: String? = null,
+)
+
+data class AppConnectionView(
+    val streamId: Int,
+    val appId: String,
+    val contactId: String,
+    val displayName: String,
+    val streamName: String,
+    val incoming: Boolean,
+    val transport: String,
+    val openForMs: Long,
+    val bytes: Long,
+)
+
+data class AppAnalytics(
+    val streamsOpened: Int,
+    val bytesSent: Long,
+    val bytesReceived: Long,
+)
+
+data class DiagCheck(
+    val group: String,
+    val label: String,
+    val status: Int,
+    val detail: String,
+)
+
+object DiagStatus {
+    const val PASS = 0
+    const val WARN = 1
+    const val FAIL = 2
+    const val SKIP = 3
+}
 
 data class EngineSnapshot(
     val contactId: String,
@@ -107,6 +167,8 @@ data class EngineSnapshot(
     val bluetoothReady: Boolean,
     val sessions: List<String>,
     val log: List<String>,
+    val options: ConnectionOptions = ConnectionOptions(),
+    val appConnections: List<AppConnectionView> = emptyList(),
 )
 
 /**
@@ -126,6 +188,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     @Volatile
     private var discoverable: Boolean = prefs.getBoolean(KEY_DISCOVERABLE, true)
+
+    @Volatile
+    private var options: ConnectionOptions = ConnectionOptions(
+        bluetooth = prefs.getBoolean(KEY_USE_BLUETOOTH, true),
+        autoBluetooth = prefs.getBoolean(KEY_AUTO_BLUETOOTH, false),
+        wifi = prefs.getBoolean(KEY_USE_WIFI, true),
+        autoWifi = prefs.getBoolean(KEY_AUTO_WIFI, false),
+        wifiDirect = prefs.getBoolean(KEY_USE_WIFI_DIRECT, true),
+        rendezvous = prefs.getBoolean(KEY_USE_RENDEZVOUS, true),
+        iroh = prefs.getBoolean(KEY_USE_IROH, true),
+        relay = prefs.getBoolean(KEY_USE_RELAY, true),
+    )
 
     private val transport = TcpTransport()
     private val ble = BleTransport(appContext, ::log).also {
@@ -172,6 +246,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         localDisplayName = ::displayName,
         host = this,
         hasActiveStreams = ::hasOpenStreams,
+        options = { options },
         bluetoothEnabled = {
             appContext.getSystemService(android.bluetooth.BluetoothManager::class.java)
                 ?.adapter?.isEnabled == true
@@ -180,6 +255,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
     private val appLastActive = ConcurrentHashMap<String, Long>()
+    private val appStreamsOpened = ConcurrentHashMap<String, AtomicInteger>()
+    private val appBytesSent = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    private val appBytesReceived = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
     private val appApprovedAt = ConcurrentHashMap<String, Long>()
     private val revokedApps: MutableSet<String> =
         java.util.Collections.synchronizedSet(
@@ -253,6 +331,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val token: Long,
         val incoming: Boolean,
     ) {
+        val openedAtEpochMs: Long = System.currentTimeMillis()
         val buffer = StreamBuffer()
         @Volatile var connection: PeerConnection? = null
         @Volatile var remoteStreamId: Int = -1
@@ -281,6 +360,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
 
         fun replayWrites(): List<Chunk> = synchronized(writes) { writes.toList() }
+
+        fun sentBytes(): Long = synchronized(writes) { writtenBytes }
 
         /** Drops replay data the peer has confirmed it buffered. */
         fun acknowledge(offset: Long) = synchronized(writes) {
@@ -531,6 +612,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * valid for a few minutes and can be used by exactly one other device.
      */
     suspend fun createPairingCode(): Result<PairingOffer> = runCatching {
+        if (!options.rendezvous) throw java.io.IOException("Rendezvous is disabled in settings")
+        if (!options.iroh) throw java.io.IOException("Iroh is disabled in settings")
         if (!iroh.awaitReady(25_000)) throw java.io.IOException("Internet connection is not ready")
         val ticket = localIrohTicket() ?: throw java.io.IOException("Internet connection is not ready")
         val client = RendezvousClient(servers.selected())
@@ -546,6 +629,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * unchanged and no manual address entry is needed.
      */
     suspend fun joinWithCode(code: String): Result<Contact> = runCatching {
+        if (!options.rendezvous) throw java.io.IOException("Rendezvous is disabled in settings")
         val normalized = RendezvousClient.normalizeCode(code)
         if (!iroh.awaitReady(25_000)) throw java.io.IOException("Internet connection is not ready")
         val client = RendezvousClient(servers.selected())
@@ -607,6 +691,294 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     fun isDiscoverable(): Boolean = discoverable
+
+    /**
+     * Runs the Wisp-style connection test: network, rendezvous, local
+     * discovery, P2P transports, permissions and local identity.
+     */
+    suspend fun runDiagnostics(): List<DiagCheck> = withContext(Dispatchers.IO) {
+        val checks = mutableListOf<DiagCheck>()
+        fun add(group: String, label: String, status: Int, detail: String) {
+            checks += DiagCheck(group, label, status, detail)
+        }
+        val cm = appContext.getSystemService(android.net.ConnectivityManager::class.java)
+        val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        val hasInternet = caps?.hasCapability(
+            android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET,
+        ) == true
+        val validated = caps?.hasCapability(
+            android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED,
+        ) == true
+        add(
+            "Network",
+            "Internet access",
+            when {
+                validated -> DiagStatus.PASS
+                hasInternet -> DiagStatus.WARN
+                else -> DiagStatus.FAIL
+            },
+            when {
+                validated -> "Default network is validated"
+                hasInternet -> "Connected, waiting for validation"
+                else -> "No default network"
+            },
+        )
+        add(
+            "Network",
+            "Wi-Fi radio",
+            if (wifiDirect.enabled()) DiagStatus.PASS else DiagStatus.SKIP,
+            if (wifiDirect.enabled()) "Enabled" else "Off",
+        )
+        val btAdapter = runCatching {
+            (appContext.getSystemService(Context.BLUETOOTH_SERVICE)
+                as android.bluetooth.BluetoothManager).adapter
+        }.getOrNull()
+        add(
+            "Network",
+            "Bluetooth radio",
+            if (btAdapter?.isEnabled == true) DiagStatus.PASS else DiagStatus.SKIP,
+            if (btAdapter == null) "Not supported" else if (btAdapter.isEnabled) "Enabled" else "Off",
+        )
+        if (!options.rendezvous) {
+            add("Rendezvous", "Pairing server", DiagStatus.SKIP, "Disabled in settings")
+        } else {
+            val url = servers.selected()
+            val reachable = probe(url)
+            add(
+                "Rendezvous",
+                "Pairing server",
+                if (reachable) DiagStatus.PASS else DiagStatus.FAIL,
+                if (reachable) url else "No response from $url",
+            )
+        }
+        add(
+            "Rendezvous",
+            "Iroh endpoint",
+            when {
+                !options.iroh -> DiagStatus.SKIP
+                iroh.isReady -> DiagStatus.PASS
+                else -> DiagStatus.WARN
+            },
+            when {
+                !options.iroh -> "Disabled in settings"
+                iroh.isReady -> "Ready"
+                else -> "Not bound yet"
+            },
+        )
+        add(
+            "Rendezvous",
+            "Relay paths",
+            if (!options.iroh) DiagStatus.SKIP else if (options.relay) DiagStatus.PASS else DiagStatus.WARN,
+            when {
+                !options.iroh -> "Iroh disabled"
+                options.relay -> "Allowed as a last resort"
+                else -> "Blocked by settings"
+            },
+        )
+        add(
+            "Local",
+            "Discovery listener",
+            if (discovery.isRunning()) DiagStatus.PASS else DiagStatus.FAIL,
+            if (discovery.isRunning()) "Announcing on UDP ${LanDiscovery.DISCOVERY_PORT}" else "Not running",
+        )
+        add(
+            "Local",
+            "TCP listener",
+            if (transport.port > 0) DiagStatus.PASS else DiagStatus.FAIL,
+            if (transport.port > 0) "Port ${transport.port}" else "Not listening",
+        )
+        add(
+            "Local",
+            "Nearby visibility",
+            if (discoverable) DiagStatus.PASS else DiagStatus.WARN,
+            if (discoverable) "Visible to nearby devices" else "Hidden",
+        )
+        add(
+            "P2P",
+            "Wi-Fi Direct",
+            when {
+                !options.wifi || !options.wifiDirect -> DiagStatus.SKIP
+                !wifiDirect.supported() -> DiagStatus.SKIP
+                !wifiDirect.enabled() -> DiagStatus.WARN
+                !wifiDirect.permitted() -> DiagStatus.FAIL
+                wifiDirect.isRunning() -> DiagStatus.PASS
+                else -> DiagStatus.WARN
+            },
+            when {
+                !options.wifi || !options.wifiDirect -> "Disabled in settings"
+                !wifiDirect.supported() -> "Not supported"
+                !wifiDirect.enabled() -> "Wi-Fi is off"
+                !wifiDirect.permitted() -> "Nearby Wi-Fi permission missing"
+                wifiDirect.groupSummary()?.let { true } == true -> wifiDirect.groupSummary()!!
+                wifiDirect.isRunning() -> "Ready"
+                else -> "Not started"
+            },
+        )
+        add(
+            "P2P",
+            "Bluetooth",
+            when {
+                !options.bluetooth -> DiagStatus.SKIP
+                !ble.supported() -> DiagStatus.SKIP
+                !ble.enabled() -> DiagStatus.WARN
+                !blePermitted() -> DiagStatus.FAIL
+                ble.isRunning() -> DiagStatus.PASS
+                else -> DiagStatus.WARN
+            },
+            when {
+                !options.bluetooth -> "Disabled in settings"
+                !ble.supported() -> "Not supported"
+                !ble.enabled() -> "Bluetooth is off"
+                !blePermitted() -> "Bluetooth permission missing"
+                ble.isRunning() -> "Ready"
+                else -> "Not started"
+            },
+        )
+        add(
+            "P2P",
+            "Active links",
+            if (connections.allLinks().isEmpty()) DiagStatus.SKIP else DiagStatus.PASS,
+            if (connections.allLinks().isEmpty()) "No live contact links" else
+                connections.allLinks().joinToString(", ") { link ->
+                    "${link.contactId.take(6)} ${link.transport.label}"
+                },
+        )
+        add(
+            "Local",
+            "Identity",
+            if (identity.contactId.isNotBlank()) DiagStatus.PASS else DiagStatus.FAIL,
+            identity.contactId,
+        )
+        add(
+            "Local",
+            "Contacts",
+            DiagStatus.PASS,
+            "${contacts.all().count { it.approved }} approved · ${contacts.all().size} total",
+        )
+        checks
+    }
+
+    private fun probe(url: String): Boolean = runCatching {
+        val connection = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 4_000
+            readTimeout = 4_000
+            requestMethod = "GET"
+        }
+        try {
+            connection.responseCode in 200..499
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrDefault(false)
+
+    private fun blePermitted(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return appContext.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+        return appContext.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            appContext.checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            appContext.checkSelfPermission(android.Manifest.permission.BLUETOOTH_ADVERTISE) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+    }
+
+    /** Every physical route to a contact, active first. */
+    fun pathsFor(contactId: String): List<PathView> {
+        val contact = contacts.get(contactId)
+        val relayUrl = contact?.irohTicket?.let { raw ->
+            runCatching { JSONObject(raw).optString("relay") }
+                .getOrNull()?.takeIf { it.isNotBlank() }
+        }
+        return connections.pathsFor(contactId).map { (connection, active) ->
+            val info = connection.connectionPath()
+            val transport = connection.transport
+            val address = when (transport) {
+                com.iamfaizankhalid.mithaq.core.session.PeerTransport.BLUETOOTH ->
+                    connection.endpoint.host
+                com.iamfaizankhalid.mithaq.core.session.PeerTransport.RELAY ->
+                    relayUrl ?: info.address.ifBlank { "relayed" }
+                else -> info.address.ifBlank { connection.endpoint.label() }
+            }
+            val ip = address.substringBeforeLast(':', address)
+                .takeIf { IPV4.matches(it) }
+            PathView(
+                transport = transport.label,
+                address = address,
+                active = active,
+                standby = !active,
+                mac = when (transport) {
+                    com.iamfaizankhalid.mithaq.core.session.PeerTransport.BLUETOOTH ->
+                        connection.endpoint.host
+                    com.iamfaizankhalid.mithaq.core.session.PeerTransport.WIFI_DIRECT ->
+                        wifiDirect.peerMac()
+                    else -> null
+                },
+                ip = ip,
+                relay = if (transport == com.iamfaizankhalid.mithaq.core.session.PeerTransport.RELAY) relayUrl else null,
+                note = if (transport == com.iamfaizankhalid.mithaq.core.session.PeerTransport.WIFI_DIRECT) {
+                    wifiDirect.groupSummary()
+                } else {
+                    null
+                },
+            )
+        }
+    }
+
+    /**
+     * Applies transport switches immediately. New dials honour the choices and
+     * any live link on a disabled transport is closed instead of lingering.
+     * The "auto" flags make a best-effort radio request; when Android refuses,
+     * the user is expected to flip it from Quick Settings.
+     */
+    fun setConnectionOptions(next: ConnectionOptions) {
+        options = next
+        prefs.edit()
+            .putBoolean(KEY_USE_BLUETOOTH, next.bluetooth)
+            .putBoolean(KEY_AUTO_BLUETOOTH, next.autoBluetooth)
+            .putBoolean(KEY_USE_WIFI, next.wifi)
+            .putBoolean(KEY_AUTO_WIFI, next.autoWifi)
+            .putBoolean(KEY_USE_WIFI_DIRECT, next.wifiDirect)
+            .putBoolean(KEY_USE_RENDEZVOUS, next.rendezvous)
+            .putBoolean(KEY_USE_IROH, next.iroh)
+            .putBoolean(KEY_USE_RELAY, next.relay)
+            .apply()
+        if (next.autoBluetooth && next.bluetooth && !ble.enabled()) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                val adapter = (appContext.getSystemService(Context.BLUETOOTH_SERVICE)
+                    as android.bluetooth.BluetoothManager).adapter
+                adapter.enable()
+            }.onFailure { log("bluetooth: could not enable automatically: ${it.message}") }
+        }
+        if (next.autoWifi && next.wifi && !wifiDirect.enabled()) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                val wifi = appContext.getSystemService(Context.WIFI_SERVICE)
+                    as android.net.wifi.WifiManager
+                wifi.isWifiEnabled = true
+            }.onFailure { log("wifi: could not enable automatically: ${it.message}") }
+        }
+        connections.allLinks().forEach { link ->
+            val allowed = when (link.transport) {
+                com.iamfaizankhalid.mithaq.core.session.PeerTransport.BLUETOOTH -> next.bluetooth
+                com.iamfaizankhalid.mithaq.core.session.PeerTransport.WIFI_DIRECT ->
+                    next.wifi && next.wifiDirect
+                com.iamfaizankhalid.mithaq.core.session.PeerTransport.WI_FI -> next.wifi
+                com.iamfaizankhalid.mithaq.core.session.PeerTransport.IROH -> next.iroh
+                com.iamfaizankhalid.mithaq.core.session.PeerTransport.RELAY -> next.iroh && next.relay
+            }
+            if (!allowed) runCatching { link.close("disabled in connection settings") }
+        }
+        connections.broadcastEndpointInfo()
+        log(
+            "settings: bluetooth=${next.bluetooth} wifi=${next.wifi} " +
+                "wifiDirect=${next.wifiDirect} rendezvous=${next.rendezvous} " +
+                "iroh=${next.iroh} relay=${next.relay}",
+        )
+        refresh()
+    }
 
     fun setDiscoverable(visible: Boolean) {
         discoverable = visible
@@ -900,9 +1272,27 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 revoked = synchronized(revokedApps) { revokedApps.contains(appId) },
                 approvedAtEpochMs = appApprovedAt[appId] ?: 0L,
                 running = app != null,
+                streamsOpened = appStreamsOpened[appId]?.get() ?: 0,
+                bytesSent = appBytesSent[appId]?.get() ?: 0L,
+                bytesReceived = appBytesReceived[appId]?.get() ?: 0L,
             )
         }
     }
+
+    private fun appConnectionViews(): List<AppConnectionView> = streams.values.mapNotNull { handle ->
+        val connection = handle.connection
+        AppConnectionView(
+            streamId = handle.globalId,
+            appId = handle.appId,
+            contactId = handle.contactId,
+            displayName = contacts.get(handle.contactId)?.displayName ?: handle.contactId.take(10),
+            streamName = handle.streamName,
+            incoming = handle.incoming,
+            transport = connection?.transport?.label ?: "Waiting",
+            openForMs = (System.currentTimeMillis() - handle.openedAtEpochMs).coerceAtLeast(0),
+            bytes = handle.sentBytes() + handle.receivedBytes,
+        )
+    }.sortedByDescending { it.openForMs }
 
     // ---- Virtual streams -------------------------------------------------------
 
@@ -938,6 +1328,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // the peer can discard a prefix it already consumed and never sees a
         // duplicate or a hole.
         val start = handle.recordWrite(data)
+        countBytes(appBytesSent, handle.appId, data.size)
         synchronized(handle) {
             val connection = handle.connection?.takeIf { it.isAlive() }
             if (connection != null && handle.remoteStreamId > 0) {
@@ -983,6 +1374,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         handle.clearWrites()
         handle.buffer.close("closed locally")
         callbacks[handle.appId]?.callback?.onStreamClosed(streamId, "closed locally")
+        log("stream: #$streamId closed (closed locally)")
+        refresh()
     }
 
     fun closeAllStreamsFor(connection: PeerConnection, reason: String) {
@@ -997,6 +1390,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private fun touchApp(appId: String) {
         appLastActive[appId] = System.currentTimeMillis()
+    }
+
+    private fun countBytes(map: ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>, appId: String, bytes: Int) {
+        if (bytes <= 0) return
+        map.computeIfAbsent(appId) { java.util.concurrent.atomic.AtomicLong() }.addAndGet(bytes.toLong())
     }
 
     private fun registerOutgoing(
@@ -1020,7 +1418,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         handle.remoteStreamId = remoteId
         streams[globalId] = handle
         streamsByRemote[RemoteStreamKey(connection, remoteId)] = handle
+        appStreamsOpened.computeIfAbsent(appId) { AtomicInteger() }.incrementAndGet()
         touchApp(appId)
+        refresh()
         return globalId
     }
 
@@ -1092,8 +1492,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         handle.remoteStreamId = remoteStreamId
         streams[globalId] = handle
         streamsByRemote[RemoteStreamKey(connection, remoteStreamId)] = handle
+        appStreamsOpened.computeIfAbsent(appId) { AtomicInteger() }.incrementAndGet()
         touchApp(appId)
         log("stream: incoming #$globalId ${connection.contactId}/$appId/$streamName")
+        refresh()
         app.callback.onIncomingStream(globalId, appId, connection.contactId, streamName)
         return true
     }
@@ -1120,6 +1522,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 } else {
                     val bytes = if (skip > 0) data.copyOfRange(skip.toInt(), data.size) else data
                     handle.receivedBytes = expected + bytes.size
+                    countBytes(appBytesReceived, handle.appId, bytes.size)
                     bytes
                 }
             }
@@ -1157,6 +1560,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         handle.buffer.close(reason ?: "peer closed the stream")
         callbacks[handle.appId]?.callback?.onStreamClosed(handle.globalId, reason)
         log("stream: #${handle.globalId} closed (${reason ?: "peer"})")
+        refresh()
     }
 
     override fun onAvailability(contactId: String, apps: List<String>) {
@@ -1430,6 +1834,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     pendingIncoming = contact.pendingIncoming,
                     pendingOutgoing = contact.pendingOutgoing,
                     requestedAtEpochMs = contact.requestedAtEpochMs,
+                    paths = pathsFor(contact.contactId),
                 )
             },
             discovered = discovery.known(),
@@ -1457,6 +1862,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             bluetoothReady = ble.isRunning(),
             sessions = connections.allSessions().map { it.contactId },
             log = synchronized(logLock) { logLines.toList() },
+            options = options,
+            appConnections = appConnectionViews(),
         )
     }
 
@@ -1476,6 +1883,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         bluetoothReady = false,
         sessions = emptyList(),
         log = emptyList(),
+        options = options,
+        appConnections = emptyList(),
     )
 
     companion object {
@@ -1493,6 +1902,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val NEARBY_TTL_MS = 20_000L
         private const val PENDING_REQUEST_TTL_MS = 24L * 60 * 60 * 1000
         private const val KEY_DISCOVERABLE = "discoverable"
+        private const val KEY_USE_BLUETOOTH = "useBluetooth"
+        private const val KEY_AUTO_BLUETOOTH = "autoBluetooth"
+        private const val KEY_USE_WIFI = "useWifi"
+        private const val KEY_AUTO_WIFI = "autoWifi"
+        private const val KEY_USE_WIFI_DIRECT = "useWifiDirect"
+        private const val KEY_USE_RENDEZVOUS = "useRendezvous"
+        private const val KEY_USE_IROH = "useIroh"
+        private const val KEY_USE_RELAY = "useRelay"
+        private val IPV4 = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
         private const val PAIRING_WINDOW_MS = 6 * 60_000L
         private const val KEY_REVOKED_APPS = "revokedApps"
         private const val KEY_APPROVED_APPS = "approvedApps"

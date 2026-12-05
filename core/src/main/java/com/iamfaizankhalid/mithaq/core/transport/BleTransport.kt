@@ -338,7 +338,7 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             .onFailure { log("bluetooth: advertise unavailable (${it.message})") }
     }
 
-    private fun permitted(permission: String): Boolean =
+    fun permitted(permission: String): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 

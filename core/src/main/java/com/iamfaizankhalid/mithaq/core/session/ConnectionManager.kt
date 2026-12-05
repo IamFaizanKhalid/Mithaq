@@ -1,5 +1,6 @@
 package com.iamfaizankhalid.mithaq.core.session
 
+import com.iamfaizankhalid.mithaq.core.ConnectionOptions
 import com.iamfaizankhalid.mithaq.core.contacts.Contact
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
@@ -74,6 +75,7 @@ class ConnectionManager(
     private val localDisplayName: () -> String,
     private val host: PeerConnectionHost,
     private val hasActiveStreams: (String) -> Boolean = { false },
+    private val options: () -> ConnectionOptions = { ConnectionOptions() },
     private val bluetoothEnabled: () -> Boolean = { true },
 ) : PeerConnectionHost {
 
@@ -205,6 +207,28 @@ class ConnectionManager(
 
     fun allSessions(): List<PeerConnection> = sessions.values.filter { it.isAlive() }
 
+    /** Every live link for every contact, active and warm backup. */
+    fun allLinks(): List<PeerConnection> {
+        val result = mutableListOf<PeerConnection>()
+        sessions.values.filterTo(result) { it.isAlive() }
+        standbys.values.forEach { map ->
+            map.values.filterTo(result) { it.isAlive() && result.none { r -> r === it } }
+        }
+        return result
+    }
+
+    /** Active link first, then every warm backup, without duplicates. */
+    fun pathsFor(contactId: String): List<Pair<PeerConnection, Boolean>> {
+        val result = mutableListOf<Pair<PeerConnection, Boolean>>()
+        sessions[contactId]?.takeIf { it.isAlive() }?.let { result += it to true }
+        standbys[contactId]?.values?.sortedBy { it.transport.rank }?.forEach { standby ->
+            if (standby.isAlive() && result.none { it.first === standby }) {
+                result += standby to false
+            }
+        }
+        return result
+    }
+
     /** Closes the active link and every warm backup for a contact. */
     fun disconnect(contactId: String, reason: String) {
         val targets = mutableListOf<PeerConnection>()
@@ -241,7 +265,10 @@ class ConnectionManager(
                 .forEach { endpoints[it.endpoint.label()] = it.endpoint }
             for (endpoint in endpoints.values) {
                 try {
-                    return@async if (isBluetooth(endpoint.host)) {
+                    val overBluetooth = isBluetooth(endpoint.host)
+                    if (overBluetooth && !options().bluetooth) continue
+                    if (!overBluetooth && !options().wifi) continue
+                    return@async if (overBluetooth) {
                         dialBluetooth(contact, endpoint)
                     } else {
                         dialAndHandshake(contact, endpoint)
@@ -253,9 +280,15 @@ class ConnectionManager(
             null
         }
         val localAttempts = mutableListOf<Deferred<PeerConnection?>>(lan)
-        localAttempts += scope.async { runCatching { dialWifiDirect(contact) }.getOrNull() }
-        localAttempts += scope.async { runCatching { dialBluetoothFallback(contact) }.getOrNull() }
-        val internetAttempts = contact.irohTicket?.let { ticket ->
+        if (options().wifi && options().wifiDirect) {
+            localAttempts += scope.async { runCatching { dialWifiDirect(contact) }.getOrNull() }
+        }
+        if (options().bluetooth) {
+            localAttempts += scope.async {
+                runCatching { dialBluetoothFallback(contact) }.getOrNull()
+            }
+        }
+        val internetAttempts = contact.irohTicket?.takeIf { options().iroh }?.let { ticket ->
             listOf(
                 scope.async {
                     // A network that just came up often drops the first dial;
@@ -361,6 +394,10 @@ class ConnectionManager(
         } catch (error: Exception) {
             host.onLog("iroh: ${contact.displayName} dial failed: ${error.message}")
             throw error
+        }
+        if (channel.relayed && !options().relay) {
+            runCatching { channel.close() }
+            throw IOException("relayed path disabled")
         }
         val kind = if (channel.relayed) PeerTransport.RELAY else PeerTransport.IROH
         host.onLog("iroh: ${contact.displayName} connected (${kind.label.lowercase()})")
@@ -599,6 +636,10 @@ class ConnectionManager(
         }
 
     private fun handleInboundBle(channel: BleChannel) {
+        if (!options().bluetooth) {
+            runCatching { channel.close() }
+            return
+        }
         if (!inboundPermits.tryAcquire()) {
             runCatching { channel.close() }
             return
@@ -744,6 +785,16 @@ class ConnectionManager(
     private fun isBluetooth(host: String): Boolean = MAC.matches(host)
 
     private fun handleInbound(channel: DuplexChannel) {
+        val irohChannel = channel as? IrohChannel
+        if (irohChannel != null) {
+            if (!options().iroh || (irohChannel.relayed && !options().relay)) {
+                runCatching { channel.close() }
+                return
+            }
+        } else if (!options().wifi) {
+            runCatching { channel.close() }
+            return
+        }
         val remoteHost = channel.remoteEndpoint.host
         val perHost = inboundPerHost.computeIfAbsent(remoteHost) { AtomicInteger() }
         if (perHost.incrementAndGet() > MAX_INBOUND_PER_HOST || !inboundPermits.tryAcquire()) {

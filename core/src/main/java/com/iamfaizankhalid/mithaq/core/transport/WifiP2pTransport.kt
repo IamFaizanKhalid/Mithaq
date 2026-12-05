@@ -68,6 +68,9 @@ class WifiP2pTransport(
     private var groupPeer: String? = null
 
     @Volatile
+    private var groupPeerMac: String? = null
+
+    @Volatile
     private var pendingGroup: CompletableDeferred<WifiP2pInfo?>? = null
     private var discoverFailureLogged = false
 
@@ -95,6 +98,16 @@ class WifiP2pTransport(
     }.getOrDefault(false)
 
     fun isRunning(): Boolean = running
+
+    /** MAC of the peer in the current group, when one is formed. */
+    fun peerMac(): String? = groupPeerMac
+
+    /** Owner/client role and group owner address, for diagnostics. */
+    fun groupSummary(): String? {
+        val info = groupInfo?.takeIf { it.groupFormed } ?: return null
+        val role = if (info.isGroupOwner) "owner" else "client"
+        return "$role · ${info.groupOwnerAddress?.hostAddress ?: "no address"}"
+    }
 
     fun permitted(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -141,6 +154,7 @@ class WifiP2pTransport(
         channel = ch
         groupInfo = null
         groupPeer = null
+        groupPeerMac = null
         registerReceiver(m, ch)
         installServiceListeners(m, ch)
         running = true
@@ -217,6 +231,7 @@ class WifiP2pTransport(
         pendingGroup = null
         groupInfo = null
         groupPeer = null
+        groupPeerMac = null
         val m = manager
         val ch = channel
         if (m != null && ch != null) {
@@ -336,6 +351,7 @@ class WifiP2pTransport(
                 runCatching { m.removeGroup(ch, action("replace group")) }
                 groupInfo = null
                 groupPeer = null
+                groupPeerMac = null
             }
             val config = WifiP2pConfig().apply {
                 this.deviceAddress = deviceAddress
@@ -377,6 +393,7 @@ class WifiP2pTransport(
                 log("wifi direct: group did not form")
             } else {
                 groupInfo = info
+                groupPeerMac = deviceAddress
             }
             info
         }

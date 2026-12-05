@@ -78,8 +78,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.iamfaizankhalid.mithaq.core.AppConnectionView
 import com.iamfaizankhalid.mithaq.core.AppView
+import com.iamfaizankhalid.mithaq.core.ConnectionOptions
 import com.iamfaizankhalid.mithaq.core.ContactView
+import com.iamfaizankhalid.mithaq.core.DiagCheck
+import com.iamfaizankhalid.mithaq.core.DiagStatus
+import com.iamfaizankhalid.mithaq.core.PathView
 import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
@@ -141,6 +146,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var qrBaseline by remember { mutableStateOf(emptySet<String>()) }
     var selectedId by remember { mutableStateOf<String?>(null) }
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
+    var showDiagnostics by remember { mutableStateOf(false) }
 
     fun notify(text: String) {
         scope.launch { snackbar.showSnackbar(text) }
@@ -332,6 +338,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                     showQr = true
                 },
                 onNotify = ::notify,
+                onOpenDiagnostics = { showDiagnostics = true },
             )
         }
     }
@@ -358,6 +365,10 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             },
             onNotify = ::notify,
         )
+    }
+
+    if (showDiagnostics) {
+        DiagnosticsScreen(engine = engine, onDismiss = { showDiagnostics = false })
     }
 
     if (showName) {
@@ -648,6 +659,121 @@ private fun Avatar(name: String, size: Int = 44) {
 }
 
 @Composable
+private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
+    var checks by remember { mutableStateOf<List<DiagCheck>>(emptyList()) }
+    var running by remember { mutableStateOf(true) }
+    val scope = rememberCoroutineScope()
+
+    fun runChecks() {
+        running = true
+        scope.launch {
+            checks = engine.runDiagnostics()
+            running = false
+        }
+    }
+
+    LaunchedEffect(Unit) { runChecks() }
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Back") }
+                    Text(
+                        "Connection test",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { runChecks() }, enabled = !running) { Text("Run") }
+                }
+                val failures = checks.count { it.status == DiagStatus.FAIL }
+                val warnings = checks.count { it.status == DiagStatus.WARN }
+                if (!running) {
+                    Text(
+                        when {
+                            failures > 0 -> "$failures problem(s), $warnings warning(s)"
+                            warnings > 0 -> "$warnings warning(s)"
+                            else -> "Everything looks good"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = when {
+                            failures > 0 -> MaterialTheme.colorScheme.error
+                            warnings > 0 -> StandbyPathAmber
+                            else -> ActivePathGreen
+                        },
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                    )
+                }
+                if (running) {
+                    Text(
+                        "Running checks…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    val groups = checks.map { it.group }.distinct()
+                    groups.forEach { group ->
+                        item {
+                            SectionLabel(group)
+                            SettingsCard {
+                                checks.filter { it.group == group }.forEachIndexed { index, check ->
+                                    if (index > 0) {
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                    }
+                                    DiagnosticRow(check)
+                                }
+                            }
+                        }
+                    }
+                    item { Spacer(Modifier.height(24.dp)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticRow(check: DiagCheck) {
+    val (color, mark) = when (check.status) {
+        DiagStatus.PASS -> ActivePathGreen to "✓"
+        DiagStatus.WARN -> StandbyPathAmber to "!"
+        DiagStatus.FAIL -> MaterialTheme.colorScheme.error to "✕"
+        else -> MaterialTheme.colorScheme.onSurfaceVariant to "–"
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            mark,
+            style = MaterialTheme.typography.titleMedium,
+            color = color,
+            modifier = Modifier.width(26.dp),
+        )
+        Column(Modifier.weight(1f)) {
+            Text(check.label, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                check.detail,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
 private fun SettingsScreen(
     state: EngineSnapshot,
     engine: MithaqEngine,
@@ -655,6 +781,7 @@ private fun SettingsScreen(
     onChangeName: () -> Unit,
     onShowQr: () -> Unit,
     onNotify: (String) -> Unit,
+    onOpenDiagnostics: () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
     var ip by remember { mutableStateOf(engine.localAddress()) }
@@ -725,6 +852,82 @@ private fun SettingsScreen(
                         checked = state.nearbyVisible,
                         onCheckedChange = { engine.setDiscoverable(it) },
                     )
+                }
+            }
+        }
+
+        item {
+            SectionLabel("Transports")
+            SettingsCard {
+                TransportToggle(
+                    title = "Bluetooth",
+                    subtitle = "Nearby devices, no shared network",
+                    enabled = state.options.bluetooth,
+                    auto = state.options.autoBluetooth,
+                    onEnabled = { engine.setConnectionOptions(state.options.copy(bluetooth = it)) },
+                    onAuto = { engine.setConnectionOptions(state.options.copy(autoBluetooth = it)) },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                TransportToggle(
+                    title = "Wi-Fi",
+                    subtitle = "Same network and direct Wi-Fi",
+                    enabled = state.options.wifi,
+                    auto = state.options.autoWifi,
+                    onEnabled = { engine.setConnectionOptions(state.options.copy(wifi = it)) },
+                    onAuto = { engine.setConnectionOptions(state.options.copy(autoWifi = it)) },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                TransportToggle(
+                    title = "Wi-Fi Direct",
+                    subtitle = "Peer-to-peer without a router",
+                    enabled = state.options.wifiDirect,
+                    auto = false,
+                    onEnabled = { engine.setConnectionOptions(state.options.copy(wifiDirect = it)) },
+                    onAuto = {},
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                TransportToggle(
+                    title = "Rendezvous",
+                    subtitle = "One-time pairing codes only",
+                    enabled = state.options.rendezvous,
+                    auto = false,
+                    onEnabled = { engine.setConnectionOptions(state.options.copy(rendezvous = it)) },
+                    onAuto = {},
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                TransportToggle(
+                    title = "Iroh",
+                    subtitle = "Direct connection across networks",
+                    enabled = state.options.iroh,
+                    auto = false,
+                    onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
+                    onAuto = {},
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                TransportToggle(
+                    title = "Relay",
+                    subtitle = "Last resort when direct fails",
+                    enabled = state.options.relay,
+                    auto = false,
+                    onEnabled = { engine.setConnectionOptions(state.options.copy(relay = it)) },
+                    onAuto = {},
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable(onClick = onOpenDiagnostics)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Connection test", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Check network, discovery and every transport.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text("›", style = MaterialTheme.typography.titleLarge)
                 }
             }
         }
@@ -926,6 +1129,7 @@ private fun AppsScreen(
     selected?.let { app ->
         AppDetailsDialog(
             app = app,
+            state = state,
             engine = engine,
             onDismiss = { selected = null },
             onNotify = onNotify,
@@ -943,78 +1147,179 @@ private fun appStatus(app: AppView): String = when {
 @Composable
 private fun AppDetailsDialog(
     app: AppView,
+    state: EngineSnapshot,
     engine: MithaqEngine,
     onDismiss: () -> Unit,
     onNotify: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val label = appLabel(app.appId)
-    AlertDialog(
+    val connections = state.appConnections.filter { it.appId == app.appId }
+    androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        title = { Text(label) },
-        text = {
-            Column {
-                Text(
-                    app.appId,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    appStatus(app),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = when {
-                        app.revoked -> MaterialTheme.colorScheme.error
-                        !app.approved -> MaterialTheme.colorScheme.tertiary
-                        else -> MaterialTheme.colorScheme.primary
-                    },
-                )
-                if (app.approved) {
-                    if (app.approvedAtEpochMs > 0L) {
-                        AppDetail("Granted", dateTime(app.approvedAtEpochMs))
-                    }
-                    if (app.lastActiveEpochMs > 0L) {
-                        AppDetail("Last active", relativeTime(app.lastActiveEpochMs))
-                    }
-                    AppDetail(
-                        "Connections",
-                        if (app.openStreams == 0) {
-                            "None"
-                        } else {
-                            "${app.activeContacts} contact" +
-                                (if (app.activeContacts == 1) "" else "s") +
-                                " · ${app.openStreams} open"
-                        },
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Back") }
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f),
                     )
-                    if (app.protocolVersion > 0) {
-                        AppDetail("Protocol", "v${app.protocolVersion}")
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item {
+                        SettingsCard {
+                            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                                Text(
+                                    app.appId,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    appStatus(app),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = when {
+                                        app.revoked -> MaterialTheme.colorScheme.error
+                                        !app.approved -> MaterialTheme.colorScheme.tertiary
+                                        else -> MaterialTheme.colorScheme.primary
+                                    },
+                                )
+                            }
+                        }
                     }
-                } else if (app.lastActiveEpochMs > 0L) {
-                    AppDetail("Requested", relativeTime(app.lastActiveEpochMs))
+                    item {
+                        SectionLabel("Analytics")
+                        SettingsCard {
+                            InfoRow("Streams opened", app.streamsOpened.toString())
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            InfoRow("Open now", "${app.openStreams} · ${app.activeContacts} contact(s)")
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            InfoRow("Data sent", formatBytes(app.bytesSent))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            InfoRow("Data received", formatBytes(app.bytesReceived))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            InfoRow(
+                                "Last active",
+                                if (app.lastActiveEpochMs > 0L) relativeTime(app.lastActiveEpochMs) else "Never",
+                            )
+                            if (app.approvedAtEpochMs > 0L) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                InfoRow("Granted", dateTime(app.approvedAtEpochMs))
+                            }
+                            if (app.protocolVersion > 0) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                InfoRow("Protocol", "v${app.protocolVersion}")
+                            }
+                        }
+                    }
+                    item {
+                        SectionLabel("Active connections")
+                        SettingsCard {
+                            if (connections.isEmpty()) {
+                                Text(
+                                    "No open streams",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(16.dp),
+                                )
+                            } else {
+                                connections.forEachIndexed { index, connection ->
+                                    if (index > 0) {
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                    }
+                                    AppConnectionRow(
+                                        connection = connection,
+                                        onClose = {
+                                            engine.closeStream(connection.streamId)
+                                            onNotify("Stream closed")
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = {
+                                    if (app.approved) {
+                                        engine.revokeApplication(app.appId)
+                                        MithaqNotifier.cancelAccess(context, app.appId)
+                                        onNotify("$label access revoked")
+                                    } else {
+                                        engine.allowApplication(app.appId)
+                                        MithaqNotifier.cancelAccess(context, app.appId)
+                                        onNotify("$label allowed")
+                                    }
+                                    onDismiss()
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (app.approved) "Revoke access" else "Allow access")
+                            }
+                            OutlinedButton(onClick = onDismiss) { Text("Close") }
+                        }
+                    }
+                    item { Spacer(Modifier.height(24.dp)) }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                if (app.approved) {
-                    engine.revokeApplication(app.appId)
-                    MithaqNotifier.cancelAccess(context, app.appId)
-                    onNotify("$label access revoked")
-                } else {
-                    engine.allowApplication(app.appId)
-                    MithaqNotifier.cancelAccess(context, app.appId)
-                    onNotify("$label allowed")
-                }
-                onDismiss()
-            }) {
-                Text(if (app.approved) "Revoke" else "Allow")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
-        },
-    )
+        }
+    }
+}
+
+@Composable
+private fun AppConnectionRow(connection: AppConnectionView, onClose: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                "${connection.displayName} · ${connection.streamName}",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                "${if (connection.incoming) "Incoming" else "Outgoing"} · ${connection.transport} · " +
+                    "${formatDuration(connection.openForMs)} · ${formatBytes(connection.bytes)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        TextButton(onClick = onClose) { Text("Close") }
+    }
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val units = listOf("KB", "MB", "GB", "TB")
+    var value = bytes.toDouble()
+    var unit = -1
+    while (value >= 1024 && unit < units.lastIndex) {
+        value /= 1024
+        unit++
+    }
+    return String.format(Locale.getDefault(), "%.1f %s", value, units[unit])
+}
+
+private fun formatDuration(ms: Long): String {
+    val seconds = ms / 1000
+    return when {
+        seconds < 60 -> "${seconds}s"
+        seconds < 3_600 -> "${seconds / 60}m"
+        else -> "${seconds / 3_600}h"
+    }
 }
 
 @Composable
@@ -1058,6 +1363,45 @@ private fun SectionLabel(text: String) {
 }
 
 @Composable
+private fun TransportToggle(
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    auto: Boolean,
+    onEnabled: (Boolean) -> Unit,
+    onAuto: (Boolean) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(checked = enabled, onCheckedChange = onEnabled)
+        }
+        if (title == "Bluetooth" || title == "Wi-Fi") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Turn on automatically",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                Switch(
+                    checked = auto,
+                    onCheckedChange = onAuto,
+                    enabled = enabled,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun SettingsCard(content: @Composable () -> Unit) {
     Card(
         colors = CardDefaults.cardColors(
@@ -1065,6 +1409,62 @@ private fun SettingsCard(content: @Composable () -> Unit) {
         ),
     ) {
         Column(Modifier.fillMaxWidth()) { content() }
+    }
+}
+
+private val ActivePathGreen = Color(0xFF2E7D32)
+private val StandbyPathAmber = Color(0xFFB26A00)
+
+@Composable
+private fun PathRow(path: PathView) {
+    val color = when {
+        path.active -> ActivePathGreen
+        path.standby -> StandbyPathAmber
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Row(verticalAlignment = Alignment.Top) {
+        Box(
+            Modifier.padding(top = 5.dp).size(9.dp).background(color, CircleShape),
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    path.transport,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    if (path.active) "Active" else "Standby",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = color,
+                )
+            }
+            if (path.address.isNotBlank()) {
+                SelectionContainer {
+                    Text(
+                        path.address,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            val meta = listOfNotNull(
+                path.mac?.takeIf { it != path.address }?.let { "MAC $it" },
+                path.ip?.takeIf { !path.address.startsWith(it) }?.let { "IP $it" },
+                path.relay?.takeIf { it != path.address }?.let { "Relay $it" },
+                path.note,
+            ).distinct().joinToString(" · ")
+            if (meta.isNotBlank()) {
+                Text(
+                    meta,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 
@@ -1245,20 +1645,25 @@ private fun ContactDialog(
                         SettingsCard {
                             InfoRow("Status", contactStatus(contact))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Connection", connectionLabel(contact))
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow(
-                                "Address",
-                                contact.pathAddress?.takeIf { it.isNotBlank() }?.let { address ->
-                                    when (contact.pathKind) {
-                                        "relay" -> cleanRelayUrl(address)
-                                        "wifi", "wifi_direct" -> hostOnly(address)
-                                        else -> address
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                                if (contact.paths.isEmpty()) {
+                                    Text(
+                                        "No live path right now",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                } else {
+                                    contact.paths.forEachIndexed { index, path ->
+                                        if (index > 0) {
+                                            HorizontalDivider(
+                                                color = MaterialTheme.colorScheme.outlineVariant,
+                                                modifier = Modifier.padding(vertical = 8.dp),
+                                            )
+                                        }
+                                        PathRow(path)
                                     }
-                                } ?: contact.endpoint?.let {
-                                    if (contact.usesBluetooth()) hostOnly(it) else it
-                                } ?: "—",
-                            )
+                                }
+                            }
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             InfoRow("Last connected", formatTime(contact.lastConnectedAtEpochMs))
                         }

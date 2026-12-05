@@ -87,6 +87,8 @@ class LanDiscovery(
             System.currentTimeMillis() - at <= withinMs
         }
 
+    fun isRunning(): Boolean = running
+
     fun start() {
         if (running) return
         val datagram = runCatching {
