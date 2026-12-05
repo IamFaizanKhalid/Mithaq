@@ -40,6 +40,7 @@ class IrohTransport(
     private val starting = AtomicBoolean(false)
     private var endpoint: computer.iroh.Endpoint? = null
     private var acceptJob: Job? = null
+    @Volatile private var lastLoggedTicket: String? = null
 
     val isReady: Boolean get() = endpoint != null
 
@@ -81,13 +82,22 @@ class IrohTransport(
         val bound = endpoint ?: return null
         return runCatching {
             val addr = bound.addr()
-            JSONObject()
+            val direct = addr.directAddresses()
+            val relay = addr.relayUrl()
+            val ticket = JSONObject()
                 .put("id", addr.id().toString())
                 .apply {
-                    addr.relayUrl()?.let { put("relay", it) }
-                    put("addrs", JSONArray(addr.directAddresses()))
+                    relay?.let { put("relay", it) }
+                    put("addrs", JSONArray(direct))
                 }
                 .toString()
+            // Addresses change when the phone joins another network. Log the
+            // ticket only when it changes so a stale direct address is visible.
+            if (ticket != lastLoggedTicket) {
+                lastLoggedTicket = ticket
+                log("iroh: ticket relay=${relay ?: "none"} addrs=$direct")
+            }
+            ticket
         }.getOrNull()
     }
 
@@ -95,9 +105,11 @@ class IrohTransport(
 
     suspend fun dial(ticket: String, timeoutMs: Long): IrohChannel = withTimeout(timeoutMs) {
         val bound = endpoint ?: throw IOException("iroh is not ready")
-        val conn = bound.connect(parseAddress(ticket), ALPN)
+        val address = parseAddress(ticket)
+        log("iroh: dial relay=${address.relayUrl() ?: "none"} addrs=${address.directAddresses()}")
+        val conn = bound.connect(address, ALPN)
         val bi = conn.openBi()
-        IrohChannel(conn, bi, scope)
+        IrohChannel(conn, bi, scope, log).also { it.logPaths() }
     }
 
     fun stop() {
@@ -120,7 +132,7 @@ class IrohTransport(
                     if (!accepting.alpn().contentEquals(ALPN)) return@runCatching
                     val conn = accepting.connect()
                     val bi = conn.acceptBi()
-                    onIncoming(IrohChannel(conn, bi, scope))
+                    onIncoming(IrohChannel(conn, bi, scope, log))
                 }.onFailure { log("iroh: inbound failed: ${it.message}") }
             }
         }
@@ -176,6 +188,7 @@ class IrohChannel(
     private val connection: Connection,
     bi: BiStream,
     private val scope: CoroutineScope,
+    private val log: (String) -> Unit = {},
 ) : DuplexChannel {
     private val send = bi.send()
     private val recv = bi.recv()
@@ -198,6 +211,16 @@ class IrohChannel(
         }
         ConnectionPathInfo(kind, selected.remoteAddr)
     }.getOrNull()
+
+    /** Logs every candidate path once so a failed direct dial is diagnosable. */
+    fun logPaths() {
+        runCatching {
+            val paths = connection.paths().joinToString(", ") {
+                "${it.remoteAddr}(selected=${it.isSelected},relay=${it.isRelay},ip=${it.isIp})"
+            }
+            log("iroh: paths [$paths]")
+        }
+    }
 
     private val writer: Job = scope.launch(Dispatchers.IO) {
         try {

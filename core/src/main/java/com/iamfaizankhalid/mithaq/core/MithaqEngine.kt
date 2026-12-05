@@ -331,11 +331,24 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             as? android.net.ConnectivityManager ?: return
         val callback = object : android.net.ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: android.net.Network) {
-                scope.launch { connections.onNetworkAvailable() }
+                scope.launch {
+                    connections.onNetworkAvailable()
+                    // A new interface means new direct addresses. Give it a
+                    // moment, then advertise the fresh ticket so the peer can
+                    // dial a direct route instead of falling back to relay.
+                    delay(2_000)
+                    connections.broadcastEndpointInfo()
+                    delay(4_000)
+                    connections.broadcastEndpointInfo()
+                }
             }
 
             override fun onLost(network: android.net.Network) {
-                scope.launch { checkWifi() }
+                scope.launch {
+                    checkWifi()
+                    delay(2_000)
+                    connections.broadcastEndpointInfo()
+                }
             }
 
             override fun onCapabilitiesChanged(

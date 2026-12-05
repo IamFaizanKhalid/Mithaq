@@ -1030,26 +1030,37 @@ class ConnectionManager(
             val job = scope.launch(Dispatchers.IO) {
                 try {
                     var nextBluetoothAt = 0L
+                    var nextDirectAt = 0L
                     var internetBackoffMs = 2_000L
                     while (true) {
                         val active = sessions[contactId]?.takeIf { it.isAlive() } ?: break
                         val contact = contacts.get(contactId) ?: break
                         var waitMs = 15_000L
                         val ticket = contact.irohTicket
-                        if (!active.transport.internet && ticket != null &&
+                        val now = System.currentTimeMillis()
+                        val wantsInternet = !active.transport.internet && ticket != null &&
                             !hasStandby(contactId) { it.transport.internet }
-                        ) {
-                            val ok = runCatching { dialIroh(contact, ticket) }.isSuccess
-                            internetBackoffMs = if (ok) {
-                                2_000L
-                            } else {
-                                (internetBackoffMs * 2).coerceAtMost(30_000L)
+                        // A relay link can be upgraded to a direct iroh link
+                        // once the peer advertises an address we can reach.
+                        // Retry with backoff; a working direct link stops the
+                        // loop because the IROH standby then exists.
+                        val wantsDirect = active.transport == PeerTransport.RELAY &&
+                            ticket != null &&
+                            now >= nextDirectAt &&
+                            !hasStandby(contactId) { it.transport == PeerTransport.IROH }
+                        if (wantsInternet || wantsDirect) {
+                            val ok = runCatching { dialIroh(contact, ticket!!) }.isSuccess
+                            if (wantsDirect) {
+                                nextDirectAt = now + if (ok) 30_000L else 60_000L
+                            }
+                            if (!ok) {
+                                internetBackoffMs =
+                                    (internetBackoffMs * 2).coerceAtMost(30_000L)
                             }
                             waitMs = internetBackoffMs.coerceAtLeast(5_000L)
                         } else {
                             internetBackoffMs = 2_000L
                         }
-                        val now = System.currentTimeMillis()
                         if (!active.transport.internet &&
                             active.transport != PeerTransport.BLUETOOTH &&
                             bluetoothEnabled() &&
@@ -1422,6 +1433,10 @@ class ConnectionManager(
             pendingIroh[connection.contactId] = ticket
         } else {
             contacts.setIroh(connection.contactId, ticket)
+            // A relay session is often established before the peer's fresh
+            // direct addresses are known. Now that they are, try a direct
+            // iroh link and promote it over the relay if it succeeds.
+            wakeMaintenance(connection.contactId)
         }
     }
 
