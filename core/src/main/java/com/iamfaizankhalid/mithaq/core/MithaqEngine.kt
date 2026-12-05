@@ -24,6 +24,7 @@ import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.core.session.StreamBuffer
 import com.iamfaizankhalid.mithaq.core.rendezvous.PairingTicket
 import com.iamfaizankhalid.mithaq.core.rendezvous.RendezvousClient
+import com.iamfaizankhalid.mithaq.core.rendezvous.RelayStore
 import com.iamfaizankhalid.mithaq.core.rendezvous.ServerStore
 import com.iamfaizankhalid.mithaq.core.transport.BleTransport
 import com.iamfaizankhalid.mithaq.core.transport.IrohTransport
@@ -57,6 +58,7 @@ interface MithaqAppCallback {
 data class ContactView(
     val contactId: String,
     val displayName: String,
+    val peerDisplayName: String,
     val reachability: Int,
     val remoteApps: List<String>,
     val endpoint: String?,
@@ -218,6 +220,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     )
     private val nat = NatTraversal(appContext, ::log)
     private val iroh = IrohTransport(appContext, scope, ::log)
+    private val relayStore = RelayStore(appContext)
     private val servers = ServerStore(appContext)
     @Volatile
     private var pairingWindowUntil = 0L
@@ -389,6 +392,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (started) return
         started = true
         contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
+        iroh.syncCustomRelays(options.relay, relayStore.servers())
         connections.start()
         startTransportMonitor()
         nat.start(transport.port)
@@ -529,6 +533,44 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     /** This device's current Wi-Fi IPv4 address, if connected. */
     fun localAddress(): String = localIpv4() ?: "Not on Wi-Fi"
 
+    /** Non-loopback addresses this phone can be reached on locally. */
+    fun localAddresses(): List<String> = runCatching {
+        val port = transport.port
+        val result = mutableListOf<String>()
+        java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .filter { it.isUp && !it.isLoopback }
+            .forEach { network ->
+                network.inetAddresses.toList().forEach { address ->
+                    if (address.isLoopbackAddress || address.isLinkLocalAddress) return@forEach
+                    val host = address.hostAddress?.substringBefore('%') ?: return@forEach
+                    result += if (address is java.net.Inet6Address) "[$host]:$port" else "$host:$port"
+                }
+            }
+        result.distinct().sortedWith(compareByDescending<String> { it.startsWith("[") })
+    }.getOrDefault(emptyList())
+
+    fun relayServers(): List<String> = relayStore.servers()
+
+    fun addRelayServer(url: String): Boolean {
+        val added = relayStore.add(url)
+        if (added) {
+            iroh.syncCustomRelays(options.relay, relayStore.servers())
+            log("relays: saved $url")
+            refresh()
+        }
+        return added
+    }
+
+    fun removeRelayServer(url: String): Boolean {
+        val removed = relayStore.remove(url)
+        if (removed) {
+            iroh.syncCustomRelays(options.relay, relayStore.servers())
+            log("relays: removed $url")
+            refresh()
+        }
+        return removed
+    }
+
     /** Relay selected automatically by iroh, or null while iroh is not running. */
     fun relayServer(): String? {
         val ticket = runCatching { iroh.ticket() }.getOrNull() ?: return null
@@ -542,6 +584,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun setDisplayName(value: String) {
         profile.displayName = value
+        refresh()
+    }
+
+    fun setContactAlias(contactId: String, alias: String) {
+        contacts.setAlias(contactId, alias)
         refresh()
     }
 
@@ -993,6 +1040,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
             if (!allowed) runCatching { link.close("disabled in connection settings") }
         }
+        iroh.syncCustomRelays(next.relay, relayStore.servers())
         connections.broadcastEndpointInfo()
         log(
             "settings: bluetooth=${next.bluetooth} wifi=${next.wifi} " +
@@ -1326,21 +1374,23 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             byContact.forEach { (contactId, lastUsed) ->
                 if (now - lastUsed > APP_LINK_TTL_MS) return@forEach
                 if (openContacts[appId]?.contains(contactId) == true) return@forEach
-                connections.pathsFor(contactId).forEach { (connection, active) ->
-                    rows += AppConnectionView(
-                        streamId = -1,
-                        appId = appId,
-                        contactId = contactId,
-                        displayName = contacts.get(contactId)?.displayName ?: contactId.take(10),
-                        streamName = "link",
-                        incoming = false,
-                        transport = connection.transport.label,
-                        openForMs = (now - lastUsed).coerceAtLeast(0),
-                        bytes = 0L,
-                        streamOpen = false,
-                        activeLink = active,
-                    )
-                }
+                val paths = connections.pathsFor(contactId)
+                if (paths.isEmpty()) return@forEach
+                val (connection, active) = paths.firstOrNull { it.second } ?: paths.first()
+                val contact = contacts.get(contactId)
+                rows += AppConnectionView(
+                    streamId = -1,
+                    appId = appId,
+                    contactId = contactId,
+                    displayName = contact?.alias?.ifBlank { contact.displayName } ?: contactId.take(10),
+                    streamName = "link",
+                    incoming = false,
+                    transport = connection.transport.label,
+                    openForMs = (now - lastUsed).coerceAtLeast(0),
+                    bytes = 0L,
+                    streamOpen = false,
+                    activeLink = active,
+                )
             }
         }
         return rows.sortedWith(
@@ -1883,7 +1933,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 val activePath = connections.activePath(contact.contactId)
                 ContactView(
                     contactId = contact.contactId,
-                    displayName = contact.displayName,
+                    displayName = contact.alias.ifBlank { contact.displayName },
+                    peerDisplayName = contact.displayName,
                     reachability = connections.currentReachability(contact.contactId),
                     remoteApps = remoteApps[contact.contactId] ?: contact.remoteApps,
                     endpoint = (activeEndpoint ?: contact.lastEndpoint)?.label(),
@@ -1914,7 +1965,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                         val contact = known[it.tag]
                         BluetoothPeerView(
                             mac = it.mac,
-                            displayName = contact?.displayName ?: it.name,
+                            displayName = contact?.alias?.ifBlank { contact.displayName } ?: it.name,
                             psm = it.psm,
                             tag = it.tag,
                             knownContactId = contact?.contactId,

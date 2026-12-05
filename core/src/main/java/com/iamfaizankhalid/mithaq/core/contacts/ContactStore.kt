@@ -28,6 +28,7 @@ data class Contact(
     val requestedAtEpochMs: Long = 0L,
     val irohTicket: String? = null,
     val remoteApps: List<String> = emptyList(),
+    val alias: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("contactId", contactId)
@@ -41,6 +42,7 @@ data class Contact(
         .put("pendingOutgoing", pendingOutgoing)
         .put("requestedAt", requestedAtEpochMs)
         .put("remoteApps", JSONArray(remoteApps))
+        .put("alias", alias)
         .apply {
             irohTicket?.let { put("iroh", it) }
             lastEndpoint?.let {
@@ -83,6 +85,7 @@ data class Contact(
                     val array = json.optJSONArray("remoteApps") ?: JSONArray()
                     (0 until array.length()).mapNotNull { array.optString(it).takeIf(String::isNotEmpty) }
                 }.getOrDefault(emptyList()),
+                alias = json.optString("alias"),
             )
         }
     }
@@ -162,6 +165,17 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
             val existing = contacts[contactId] ?: return
             if (existing.lastEndpoint == endpoint) return
             contacts[contactId] = existing.copy(lastEndpoint = endpoint)
+            persist()
+        }
+        onChange()
+    }
+
+    fun setAlias(contactId: String, alias: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            val cleaned = alias.trim().take(40)
+            if (existing.alias == cleaned) return
+            contacts[contactId] = existing.copy(alias = cleaned)
             persist()
         }
         onChange()

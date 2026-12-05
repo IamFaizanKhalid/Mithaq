@@ -7,6 +7,8 @@ import computer.iroh.Connection
 import computer.iroh.EndpointAddr
 import computer.iroh.EndpointId
 import computer.iroh.EndpointOptions
+import computer.iroh.RelayConfig
+import computer.iroh.RelayMode
 import computer.iroh.presetN0
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -36,16 +38,21 @@ class IrohTransport(
     private val log: (String) -> Unit,
 ) {
     private val keyFile = File(context.filesDir, "iroh-identity.bin")
-    private val ready = CompletableDeferred<Boolean>()
+    @Volatile private var ready = CompletableDeferred<Boolean>()
     private val starting = AtomicBoolean(false)
     private var endpoint: computer.iroh.Endpoint? = null
     private var acceptJob: Job? = null
     @Volatile private var lastLoggedTicket: String? = null
+    @Volatile private var relayEnabled = true
+    @Volatile private var customRelays: List<String> = emptyList()
+    @Volatile private var incomingCallback: ((IrohChannel) -> Unit)? = null
 
     val isReady: Boolean get() = endpoint != null
 
     fun start(onIncoming: (IrohChannel) -> Unit) {
+        incomingCallback = onIncoming
         if (endpoint != null || !starting.compareAndSet(false, true)) return
+        ready = CompletableDeferred()
         scope.launch(Dispatchers.IO) {
             try {
                 computer.iroh.IrohAndroid.installAndroidContext(context)
@@ -55,9 +62,14 @@ class IrohTransport(
                         preset = presetN0(),
                         secretKey = key,
                         alpns = listOf(ALPN),
+                        relayMode = if (relayEnabled) RelayMode.defaultMode() else RelayMode.disabled(),
                     ),
                 )
                 endpoint = bound
+                if (relayEnabled) customRelays.forEach { url ->
+                    runCatching { bound.insertRelay(RelayConfig(url = url)) }
+                        .onFailure { log("iroh: could not add relay $url: ${it.message}") }
+                }
                 ready.complete(true)
                 log("iroh: endpoint ${bound.id()}")
                 acceptJob = scope.launch(Dispatchers.IO) { acceptLoop(bound, onIncoming) }
@@ -102,6 +114,43 @@ class IrohTransport(
     }
 
     fun endpointId(): String? = endpoint?.id()?.toString()
+
+    /** Adds or removes user-supplied relays without dropping live connections. */
+    fun syncCustomRelays(enabled: Boolean, urls: List<String>) {
+        val previous = customRelays
+        val modeChanged = enabled != relayEnabled
+        relayEnabled = enabled
+        customRelays = urls
+        if (modeChanged) {
+            // Enabling or disabling relays changes how the endpoint binds, so the
+            // socket has to be recreated. Active streams keep their own sessions
+            // and rebound paths are picked up by the connection manager.
+            val callback = incomingCallback
+            acceptJob?.cancel()
+            acceptJob = null
+            val old = endpoint
+            endpoint = null
+            scope.launch(Dispatchers.IO) {
+                if (old != null) runCatching { old.close() }
+                if (callback != null) start(callback)
+            }
+            return
+        }
+        val bound = endpoint ?: return
+        val removed = previous - urls.toSet()
+        val toAdd = if (enabled) urls else emptyList()
+        val toRemove = if (enabled) removed else (urls + removed).distinct()
+        scope.launch(Dispatchers.IO) {
+            toAdd.forEach { url ->
+                runCatching { bound.insertRelay(RelayConfig(url = url)) }
+                    .onFailure { log("iroh: relay add failed for $url: ${it.message}") }
+            }
+            toRemove.forEach { url ->
+                runCatching { bound.removeRelay(url) }
+                    .onFailure { log("iroh: relay remove failed for $url: ${it.message}") }
+            }
+        }
+    }
 
     suspend fun dial(ticket: String, timeoutMs: Long): IrohChannel = withTimeout(timeoutMs) {
         val bound = endpoint ?: throw IOException("iroh is not ready")
