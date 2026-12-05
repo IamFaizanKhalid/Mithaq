@@ -533,20 +533,24 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     /** This device's current Wi-Fi IPv4 address, if connected. */
     fun localAddress(): String = localIpv4() ?: "Not on Wi-Fi"
 
-    /** Non-loopback addresses this phone can be reached on locally. */
+    /** Non-loopback IPv4 addresses this phone can be reached on locally. */
     fun localAddresses(): List<String> = runCatching {
-        val port = transport.port
+        val virtualPrefixes = listOf(
+            "tun", "ppp", "rmnet", "r_rmnet", "dummy", "ipsec", "clat", "sit", "v4-", "v6-",
+        )
         val result = mutableListOf<String>()
         java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             .filter { it.isUp && !it.isLoopback }
+            .filter { network -> virtualPrefixes.none { network.name.startsWith(it) } }
             .forEach { network ->
                 network.inetAddresses.toList().forEach { address ->
                     if (address.isLoopbackAddress || address.isLinkLocalAddress) return@forEach
+                    if (address !is java.net.Inet4Address) return@forEach
                     val host = address.hostAddress?.substringBefore('%') ?: return@forEach
-                    result += if (address is java.net.Inet6Address) "[$host]:$port" else "$host:$port"
+                    result += host
                 }
             }
-        result.distinct().sortedWith(compareByDescending<String> { it.startsWith("[") })
+        result.distinct()
     }.getOrDefault(emptyList())
 
     fun relayServers(): List<String> = relayStore.servers()

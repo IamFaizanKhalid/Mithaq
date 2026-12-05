@@ -885,7 +885,7 @@ private fun QrShareScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Icon(
-                                        painterResource(R.drawable.ic_device_hub),
+                                        painterResource(R.drawable.ic_lan),
                                         contentDescription = null,
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
