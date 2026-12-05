@@ -801,13 +801,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             "Local",
             "Discovery listener",
             if (discovery.isRunning()) DiagStatus.PASS else DiagStatus.FAIL,
-            if (discovery.isRunning()) "Announcing on UDP ${LanDiscovery.DISCOVERY_PORT}" else "Not running",
+            if (discovery.isRunning()) "Announcing to nearby devices" else "Not running",
         )
         add(
             "Local",
             "TCP listener",
             if (transport.port > 0) DiagStatus.PASS else DiagStatus.FAIL,
-            if (transport.port > 0) "Port ${transport.port}" else "Not listening",
+            if (transport.port > 0) "Listening for nearby devices" else "Not listening",
         )
         add(
             "Local",

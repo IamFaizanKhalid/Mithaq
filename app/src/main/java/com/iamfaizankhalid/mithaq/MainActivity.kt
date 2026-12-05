@@ -1736,6 +1736,10 @@ private val StandbyPathAmber = Color(0xFFB26A00)
 
 @Composable
 private fun PathRow(path: PathView) {
+    val shownAddress = when {
+        path.relay != null || path.mac != null -> path.address
+        else -> hostOnly(path.address)
+    }
     val color = when {
         path.active -> ActivePathGreen
         path.standby -> StandbyPathAmber
@@ -1763,7 +1767,7 @@ private fun PathRow(path: PathView) {
             if (path.address.isNotBlank()) {
                 SelectionContainer {
                     Text(
-                        path.address,
+                        shownAddress,
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
