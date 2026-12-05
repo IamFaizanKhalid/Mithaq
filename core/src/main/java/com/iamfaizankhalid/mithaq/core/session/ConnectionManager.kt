@@ -83,7 +83,10 @@ class ConnectionManager(
     /** One warm link per transport, kept ready for an instant path change. */
     private val standbys = ConcurrentHashMap<String, MutableMap<PeerTransport, PeerConnection>>()
     private val maintenanceJobs = ConcurrentHashMap<String, Job>()
+    private val reconnectJobs = ConcurrentHashMap<String, Job>()
     private val maintenanceSignals = ConcurrentHashMap<String, Channel<Unit>>()
+    @Volatile
+    private var stopped = true
     private val maintenanceLock = Any()
     private val connecting = ConcurrentHashMap<String, Deferred<PeerConnection>>()
     private val reachability = ConcurrentHashMap<String, Int>()
@@ -96,6 +99,7 @@ class ConnectionManager(
     private val pendingIroh = ConcurrentHashMap<String, String>()
 
     fun start() {
+        stopped = false
         transport.start { channel -> handleInbound(channel) }
         discovery.start()
         ble.start { channel -> handleInboundBle(channel) }
@@ -116,6 +120,9 @@ class ConnectionManager(
     }
 
     fun stop() {
+        stopped = true
+        reconnectJobs.values.forEach { it.cancel() }
+        reconnectJobs.clear()
         discovery.stop()
         transport.stop()
         ble.stop()
@@ -1575,9 +1582,48 @@ class ConnectionManager(
                 setReachability(connection.contactId, Reachability.REACHABLE)
                 maintainPaths(connection.contactId)
                 maybeUpgrade(replacement)
+            } else if (!stopped) {
+                // Both the active link and every backup are gone. This happens
+                // when Wi-Fi disappears while the only standby was a direct
+                // iroh path over that same Wi-Fi. Keep redialling in the
+                // background so the contact recovers over mobile data/relay
+                // without an app having to ask again.
+                val contact = contacts.get(connection.contactId)
+                if (contact != null && contact.approved && !contact.blocked) {
+                    scheduleReconnect(connection.contactId)
+                }
             }
         }
         host.onLog("session: ${connection.contactId} closed ($reason)")
+    }
+
+    /**
+     * Retries a dropped contact for a short window. New networks often need a
+     * moment to become the default route, so the first attempt is immediate
+     * and the rest back off. Manual disconnects never reach this path because
+     * they remove the session before closing it.
+     */
+    private fun scheduleReconnect(contactId: String) {
+        if (stopped) return
+        if (reconnectJobs[contactId]?.isActive == true) return
+        val job = scope.launch(Dispatchers.IO) {
+            var waitMs = 1_000L
+            try {
+                repeat(7) {
+                    if (stopped) return@launch
+                    val contact = contacts.get(contactId) ?: return@launch
+                    if (!contact.approved || contact.blocked) return@launch
+                    if (sessions[contactId]?.isAlive() == true) return@launch
+                    val connected = runCatching { ensureConnection(contactId) }.isSuccess
+                    if (connected) return@launch
+                    delay(waitMs)
+                    waitMs = (waitMs * 2).coerceAtMost(30_000L)
+                }
+            } finally {
+                reconnectJobs.remove(contactId)
+            }
+        }
+        reconnectJobs[contactId] = job
     }
 
     /** A radio that a path depends on went away; drop those paths now. */
