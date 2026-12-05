@@ -27,6 +27,7 @@ data class Contact(
     val requestTransport: String? = null,
     val requestedAtEpochMs: Long = 0L,
     val irohTicket: String? = null,
+    val remoteApps: List<String> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("contactId", contactId)
@@ -39,6 +40,7 @@ data class Contact(
         .put("pendingIncoming", pendingIncoming)
         .put("pendingOutgoing", pendingOutgoing)
         .put("requestedAt", requestedAtEpochMs)
+        .put("remoteApps", JSONArray(remoteApps))
         .apply {
             irohTicket?.let { put("iroh", it) }
             lastEndpoint?.let {
@@ -77,6 +79,10 @@ data class Contact(
                 requestTransport = json.optString("requestTransport").takeIf { it.isNotEmpty() },
                 requestedAtEpochMs = json.optLong("requestedAt", 0L),
                 irohTicket = json.optString("iroh").takeIf { it.isNotEmpty() },
+                remoteApps = runCatching {
+                    val array = json.optJSONArray("remoteApps") ?: JSONArray()
+                    (0 until array.length()).mapNotNull { array.optString(it).takeIf(String::isNotEmpty) }
+                }.getOrDefault(emptyList()),
             )
         }
     }
@@ -156,6 +162,16 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
             val existing = contacts[contactId] ?: return
             if (existing.lastEndpoint == endpoint) return
             contacts[contactId] = existing.copy(lastEndpoint = endpoint)
+            persist()
+        }
+        onChange()
+    }
+
+    fun setRemoteApps(contactId: String, apps: List<String>) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            if (existing.remoteApps == apps) return
+            contacts[contactId] = existing.copy(remoteApps = apps)
             persist()
         }
         onChange()

@@ -390,7 +390,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         } else {
             ContactDialog(
                 contact = contact,
-                commonApps = contact.remoteApps.filter { it in state.registeredApps },
+                commonApps = contact.remoteApps,
                 engine = engine,
                 onDismiss = { selectedId = null },
                 onNotify = ::notify,
@@ -1220,7 +1220,7 @@ private fun AppDetailsDialog(
                             }
                             if (app.protocolVersion > 0) {
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                InfoRow("Protocol", "v${app.protocolVersion}")
+                                InfoRow("Mithaq SDK protocol", "v${app.protocolVersion}")
                             }
                         }
                     }
@@ -1287,17 +1287,28 @@ private fun AppConnectionRow(connection: AppConnectionView, onClose: () -> Unit)
     ) {
         Column(Modifier.weight(1f)) {
             Text(
-                "${connection.displayName} · ${connection.streamName}",
+                if (connection.streamOpen) {
+                    "${connection.displayName} · ${connection.streamName}"
+                } else {
+                    connection.displayName
+                },
                 style = MaterialTheme.typography.bodyMedium,
             )
+            val status = when {
+                connection.streamOpen -> if (connection.incoming) "Incoming stream" else "Outgoing stream"
+                connection.activeLink -> "Active link"
+                else -> "Standby link"
+            }
             Text(
-                "${if (connection.incoming) "Incoming" else "Outgoing"} · ${connection.transport} · " +
-                    "${formatDuration(connection.openForMs)} · ${formatBytes(connection.bytes)}",
+                "$status · ${connection.transport} · ${formatDuration(connection.openForMs)}" +
+                    if (connection.streamOpen) " · ${formatBytes(connection.bytes)}" else "",
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (connection.activeLink) ActivePathGreen else StandbyPathAmber,
             )
         }
-        TextButton(onClick = onClose) { Text("Close") }
+        if (connection.streamOpen) {
+            TextButton(onClick = onClose) { Text("Close") }
+        }
     }
 }
 

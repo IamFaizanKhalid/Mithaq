@@ -129,6 +129,8 @@ data class AppConnectionView(
     val transport: String,
     val openForMs: Long,
     val bytes: Long,
+    val streamOpen: Boolean = true,
+    val activeLink: Boolean = true,
 )
 
 data class AppAnalytics(
@@ -258,6 +260,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val appStreamsOpened = ConcurrentHashMap<String, AtomicInteger>()
     private val appBytesSent = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
     private val appBytesReceived = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    private val appLinkContacts = ConcurrentHashMap<String, MutableMap<String, Long>>()
     private val appApprovedAt = ConcurrentHashMap<String, Long>()
     private val revokedApps: MutableSet<String> =
         java.util.Collections.synchronizedSet(
@@ -1279,20 +1282,54 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
-    private fun appConnectionViews(): List<AppConnectionView> = streams.values.mapNotNull { handle ->
-        val connection = handle.connection
-        AppConnectionView(
-            streamId = handle.globalId,
-            appId = handle.appId,
-            contactId = handle.contactId,
-            displayName = contacts.get(handle.contactId)?.displayName ?: handle.contactId.take(10),
-            streamName = handle.streamName,
-            incoming = handle.incoming,
-            transport = connection?.transport?.label ?: "Waiting",
-            openForMs = (System.currentTimeMillis() - handle.openedAtEpochMs).coerceAtLeast(0),
-            bytes = handle.sentBytes() + handle.receivedBytes,
+    private fun appConnectionViews(): List<AppConnectionView> {
+        val now = System.currentTimeMillis()
+        val rows = mutableListOf<AppConnectionView>()
+        val openContacts = mutableMapOf<String, MutableSet<String>>()
+        streams.values.forEach { handle ->
+            val connection = handle.connection
+            openContacts.computeIfAbsent(handle.appId) { mutableSetOf() }.add(handle.contactId)
+            rows += AppConnectionView(
+                streamId = handle.globalId,
+                appId = handle.appId,
+                contactId = handle.contactId,
+                displayName = contacts.get(handle.contactId)?.displayName ?: handle.contactId.take(10),
+                streamName = handle.streamName,
+                incoming = handle.incoming,
+                transport = connection?.transport?.label ?: "Waiting",
+                openForMs = (now - handle.openedAtEpochMs).coerceAtLeast(0),
+                bytes = handle.sentBytes() + handle.receivedBytes,
+                streamOpen = true,
+                activeLink = connection?.isAlive() == true,
+            )
+        }
+        appLinkContacts.forEach { (appId, byContact) ->
+            byContact.forEach { (contactId, lastUsed) ->
+                if (now - lastUsed > APP_LINK_TTL_MS) return@forEach
+                if (openContacts[appId]?.contains(contactId) == true) return@forEach
+                connections.pathsFor(contactId).forEach { (connection, active) ->
+                    rows += AppConnectionView(
+                        streamId = -1,
+                        appId = appId,
+                        contactId = contactId,
+                        displayName = contacts.get(contactId)?.displayName ?: contactId.take(10),
+                        streamName = "link",
+                        incoming = false,
+                        transport = connection.transport.label,
+                        openForMs = (now - lastUsed).coerceAtLeast(0),
+                        bytes = 0L,
+                        streamOpen = false,
+                        activeLink = active,
+                    )
+                }
+            }
+        }
+        return rows.sortedWith(
+            compareByDescending<AppConnectionView> { it.streamOpen }
+                .thenByDescending { it.activeLink }
+                .thenByDescending { it.openForMs },
         )
-    }.sortedByDescending { it.openForMs }
+    }
 
     // ---- Virtual streams -------------------------------------------------------
 
@@ -1392,6 +1429,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         appLastActive[appId] = System.currentTimeMillis()
     }
 
+    private fun noteAppLink(appId: String, contactId: String) {
+        appLinkContacts.computeIfAbsent(appId) { ConcurrentHashMap() }[contactId] =
+            System.currentTimeMillis()
+    }
+
     private fun countBytes(map: ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>, appId: String, bytes: Int) {
         if (bytes <= 0) return
         map.computeIfAbsent(appId) { java.util.concurrent.atomic.AtomicLong() }.addAndGet(bytes.toLong())
@@ -1419,6 +1461,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         streams[globalId] = handle
         streamsByRemote[RemoteStreamKey(connection, remoteId)] = handle
         appStreamsOpened.computeIfAbsent(appId) { AtomicInteger() }.incrementAndGet()
+        noteAppLink(appId, contactId)
         touchApp(appId)
         refresh()
         return globalId
@@ -1493,6 +1536,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         streams[globalId] = handle
         streamsByRemote[RemoteStreamKey(connection, remoteStreamId)] = handle
         appStreamsOpened.computeIfAbsent(appId) { AtomicInteger() }.incrementAndGet()
+        noteAppLink(appId, connection.contactId)
         touchApp(appId)
         log("stream: incoming #$globalId ${connection.contactId}/$appId/$streamName")
         refresh()
@@ -1565,6 +1609,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     override fun onAvailability(contactId: String, apps: List<String>) {
         remoteApps[contactId] = apps
+        contacts.setRemoteApps(contactId, apps)
         refresh()
         // A queued send may have been waiting for the peer application to
         // start. Tell local apps as soon as the peer app list changes so they
@@ -1821,7 +1866,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     contactId = contact.contactId,
                     displayName = contact.displayName,
                     reachability = connections.currentReachability(contact.contactId),
-                    remoteApps = remoteApps[contact.contactId] ?: emptyList(),
+                    remoteApps = remoteApps[contact.contactId] ?: contact.remoteApps,
                     endpoint = (activeEndpoint ?: contact.lastEndpoint)?.label(),
                     transport = connections.activeTransport(contact.contactId)?.label,
                     pathKind = activePath?.kind,
@@ -1895,6 +1940,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         const val STREAM_UNKNOWN = -1
         const val STREAM_CLOSED = -2
         const val MAX_CHUNK = 128 * 1024
+        private const val APP_LINK_TTL_MS = 30L * 60_000
         private const val MAX_STREAMS_PER_CONTACT = 64
         private const val MAX_REPLAY_BYTES = 2 * 1024 * 1024
         private const val ACK_INTERVAL_BYTES = 8 * 1024L
