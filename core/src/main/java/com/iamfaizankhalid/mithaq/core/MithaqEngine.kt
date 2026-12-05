@@ -16,6 +16,7 @@ import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
 import com.iamfaizankhalid.mithaq.core.net.NatTraversal
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
 import com.iamfaizankhalid.mithaq.core.session.PeerConnection
@@ -44,6 +45,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -74,6 +76,8 @@ data class ContactView(
     val pendingOutgoing: Boolean = false,
     val requestedAtEpochMs: Long = 0L,
     val paths: List<PathView> = emptyList(),
+    val phoneContactId: Long = 0L,
+    val phoneContactName: String = "",
 )
 
 data class BluetoothPeerView(
@@ -224,6 +228,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val servers = ServerStore(appContext)
     @Volatile
     private var pairingWindowUntil = 0L
+    @Volatile
+    private var activePairing: PairingOffer? = null
     private val discovery = LanDiscovery(
         identity = identity,
         localDisplayName = { displayName() },
@@ -596,6 +602,53 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
+    fun linkPhoneContact(contactId: String, phoneContactId: Long, phoneContactName: String) {
+        contacts.setPhoneContact(contactId, phoneContactId, phoneContactName)
+        refresh()
+    }
+
+    fun contactPublicKeyBase64(contactId: String): String? =
+        contacts.get(contactId)?.publicKey
+            ?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+
+    /**
+     * Imports an identity that was saved into one of the user's phone contacts.
+     * The key is validated against the ContactID before anything is stored.
+     */
+    fun importContact(
+        contactId: String,
+        displayName: String,
+        publicKey: ByteArray,
+    ): AddContactResult {
+        if (contactId == identity.contactId) return AddContactResult.Invalid("that is this device")
+        if (contacts.isRemoved(contactId)) return AddContactResult.Invalid("contact was removed")
+        val result = contacts.add(
+            contactId = contactId,
+            displayName = displayName,
+            publicKey = publicKey,
+            endpoint = null,
+            approved = true,
+        )
+        if (result is AddContactResult.Added) {
+            log("contact: imported ${result.contact.displayName} from the phonebook")
+        }
+        refresh()
+        return result
+    }
+
+    fun exportIdentity(password: String): String =
+        IdentityBackup.encode(identity, displayName(), password)
+
+    /**
+     * Writes a restored identity over the current one. The caller must restart
+     * the process so the engine binds the new key before using it.
+     */
+    fun restoreIdentity(code: String, password: String): Result<Unit> = runCatching {
+        val backup = IdentityBackup.decode(code, password).getOrThrow()
+        Identity.persist(appContext, backup.identity)
+        log("identity: restored from backup")
+    }
+
     fun inviteCode(): String {
         val endpoints = buildList {
             val host = localIpv4()
@@ -680,11 +733,24 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     data class PairingOffer(val code: String, val expiresAt: String)
 
+    /** The code currently shown on the Share screen, or null once it expires. */
+    fun currentPairingCode(): PairingOffer? {
+        val offer = activePairing ?: return null
+        val expires = runCatching { Instant.parse(offer.expiresAt).toEpochMilli() }.getOrDefault(0L)
+        if (expires <= System.currentTimeMillis()) {
+            activePairing = null
+            return null
+        }
+        return offer
+    }
+
     /**
      * Publishes this device's ticket under a short, one-time code. The code is
      * valid for a few minutes and can be used by exactly one other device.
+     * Reopening Share reuses it until it expires.
      */
-    suspend fun createPairingCode(): Result<PairingOffer> = runCatching {
+    suspend fun createPairingCode(force: Boolean = false): Result<PairingOffer> = runCatching {
+        if (!force) currentPairingCode()?.let { return@runCatching it }
         if (!options.rendezvous) throw java.io.IOException("Rendezvous is disabled in settings")
         if (!options.iroh) throw java.io.IOException("Iroh is disabled in settings")
         if (!iroh.awaitReady(25_000)) throw java.io.IOException("Internet connection is not ready")
@@ -692,8 +758,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val client = RendezvousClient(servers.selected())
         val offer = client.register(ticket)
         pairingWindowUntil = System.currentTimeMillis() + PAIRING_WINDOW_MS
+        activePairing = PairingOffer(offer.code, offer.expiresAt)
         log("pairing: code ${offer.code} created")
-        PairingOffer(offer.code, offer.expiresAt)
+        activePairing!!
     }.onFailure { log("pairing: could not create a code: ${it.message}") }
 
     /**
@@ -1954,6 +2021,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     pendingOutgoing = contact.pendingOutgoing,
                     requestedAtEpochMs = contact.requestedAtEpochMs,
                     paths = pathsFor(contact.contactId),
+                    phoneContactId = contact.phoneContactId,
+                    phoneContactName = contact.phoneContactName,
                 )
             },
             discovered = discovery.known(),
