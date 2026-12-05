@@ -154,6 +154,10 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showIroh by remember { mutableStateOf(false) }
+    var showBackup by remember { mutableStateOf(false) }
+    var showRestore by remember { mutableStateOf(false) }
+    var syncContactId by remember { mutableStateOf<String?>(null) }
+    var pendingImport by remember { mutableStateOf(false) }
 
     fun notify(text: String) {
         scope.launch { snackbar.showSnackbar(text) }
@@ -245,6 +249,112 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 notify("${result.contact.displayName} is already a contact")
             }
             is AddContactResult.Invalid -> notify(result.reason)
+        }
+    }
+
+    fun importPhoneContacts() {
+        val saved = PhoneContacts.savedIdentities(context)
+        var added = 0
+        var known = 0
+        var invalid = 0
+        saved.forEach { entry ->
+            val key = runCatching {
+                android.util.Base64.decode(entry.publicKey, android.util.Base64.NO_WRAP)
+            }.getOrNull()
+            if (key == null || key.size != 32) {
+                invalid++
+                return@forEach
+            }
+            when (engine.importContact(entry.mithaqId, entry.displayName, key)) {
+                is AddContactResult.Added -> added++
+                is AddContactResult.AlreadyExists -> known++
+                is AddContactResult.Invalid -> invalid++
+            }
+            engine.linkPhoneContact(entry.mithaqId, entry.phoneContactId, entry.phoneName)
+        }
+        notify(
+            when {
+                saved.isEmpty() -> "No Mithaq identities found in your phone contacts"
+                added > 0 -> "Imported $added contact${if (added == 1) "" else "s"}"
+                known > 0 -> "All $known phonebook contacts are already here"
+                else -> "No valid identities found"
+            },
+        )
+        if (invalid > 0 && added == 0 && known == 0) {
+            notify("Some phone contacts have an invalid saved identity")
+        }
+    }
+
+    val pickPhoneContact = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickContact(),
+    ) { uri ->
+        val id = syncContactId
+        syncContactId = null
+        if (uri == null || id == null) return@rememberLauncherForActivityResult
+        val contact = state.contacts.firstOrNull { it.contactId == id }
+        val key = engine.contactPublicKeyBase64(id)
+        if (contact == null || key == null) {
+            notify("That contact is no longer available")
+            return@rememberLauncherForActivityResult
+        }
+        val link = PhoneContacts.selected(context, uri)
+        if (link == null) {
+            notify("Could not read that phone contact")
+            return@rememberLauncherForActivityResult
+        }
+        val saved = PhoneContacts.save(context, link, id, key, contact.displayName)
+        if (saved) {
+            engine.linkPhoneContact(id, link.contactId, link.displayName)
+            notify("Saved to ${link.displayName}")
+        } else {
+            notify("Could not update that phone contact")
+        }
+    }
+
+    val contactsPermissions = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        if (grants.values.any { !it }) {
+            pendingImport = false
+            syncContactId = null
+            notify("Contacts permission is needed to link or import phone contacts")
+            return@rememberLauncherForActivityResult
+        }
+        if (pendingImport) {
+            pendingImport = false
+            importPhoneContacts()
+        } else if (syncContactId != null) {
+            pickPhoneContact.launch(null)
+        }
+    }
+
+    fun startPhoneSync(contactId: String) {
+        syncContactId = contactId
+        pendingImport = false
+        val missing = listOf(
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.WRITE_CONTACTS,
+        ).filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            pickPhoneContact.launch(null)
+        } else {
+            contactsPermissions.launch(missing.toTypedArray())
+        }
+    }
+
+    fun startPhoneImport() {
+        pendingImport = true
+        syncContactId = null
+        val missing = listOf(Manifest.permission.READ_CONTACTS).filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            pendingImport = false
+            importPhoneContacts()
+        } else {
+            contactsPermissions.launch(missing.toTypedArray())
         }
     }
 
@@ -347,6 +457,9 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 onNotify = ::notify,
                 onOpenDiagnostics = { showDiagnostics = true },
                 onOpenIroh = { showIroh = true },
+                onOpenBackup = { showBackup = true },
+                onOpenRestore = { showRestore = true },
+                onImportPhoneContacts = { startPhoneImport() },
             )
         }
     }
@@ -411,6 +524,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                     notify("Request blocked")
                     selectedId = null
                 },
+                onSyncPhoneContact = { startPhoneSync(contact.contactId) },
             )
         }
     }
@@ -429,6 +543,22 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             state = state,
             engine = engine,
             onDismiss = { showIroh = false },
+            onNotify = ::notify,
+        )
+    }
+
+    if (showBackup) {
+        BackupIdentityScreen(
+            engine = engine,
+            onDismiss = { showBackup = false },
+            onNotify = ::notify,
+        )
+    }
+
+    if (showRestore) {
+        RestoreIdentityScreen(
+            engine = engine,
+            onDismiss = { showRestore = false },
             onNotify = ::notify,
         )
     }
@@ -666,6 +796,356 @@ private fun Avatar(name: String, size: Int = 44) {
 }
 
 @Composable
+private fun BackupIdentityScreen(
+    engine: MithaqEngine,
+    onDismiss: () -> Unit,
+    onNotify: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var protect by remember { mutableStateOf(false) }
+    var password by remember { mutableStateOf("") }
+    val ready = !protect || password.isNotBlank()
+    var code by remember { mutableStateOf("") }
+    LaunchedEffect(protect, password, ready) {
+        if (!ready) {
+            code = ""
+            return@LaunchedEffect
+        }
+        if (protect) delay(400)
+        code = runCatching { engine.exportIdentity(if (protect) password else "") }.getOrDefault("")
+    }
+    val saveFile = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val saved = runCatching {
+            context.contentResolver.openOutputStream(uri)?.use {
+                it.write(code.toByteArray(Charsets.UTF_8))
+            } != null
+        }.getOrDefault(false)
+        onNotify(if (saved) "Identity backup saved" else "Could not save the backup")
+    }
+
+    ScreenDialog(onDismiss = onDismiss) {
+        ScreenHeader("Back up identity", onDismiss)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            item {
+                Text(
+                    "Save this to keep the same identity after reinstalling or moving to a new device. " +
+                        "Restore it there and the people who saved you can still reach you — no need " +
+                        "to re-pair or share a new code.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                    ),
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text(
+                            "⚠",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            "This code is your private key. Anyone who gets it can impersonate " +
+                                "this device. Keep it secret — protect it with a password if " +
+                                "you'll store it anywhere shared.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                    }
+                }
+            }
+            item {
+                SettingsCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Protect with a password", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "Encrypts the code and file. You'll enter this password when restoring.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(checked = protect, onCheckedChange = { protect = it })
+                    }
+                    if (protect) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            singleLine = true,
+                            label = { Text("Password") },
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        )
+                    }
+                }
+            }
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color.White),
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        if (ready && code.isNotBlank()) {
+                            QrCodeImage(code, size = 240.dp)
+                        } else if (!ready) {
+                            Text(
+                                "Enter a password to generate the protected code.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color(0xFF444444),
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+            }
+            item {
+                Text(
+                    "Scan this on the new device, or copy the code below.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            item {
+                SettingsCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SelectionContainer(Modifier.weight(1f)) {
+                            Text(
+                                if (code.isBlank()) "—" else code,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(code))
+                                onNotify("Backup code copied")
+                            },
+                            enabled = code.isNotBlank(),
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_copy),
+                                contentDescription = "Copy backup code",
+                            )
+                        }
+                    }
+                }
+            }
+            item {
+                OutlinedButton(
+                    onClick = { saveFile.launch("mithaq-identity.mithaqkey") },
+                    enabled = code.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_download),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("Save to file")
+                }
+            }
+            item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun RestoreIdentityScreen(
+    engine: MithaqEngine,
+    onDismiss: () -> Unit,
+    onNotify: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var code by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var restored by remember { mutableStateOf(false) }
+    var showScanner by remember { mutableStateOf(false) }
+    val pickFile = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val text = runCatching {
+            context.contentResolver.openInputStream(uri)?.use {
+                it.readBytes().toString(Charsets.UTF_8)
+            }
+        }.getOrNull()
+        if (text.isNullOrBlank()) {
+            onNotify("Could not read that file")
+        } else {
+            code = text.trim()
+            error = null
+        }
+    }
+    val cameraPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) showScanner = true else onNotify("Camera permission is needed to scan QR codes")
+    }
+
+    fun restore() {
+        error = null
+        engine.restoreIdentity(code, password)
+            .onSuccess {
+                restored = true
+                onNotify("Identity restored")
+            }
+            .onFailure { error = it.message ?: "Could not restore that identity" }
+    }
+
+    ScreenDialog(onDismiss = onDismiss) {
+        ScreenHeader("Restore identity", onDismiss)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item {
+                Text(
+                    "Paste a backup code, scan its QR, or pick a saved .mithaqkey file to " +
+                        "restore a previous identity on this device.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            item {
+                OutlinedTextField(
+                    value = code,
+                    onValueChange = {
+                        code = it
+                        error = null
+                    },
+                    minLines = 3,
+                    maxLines = 7,
+                    label = { Text("Backup code") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            if (ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.CAMERA,
+                                ) == PackageManager.PERMISSION_GRANTED
+                            ) {
+                                showScanner = true
+                            } else {
+                                cameraPermission.launch(Manifest.permission.CAMERA)
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_qr_code),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Scan QR")
+                    }
+                    OutlinedButton(
+                        onClick = { pickFile.launch(arrayOf("text/plain", "application/octet-stream", "*/*")) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_folder),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Pick file")
+                    }
+                }
+            }
+            item {
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = {
+                        password = it
+                        error = null
+                    },
+                    singleLine = true,
+                    label = { Text("Password (if the backup is protected)") },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            error?.let {
+                item {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            }
+            item {
+                Button(
+                    onClick = { restore() },
+                    enabled = code.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Restore identity") }
+            }
+            item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+
+    if (showScanner) {
+        QrScannerDialog(
+            onResult = {
+                code = it.trim()
+                showScanner = false
+                error = null
+            },
+            onDismiss = { showScanner = false },
+        )
+    }
+
+    if (restored) {
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("Identity restored") },
+            text = {
+                Text(
+                    "Mithaq will restart to use the restored identity. Your contacts and " +
+                        "settings stay on this device.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                }) { Text("Restart Mithaq") }
+            },
+        )
+    }
+}
+
+@Composable
 private fun QrShareScreen(
     state: EngineSnapshot,
     engine: MithaqEngine,
@@ -674,14 +1154,13 @@ private fun QrShareScreen(
 ) {
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
-    var pairing by remember { mutableStateOf<MithaqEngine.PairingOffer?>(null) }
+    var pairing by remember { mutableStateOf(engine.currentPairingCode()) }
     var pairingError by remember { mutableStateOf<String?>(null) }
     var creating by remember { mutableStateOf(false) }
-    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     val canPair = state.options.rendezvous && state.options.iroh
     val invite = engine.inviteCode()
     val shortKey = state.contactId.let {
-        if (it.length > 12) it.take(4) + "…" + it.takeLast(4) else it
+        if (it.length > 12) it.take(4) + "..." + it.takeLast(4) else it
     }
 
     fun copy(text: String, message: String) {
@@ -689,34 +1168,55 @@ private fun QrShareScreen(
         onNotify(message)
     }
 
-    fun createCode() {
+    fun createCode(force: Boolean = false) {
         if (!canPair || creating) return
         creating = true
         pairingError = null
         scope.launch {
-            engine.createPairingCode()
+            engine.createPairingCode(force)
                 .onSuccess { pairing = it }
-                .onFailure { pairingError = it.message ?: "Could not create a pairing code" }
+                .onFailure {
+                    val message = it.message.orEmpty()
+                    pairingError = when {
+                        message.contains("resolve host", ignoreCase = true) ||
+                            message.contains("failed to connect", ignoreCase = true) ->
+                            "Could not reach the rendezvous server. Check your connection and try again."
+                        message.isBlank() -> "Could not create a pairing code"
+                        else -> message
+                    }
+                }
             creating = false
         }
     }
 
-    LaunchedEffect(canPair) {
+    LaunchedEffect(canPair, pairing) {
         if (canPair && pairing == null) createCode()
     }
 
-    LaunchedEffect(pairing) {
-        while (pairing != null) {
-            nowMs = System.currentTimeMillis()
-            delay(1_000)
-        }
+    LaunchedEffect(pairing?.code) {
+        val expires = pairing?.expiresAt?.let {
+            runCatching { Instant.parse(it).toEpochMilli() }.getOrNull()
+        } ?: return@LaunchedEffect
+        delay((expires - System.currentTimeMillis()).coerceAtLeast(0L) + 250L)
+        pairing = null
     }
 
     val expiryMs = pairing?.expiresAt?.let {
         runCatching { Instant.parse(it).toEpochMilli() }.getOrNull()
     }
-    val remaining = ((expiryMs ?: nowMs) - nowMs).coerceAtLeast(0)
-    val fraction = (remaining / 360_000f).coerceIn(0f, 1f)
+    val progress = remember { androidx.compose.animation.core.Animatable(0f) }
+    LaunchedEffect(pairing?.code, expiryMs) {
+        if (expiryMs == null) return@LaunchedEffect
+        val remaining = (expiryMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        progress.snapTo((remaining / 360_000f).coerceIn(0f, 1f))
+        progress.animateTo(
+            targetValue = 0f,
+            animationSpec = androidx.compose.animation.core.tween(
+                durationMillis = remaining.toInt(),
+                easing = androidx.compose.animation.core.LinearEasing,
+            ),
+        )
+    }
     val localAddresses = engine.localAddresses()
 
     ScreenDialog(onDismiss = onDismiss) {
@@ -735,26 +1235,27 @@ private fun QrShareScreen(
                             fontWeight = FontWeight.Bold,
                         )
                         Spacer(Modifier.height(10.dp))
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                            ) {
                                 Text(
                                     shortKey,
                                     style = MaterialTheme.typography.titleMedium,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(start = 14.dp, top = 8.dp, bottom = 8.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 )
-                                IconButton(onClick = { copy(state.contactId, "Invite key copied") }) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_copy),
-                                        contentDescription = "Copy invite key",
-                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    )
-                                }
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            IconButton(onClick = { copy(state.contactId, "Invite key copied") }) {
+                                Icon(
+                                    painterResource(R.drawable.ic_copy),
+                                    contentDescription = "Copy invite key",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
                         Spacer(Modifier.height(10.dp))
@@ -786,7 +1287,7 @@ private fun QrShareScreen(
                             pairing != null -> {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        pairing!!.code.chunked(3).joinToString("  "),
+                                        pairing!!.code.chunked(3).joinToString(" "),
                                         style = MaterialTheme.typography.displaySmall,
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.Bold,
@@ -800,7 +1301,7 @@ private fun QrShareScreen(
                                         )
                                     }
                                     OutlinedButton(
-                                        onClick = { createCode() },
+                                        onClick = { createCode(force = true) },
                                         enabled = !creating,
                                         shape = CircleShape,
                                         contentPadding = PaddingValues(10.dp),
@@ -817,7 +1318,7 @@ private fun QrShareScreen(
                                         .background(MaterialTheme.colorScheme.outlineVariant, CircleShape),
                                 ) {
                                     Box(
-                                        Modifier.fillMaxWidth(fraction).height(6.dp)
+                                        Modifier.fillMaxWidth(progress.value).height(6.dp)
                                             .background(ActivePathGreen, CircleShape),
                                     )
                                 }
@@ -1295,6 +1796,9 @@ private fun SettingsScreen(
     onNotify: (String) -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenIroh: () -> Unit,
+    onOpenBackup: () -> Unit,
+    onOpenRestore: () -> Unit,
+    onImportPhoneContacts: () -> Unit,
 ) {
     var ip by remember { mutableStateOf(engine.localAddress()) }
 
@@ -1383,11 +1887,27 @@ private fun SettingsScreen(
                     onEnabled = { engine.setConnectionOptions(state.options.copy(bluetooth = it)) },
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                AutomationToggle(
+                    title = "Turn on automatically",
+                    subtitle = "When a nearby path needs it",
+                    checked = state.options.autoBluetooth,
+                    enabled = state.options.bluetooth,
+                    onChange = { engine.setConnectionOptions(state.options.copy(autoBluetooth = it)) },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
                     title = "Wi-Fi",
                     subtitle = "Same network and direct Wi-Fi",
                     enabled = state.options.wifi,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(wifi = it)) },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                AutomationToggle(
+                    title = "Turn on automatically",
+                    subtitle = "When a local or direct path needs it",
+                    checked = state.options.autoWifi,
+                    enabled = state.options.wifi,
+                    onChange = { engine.setConnectionOptions(state.options.copy(autoWifi = it)) },
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
@@ -1426,22 +1946,29 @@ private fun SettingsScreen(
         }
 
         item {
-            SectionLabel("Automation")
+            SectionLabel("Identity")
             SettingsCard {
-                AutomationToggle(
-                    title = "Turn on Bluetooth automatically",
-                    subtitle = "When a nearby path needs it",
-                    checked = state.options.autoBluetooth,
-                    enabled = state.options.bluetooth,
-                    onChange = { engine.setConnectionOptions(state.options.copy(autoBluetooth = it)) },
+                SettingsLinkRow(
+                    title = "Back up identity",
+                    subtitle = "Save a code or QR to keep this identity on a new device.",
+                    onClick = onOpenBackup,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                AutomationToggle(
-                    title = "Turn on Wi-Fi automatically",
-                    subtitle = "When a local or direct path needs it",
-                    checked = state.options.autoWifi,
-                    enabled = state.options.wifi,
-                    onChange = { engine.setConnectionOptions(state.options.copy(autoWifi = it)) },
+                SettingsLinkRow(
+                    title = "Restore identity",
+                    subtitle = "Paste, scan or pick a saved backup code.",
+                    onClick = onOpenRestore,
+                )
+            }
+        }
+
+        item {
+            SectionLabel("Phonebook")
+            SettingsCard {
+                SettingsLinkRow(
+                    title = "Import contacts from the phonebook",
+                    subtitle = "Find contacts that already have a Mithaq identity saved.",
+                    onClick = onImportPhoneContacts,
                 )
             }
         }
@@ -1903,6 +2430,26 @@ private fun SettingsCard(content: @Composable () -> Unit) {
     }
 }
 
+@Composable
+private fun SettingsLinkRow(title: String, subtitle: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Text("›", style = MaterialTheme.typography.titleLarge)
+    }
+}
+
 private val ActivePathGreen = Color(0xFF2E7D32)
 private val StandbyPathAmber = Color(0xFFB26A00)
 
@@ -2082,6 +2629,7 @@ private fun ContactDialog(
     onNotify: (String) -> Unit,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
+    onSyncPhoneContact: () -> Unit,
 ) {
     var confirmRemove by remember { mutableStateOf(false) }
     var editingName by remember { mutableStateOf(false) }
@@ -2123,13 +2671,19 @@ private fun ContactDialog(
                         ) {
                             Avatar(contact.displayName, size = 84)
                             Spacer(Modifier.height(12.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.fillMaxWidth()) {
                                 Text(
                                     contact.displayName,
                                     style = MaterialTheme.typography.headlineSmall,
                                     textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .padding(horizontal = 48.dp),
                                 )
-                                IconButton(onClick = { editingName = true }) {
+                                IconButton(
+                                    onClick = { editingName = true },
+                                    modifier = Modifier.align(Alignment.CenterEnd),
+                                ) {
                                     Icon(
                                         painterResource(R.drawable.ic_edit),
                                         contentDescription = "Rename contact",
@@ -2272,6 +2826,37 @@ private fun ContactDialog(
                                             Text(appLabel(appId), style = MaterialTheme.typography.bodyLarge)
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        SectionLabel("Phone contact")
+                        SettingsCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        contact.phoneContactName.ifBlank { "Not linked" },
+                                        style = MaterialTheme.typography.bodyLarge,
+                                    )
+                                    Text(
+                                        if (contact.phoneContactName.isBlank()) {
+                                            "Save this identity to one of your phone contacts."
+                                        } else {
+                                            "This Mithaq identity is saved in that contact."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                OutlinedButton(onClick = onSyncPhoneContact) {
+                                    Text(
+                                        if (contact.phoneContactName.isBlank()) "Sync" else "Change",
+                                    )
                                 }
                             }
                         }
