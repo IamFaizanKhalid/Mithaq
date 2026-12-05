@@ -47,6 +47,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -839,6 +841,7 @@ private fun IrohSettingsScreen(
 ) {
     var revision by remember { mutableStateOf(0) }
     var newServer by remember { mutableStateOf("") }
+    var serverMenu by remember { mutableStateOf(false) }
     val servers = remember(revision) { engine.servers() }
     val selected = remember(revision) { engine.selectedServer() }
 
@@ -895,37 +898,81 @@ private fun IrohSettingsScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 Spacer(Modifier.height(8.dp))
-                                servers.forEach { url ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth()
-                                            .clickable {
-                                                engine.selectServer(url)
-                                                revision++
-                                            }
-                                            .padding(vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
+                                Text(
+                                    "Server",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Box {
+                                    OutlinedButton(
+                                        onClick = { serverMenu = true },
+                                        modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        RadioButton(
-                                            selected = url == selected,
-                                            onClick = {
-                                                engine.selectServer(url)
-                                                revision++
-                                            },
+                                        Text(
+                                            selected?.substringAfter("://") ?: "Not selected",
+                                            modifier = Modifier.weight(1f),
+                                            textAlign = TextAlign.Start,
                                         )
-                                        Column(Modifier.weight(1f)) {
+                                        Text("▾")
+                                    }
+                                    DropdownMenu(
+                                        expanded = serverMenu,
+                                        onDismissRequest = { serverMenu = false },
+                                        modifier = Modifier.fillMaxWidth(0.9f),
+                                    ) {
+                                        servers.forEach { url ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Text(
+                                                            url.substringAfter("://"),
+                                                            style = MaterialTheme.typography.bodyMedium,
+                                                        )
+                                                        if (engine.isDefaultServer(url)) {
+                                                            Text(
+                                                                "Default",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            )
+                                                        }
+                                                    }
+                                                },
+                                                trailingIcon = {
+                                                    if (url == selected) {
+                                                        Text(
+                                                            "✓",
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                        )
+                                                    }
+                                                },
+                                                onClick = {
+                                                    engine.selectServer(url)
+                                                    serverMenu = false
+                                                    revision++
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                                val removable = servers.filterNot { engine.isDefaultServer(it) }
+                                if (removable.isNotEmpty()) {
+                                    Spacer(Modifier.height(12.dp))
+                                    Text(
+                                        "Saved servers",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    removable.forEach { url ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
                                             Text(
                                                 url.substringAfter("://"),
                                                 style = MaterialTheme.typography.bodyMedium,
+                                                modifier = Modifier.weight(1f),
                                             )
-                                            if (engine.isDefaultServer(url)) {
-                                                Text(
-                                                    "Default",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                        }
-                                        if (!engine.isDefaultServer(url)) {
                                             TextButton(onClick = {
                                                 if (engine.removeServer(url)) {
                                                     revision++
