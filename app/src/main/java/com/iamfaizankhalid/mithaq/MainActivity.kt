@@ -100,6 +100,9 @@ import com.iamfaizankhalid.mithaq.ui.QrScannerDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 
@@ -147,6 +150,8 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var selectedId by remember { mutableStateOf<String?>(null) }
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var showIroh by remember { mutableStateOf(false) }
+    var showRelay by remember { mutableStateOf(false) }
 
     fun notify(text: String) {
         scope.launch { snackbar.showSnackbar(text) }
@@ -333,12 +338,10 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 engine = engine,
                 modifier = Modifier.fillMaxSize().padding(padding),
                 onChangeName = { showName = true },
-                onShowQr = {
-                    qrBaseline = state.sessions.toSet()
-                    showQr = true
-                },
                 onNotify = ::notify,
                 onOpenDiagnostics = { showDiagnostics = true },
+                onOpenIroh = { showIroh = true },
+                onOpenRelay = { showRelay = true },
             )
         }
     }
@@ -408,21 +411,28 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     }
 
     if (showQr) {
-        AlertDialog(
-            onDismissRequest = { showQr = false },
-            title = { Text("Your QR code") },
-            text = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    QrCodeImage(engine.inviteCode())
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "Ask the other device to scan this. The connection opens automatically.",
-                        style = MaterialTheme.typography.bodySmall,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-            },
-            confirmButton = { TextButton(onClick = { showQr = false }) { Text("Close") } },
+        QrShareScreen(
+            state = state,
+            engine = engine,
+            onDismiss = { showQr = false },
+            onNotify = ::notify,
+        )
+    }
+
+    if (showIroh) {
+        IrohSettingsScreen(
+            state = state,
+            engine = engine,
+            onDismiss = { showIroh = false },
+            onNotify = ::notify,
+        )
+    }
+
+    if (showRelay) {
+        RelaySettingsScreen(
+            state = state,
+            engine = engine,
+            onDismiss = { showRelay = false },
         )
     }
 
@@ -659,6 +669,379 @@ private fun Avatar(name: String, size: Int = 44) {
 }
 
 @Composable
+private fun QrShareScreen(
+    state: EngineSnapshot,
+    engine: MithaqEngine,
+    onDismiss: () -> Unit,
+    onNotify: (String) -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    var pairing by remember { mutableStateOf<MithaqEngine.PairingOffer?>(null) }
+    var pairingError by remember { mutableStateOf<String?>(null) }
+    var creating by remember { mutableStateOf(false) }
+    val canPair = state.options.rendezvous && state.options.iroh
+
+    fun createCode() {
+        if (!canPair || creating) return
+        creating = true
+        pairingError = null
+        scope.launch {
+            engine.createPairingCode()
+                .onSuccess { pairing = it }
+                .onFailure { pairingError = it.message ?: "Could not create a pairing code" }
+            creating = false
+        }
+    }
+
+    LaunchedEffect(canPair) {
+        if (canPair && pairing == null) createCode()
+    }
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Back") }
+                    Text(
+                        "Share",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item {
+                        SettingsCard {
+                            Column(
+                                Modifier.fillMaxWidth().padding(16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Avatar(state.displayName, size = 52)
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    state.displayName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    "This device",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(14.dp))
+                                QrCodeImage(engine.inviteCode())
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    "Scan to add this device. The connection opens automatically.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    textAlign = TextAlign.Center,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                OutlinedButton(onClick = {
+                                    clipboard.setText(AnnotatedString(engine.inviteCode()))
+                                    onNotify("Invite code copied")
+                                }) { Text("Copy invite code") }
+                            }
+                        }
+                    }
+                    item {
+                        SectionLabel("One-time pairing code")
+                        SettingsCard {
+                            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                                when {
+                                    !canPair -> Text(
+                                        "Pairing codes are disabled. Enable Iroh and Rendezvous in Settings → Transports.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    creating -> Text(
+                                        "Creating code…",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                    )
+                                    pairing != null -> {
+                                        Text(
+                                            pairing!!.code.chunked(3).joinToString(" "),
+                                            style = MaterialTheme.typography.headlineLarge,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        if (pairing!!.expiresAt.isNotBlank()) {
+                                            Text(
+                                                "Expires at ${expiryLabel(pairing!!.expiresAt)}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    else -> Text(
+                                        pairingError ?: "No pairing code",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            pairing?.let {
+                                                clipboard.setText(AnnotatedString(it.code))
+                                                onNotify("Pairing code copied")
+                                            }
+                                        },
+                                        enabled = pairing != null,
+                                    ) { Text("Copy code") }
+                                    OutlinedButton(
+                                        onClick = { createCode() },
+                                        enabled = canPair && !creating,
+                                    ) { Text("New code") }
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    "Only used to exchange addresses. Messages never pass through the pairing server.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        SectionLabel("Device")
+                        SettingsCard {
+                            InfoRow("Contact ID", state.contactId.take(16) + "…")
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            InfoRow("Local address", engine.localAddress())
+                        }
+                    }
+                    item { Spacer(Modifier.height(24.dp)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IrohSettingsScreen(
+    state: EngineSnapshot,
+    engine: MithaqEngine,
+    onDismiss: () -> Unit,
+    onNotify: (String) -> Unit,
+) {
+    var revision by remember { mutableStateOf(0) }
+    var newServer by remember { mutableStateOf("") }
+    val servers = remember(revision) { engine.servers() }
+    val selected = remember(revision) { engine.selectedServer() }
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Back") }
+                    Text(
+                        "Iroh",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item {
+                        SettingsCard {
+                            TransportToggle(
+                                title = "Iroh",
+                                subtitle = "Direct connection across networks",
+                                enabled = state.options.iroh,
+                                auto = false,
+                                onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
+                                onAuto = {},
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            TransportToggle(
+                                title = "Rendezvous",
+                                subtitle = "Exchange one-time pairing codes",
+                                enabled = state.options.rendezvous,
+                                auto = false,
+                                onEnabled = { engine.setConnectionOptions(state.options.copy(rendezvous = it)) },
+                                onAuto = {},
+                            )
+                        }
+                    }
+                    item {
+                        SectionLabel("Discovery server")
+                        SettingsCard {
+                            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                                Text(
+                                    "Used only to exchange one-time pairing codes. Messages never pass through this server.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                servers.forEach { url ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth()
+                                            .clickable {
+                                                engine.selectServer(url)
+                                                revision++
+                                            }
+                                            .padding(vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        RadioButton(
+                                            selected = url == selected,
+                                            onClick = {
+                                                engine.selectServer(url)
+                                                revision++
+                                            },
+                                        )
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                url.substringAfter("://"),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                            )
+                                            if (engine.isDefaultServer(url)) {
+                                                Text(
+                                                    "Default",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                        if (!engine.isDefaultServer(url)) {
+                                            TextButton(onClick = {
+                                                if (engine.removeServer(url)) {
+                                                    revision++
+                                                    onNotify("Server removed")
+                                                }
+                                            }) { Text("Remove") }
+                                        }
+                                    }
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedTextField(
+                                    value = newServer,
+                                    onValueChange = { newServer = it },
+                                    label = { Text("Add discovery server") },
+                                    placeholder = { Text("https://example.com") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Button(onClick = {
+                                    val value = newServer.trim()
+                                    if (engine.addServer(value)) {
+                                        engine.selectServer(value)
+                                        newServer = ""
+                                        revision++
+                                        onNotify("Server saved")
+                                    } else {
+                                        onNotify("Enter a full http:// or https:// address")
+                                    }
+                                }) { Text("Save") }
+                            }
+                        }
+                    }
+                    item {
+                        SectionLabel("Relay")
+                        SettingsCard {
+                            TransportToggle(
+                                title = "Relay",
+                                subtitle = "Last resort when a direct path fails",
+                                enabled = state.options.relay,
+                                auto = false,
+                                onEnabled = { engine.setConnectionOptions(state.options.copy(relay = it)) },
+                                onAuto = {},
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            InfoRow("Relay provider", "iroh n0")
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            LongInfoRow("Relay server", engine.relayServer() ?: "Chosen automatically")
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Text(
+                                "Relay servers are selected automatically by iroh (n0). Custom relay servers are not configurable in this build.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    }
+                    item { Spacer(Modifier.height(24.dp)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RelaySettingsScreen(
+    state: EngineSnapshot,
+    engine: MithaqEngine,
+    onDismiss: () -> Unit,
+) {
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Back") }
+                    Text(
+                        "Relay",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    SettingsCard {
+                        TransportToggle(
+                            title = "Relay",
+                            subtitle = "Last resort when a direct path fails",
+                            enabled = state.options.relay,
+                            auto = false,
+                            onEnabled = { engine.setConnectionOptions(state.options.copy(relay = it)) },
+                            onAuto = {},
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        InfoRow("Relay provider", "iroh n0")
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        LongInfoRow("Relay server", engine.relayServer() ?: "Chosen automatically")
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Text(
+                            "Relayed traffic is encrypted end to end, but it is less private than a direct path. Relay servers are provided automatically by iroh (n0); custom relay configuration is not available in this build.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
     var checks by remember { mutableStateOf<List<DiagCheck>>(emptyList()) }
     var running by remember { mutableStateOf(true) }
@@ -779,13 +1162,12 @@ private fun SettingsScreen(
     engine: MithaqEngine,
     modifier: Modifier,
     onChangeName: () -> Unit,
-    onShowQr: () -> Unit,
     onNotify: (String) -> Unit,
     onOpenDiagnostics: () -> Unit,
+    onOpenIroh: () -> Unit,
+    onOpenRelay: () -> Unit,
 ) {
-    val clipboard = LocalClipboardManager.current
     var ip by remember { mutableStateOf(engine.localAddress()) }
-    var newServer by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -902,6 +1284,7 @@ private fun SettingsScreen(
                     auto = false,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
                     onAuto = {},
+                    onOpen = onOpenIroh,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
@@ -911,6 +1294,7 @@ private fun SettingsScreen(
                     auto = false,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(relay = it)) },
                     onAuto = {},
+                    onOpen = onOpenRelay,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
@@ -928,96 +1312,6 @@ private fun SettingsScreen(
                         )
                     }
                     Text("›", style = MaterialTheme.typography.titleLarge)
-                }
-            }
-        }
-
-        item {
-            SectionLabel("Connection servers")
-            SettingsCard {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Text(
-                        "Only used to exchange one-time pairing codes. Messages never pass through this server.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    engine.servers().forEach { url ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { engine.selectServer(url) }
-                                .padding(vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            RadioButton(
-                                selected = url == engine.selectedServer(),
-                                onClick = { engine.selectServer(url) },
-                            )
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    url.substringAfter("://"),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                )
-                                if (engine.isDefaultServer(url)) {
-                                    Text(
-                                        "Default",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                            if (!engine.isDefaultServer(url)) {
-                                TextButton(onClick = {
-                                    if (engine.removeServer(url)) onNotify("Server removed")
-                                }) { Text("Remove") }
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = newServer,
-                        onValueChange = { newServer = it },
-                        label = { Text("Add server address") },
-                        placeholder = { Text("https://example.com") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = {
-                            val value = newServer.trim()
-                            if (engine.addServer(value)) {
-                                engine.selectServer(value)
-                                newServer = ""
-                                onNotify("Server saved")
-                            } else {
-                                onNotify("Enter a full http:// or https:// address")
-                            }
-                        }) { Text("Save") }
-                    }
-                }
-            }
-        }
-
-        item {
-            SectionLabel("Share")
-            SettingsCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = onShowQr,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("My QR code") }
-                    OutlinedButton(
-                        onClick = {
-                            clipboard.setText(AnnotatedString(engine.inviteCode()))
-                            onNotify("Invite code copied")
-                        },
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Copy invite") }
                 }
             }
         }
@@ -1324,6 +1618,12 @@ private fun formatBytes(bytes: Long): String {
     return String.format(Locale.getDefault(), "%.1f %s", value, units[unit])
 }
 
+private fun expiryLabel(expiresAt: String): String = runCatching {
+    DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault())
+        .withZone(ZoneId.systemDefault())
+        .format(Instant.parse(expiresAt))
+}.getOrDefault(expiresAt)
+
 private fun formatDuration(ms: Long): String {
     val seconds = ms / 1000
     return when {
@@ -1381,8 +1681,13 @@ private fun TransportToggle(
     auto: Boolean,
     onEnabled: (Boolean) -> Unit,
     onAuto: (Boolean) -> Unit,
+    onOpen: (() -> Unit)? = null,
 ) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+    Column(
+        Modifier.fillMaxWidth()
+            .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.bodyLarge)
@@ -1391,6 +1696,9 @@ private fun TransportToggle(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            if (onOpen != null) {
+                Text("›", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(end = 6.dp))
             }
             Switch(checked = enabled, onCheckedChange = onEnabled)
         }
@@ -1476,6 +1784,25 @@ private fun PathRow(path: PathView) {
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun LongInfoRow(label: String, value: String) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.padding(top = 4.dp),
+        )
     }
 }
 

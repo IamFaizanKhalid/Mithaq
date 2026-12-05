@@ -332,15 +332,20 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
     }
 
     /** Adds a contact only if the key matches its claimed ContactID. */
-    fun addFromInvite(invite: InviteCode.Parsed): AddContactResult =
-        add(
+    fun addFromInvite(invite: InviteCode.Parsed): AddContactResult {
+        val result = add(
             invite.contactId,
             invite.displayName,
             invite.publicKey,
-            null,
+            invite.endpoints.firstOrNull(),
             approved = false,
             pendingOutgoing = true,
         )
+        if (result is AddContactResult.Added || result is AddContactResult.AlreadyExists) {
+            invite.irohTicket?.let { setIroh(invite.contactId, it) }
+        }
+        return result
+    }
 
     /**
      * Adds (or updates) a contact whose key was learned from a nearby discovery
@@ -418,14 +423,30 @@ object InviteCode {
         val contactId: String,
         val displayName: String,
         val publicKey: ByteArray,
+        val endpoints: List<Endpoint> = emptyList(),
+        val irohTicket: String? = null,
     )
 
-    fun create(contactId: String, displayName: String, publicKey: ByteArray): String {
+    fun create(
+        contactId: String,
+        displayName: String,
+        publicKey: ByteArray,
+        endpoints: List<Endpoint> = emptyList(),
+        irohTicket: String? = null,
+    ): String {
         val json = JSONObject()
             .put("v", 1)
             .put("id", contactId)
             .put("name", displayName)
             .put("key", Base64.encodeToString(publicKey, Base64.NO_WRAP))
+        if (endpoints.isNotEmpty()) {
+            json.put("ep", JSONArray().apply {
+                endpoints.forEach { endpoint ->
+                    put(JSONObject().put("h", endpoint.host).put("p", endpoint.port))
+                }
+            })
+        }
+        if (!irohTicket.isNullOrBlank()) json.put("iroh", irohTicket)
         return PREFIX + Base64.encodeToString(
             json.toString().toByteArray(Charsets.UTF_8),
             Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
@@ -445,10 +466,21 @@ object InviteCode {
         require(ContactId.isWellFormed(contactId)) { "invalid contact id" }
         val publicKey = Base64.decode(json.getString("key"), Base64.NO_WRAP)
         require(publicKey.size == 32) { "invalid public key" }
+        val endpoints = runCatching {
+            val array = json.optJSONArray("ep") ?: JSONArray()
+            (0 until array.length()).mapNotNull { index ->
+                val item = array.optJSONObject(index) ?: return@mapNotNull null
+                val host = item.optString("h").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val port = item.optInt("p", 0)
+                if (port in 1..65535) Endpoint(host, port) else null
+            }
+        }.getOrDefault(emptyList())
         return Parsed(
             contactId = contactId,
             displayName = json.optString("name", ""),
             publicKey = publicKey,
+            endpoints = endpoints,
+            irohTicket = json.optString("iroh").takeIf { it.isNotEmpty() },
         )
     }
 }

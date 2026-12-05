@@ -8,6 +8,7 @@ import android.util.Base64
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.core.contacts.Contact
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.contacts.ProfileStore
 import com.iamfaizankhalid.mithaq.core.contacts.RequestNotifier
@@ -528,16 +529,34 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     /** This device's current Wi-Fi IPv4 address, if connected. */
     fun localAddress(): String = localIpv4() ?: "Not on Wi-Fi"
 
+    /** Relay selected automatically by iroh, or null while iroh is not running. */
+    fun relayServer(): String? {
+        val ticket = runCatching { iroh.ticket() }.getOrNull() ?: return null
+        val relay = runCatching { JSONObject(ticket).optString("relay") }.getOrNull().orEmpty()
+        return relay.takeIf { it.isNotBlank() }
+            ?.removePrefix("https://")
+            ?.removePrefix("http://")
+            ?.trimEnd('/')
+            ?.trimEnd('.')
+    }
+
     fun setDisplayName(value: String) {
         profile.displayName = value
         refresh()
     }
 
-    fun inviteCode(): String = InviteCode.create(
-        contactId = identity.contactId,
-        displayName = displayName(),
-        publicKey = identity.publicKey,
-    )
+    fun inviteCode(): String {
+        val endpoints = buildList {
+            val host = localIpv4()
+            if (host != null && transport.port > 0) add(Endpoint(host, transport.port))
+        }
+        return InviteCode.create(
+            contactId = identity.contactId,
+            displayName = displayName(),
+            publicKey = identity.publicKey,
+            endpoints = endpoints,
+        )
+    }
 
     fun addContact(code: String): AddContactResult {
         val parsed = runCatching { InviteCode.parse(code) }
