@@ -72,12 +72,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.iamfaizankhalid.mithaq.core.AppConnectionView
@@ -153,7 +155,6 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showIroh by remember { mutableStateOf(false) }
-    var showRelay by remember { mutableStateOf(false) }
 
     fun notify(text: String) {
         scope.launch { snackbar.showSnackbar(text) }
@@ -343,7 +344,6 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 onNotify = ::notify,
                 onOpenDiagnostics = { showDiagnostics = true },
                 onOpenIroh = { showIroh = true },
-                onOpenRelay = { showRelay = true },
             )
         }
     }
@@ -427,14 +427,6 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             engine = engine,
             onDismiss = { showIroh = false },
             onNotify = ::notify,
-        )
-    }
-
-    if (showRelay) {
-        RelaySettingsScreen(
-            state = state,
-            engine = engine,
-            onDismiss = { showRelay = false },
         )
     }
 
@@ -841,249 +833,240 @@ private fun IrohSettingsScreen(
 ) {
     var revision by remember { mutableStateOf(0) }
     var newServer by remember { mutableStateOf("") }
+    var newRelay by remember { mutableStateOf("") }
     var serverMenu by remember { mutableStateOf(false) }
     val servers = remember(revision) { engine.servers() }
     val selected = remember(revision) { engine.selectedServer() }
+    val relayServers = remember(revision) { engine.relayServers() }
 
-    androidx.compose.ui.window.Dialog(
-        onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextButton(onClick = onDismiss) { Text("Back") }
-                    Text(
-                        "Iroh",
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.weight(1f),
+    ScreenDialog(onDismiss = onDismiss) {
+        ScreenHeader("Iroh", onDismiss)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                SettingsCard {
+                    TransportToggle(
+                        title = "Iroh",
+                        subtitle = "Direct connection across networks",
+                        enabled = state.options.iroh,
+                        onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    TransportToggle(
+                        title = "Rendezvous",
+                        subtitle = "Exchange one-time pairing codes",
+                        enabled = state.options.rendezvous,
+                        onEnabled = { engine.setConnectionOptions(state.options.copy(rendezvous = it)) },
                     )
                 }
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    item {
-                        SettingsCard {
-                            TransportToggle(
-                                title = "Iroh",
-                                subtitle = "Direct connection across networks",
-                                enabled = state.options.iroh,
-                                auto = false,
-                                onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
-                                onAuto = {},
+            }
+            item {
+                SectionLabel("Discovery server")
+                SettingsCard {
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text(
+                            "Used only to exchange one-time pairing codes. Messages never pass through this server.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Box {
+                            OutlinedButton(
+                                onClick = { serverMenu = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    selected?.substringAfter("://") ?: "Not selected",
+                                    modifier = Modifier.weight(1f),
+                                    textAlign = TextAlign.Start,
+                                )
+                                Text("▾")
+                            }
+                            DropdownMenu(
+                                expanded = serverMenu,
+                                onDismissRequest = { serverMenu = false },
+                                modifier = Modifier.fillMaxWidth(0.9f),
+                            ) {
+                                servers.forEach { url ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    url.substringAfter("://"),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                )
+                                                if (engine.isDefaultServer(url)) {
+                                                    Text(
+                                                        "Default",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        trailingIcon = {
+                                            if (url == selected) {
+                                                Text("✓", color = MaterialTheme.colorScheme.primary)
+                                            }
+                                        },
+                                        onClick = {
+                                            engine.selectServer(url)
+                                            serverMenu = false
+                                            revision++
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        val removable = servers.filterNot { engine.isDefaultServer(it) }
+                        if (removable.isNotEmpty()) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "Saved servers",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            TransportToggle(
-                                title = "Rendezvous",
-                                subtitle = "Exchange one-time pairing codes",
-                                enabled = state.options.rendezvous,
-                                auto = false,
-                                onEnabled = { engine.setConnectionOptions(state.options.copy(rendezvous = it)) },
-                                onAuto = {},
+                            removable.forEach { url ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        url.substringAfter("://"),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(onClick = {
+                                        if (engine.removeServer(url)) {
+                                            revision++
+                                            onNotify("Server removed")
+                                        }
+                                    }) {
+                                        Icon(
+                                            painterResource(R.drawable.ic_delete),
+                                            contentDescription = "Remove server",
+                                            tint = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = newServer,
+                            onValueChange = { newServer = it },
+                            label = { Text("Add discovery server") },
+                            placeholder = { Text("https://example.com") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = {
+                            val value = newServer.trim()
+                            if (engine.addServer(value)) {
+                                engine.selectServer(value)
+                                newServer = ""
+                                revision++
+                                onNotify("Server saved")
+                            } else {
+                                onNotify("Enter a full http:// or https:// address")
+                            }
+                        }) { Text("Add server") }
+                    }
+                }
+            }
+            item {
+                SectionLabel("Relay")
+                SettingsCard {
+                    TransportToggle(
+                        title = "Relay",
+                        subtitle = "Last resort when a direct path fails",
+                        enabled = state.options.relay,
+                        onEnabled = { engine.setConnectionOptions(state.options.copy(relay = it)) },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    LongInfoRow("Active relay", engine.relayServer() ?: "None")
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Text(
+                        "n0 relays are included by default. Custom relays are added alongside them.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_device_hub),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text("n0 relays", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "Built in, automatic",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
-                    item {
-                        SectionLabel("Discovery server")
-                        SettingsCard {
-                            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                                Text(
-                                    "Used only to exchange one-time pairing codes. Messages never pass through this server.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    "Server",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Box {
-                                    OutlinedButton(
-                                        onClick = { serverMenu = true },
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Text(
-                                            selected?.substringAfter("://") ?: "Not selected",
-                                            modifier = Modifier.weight(1f),
-                                            textAlign = TextAlign.Start,
-                                        )
-                                        Text("▾")
-                                    }
-                                    DropdownMenu(
-                                        expanded = serverMenu,
-                                        onDismissRequest = { serverMenu = false },
-                                        modifier = Modifier.fillMaxWidth(0.9f),
-                                    ) {
-                                        servers.forEach { url ->
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Column {
-                                                        Text(
-                                                            url.substringAfter("://"),
-                                                            style = MaterialTheme.typography.bodyMedium,
-                                                        )
-                                                        if (engine.isDefaultServer(url)) {
-                                                            Text(
-                                                                "Default",
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                            )
-                                                        }
-                                                    }
-                                                },
-                                                trailingIcon = {
-                                                    if (url == selected) {
-                                                        Text(
-                                                            "✓",
-                                                            color = MaterialTheme.colorScheme.primary,
-                                                        )
-                                                    }
-                                                },
-                                                onClick = {
-                                                    engine.selectServer(url)
-                                                    serverMenu = false
-                                                    revision++
-                                                },
-                                            )
-                                        }
-                                    }
+                    relayServers.forEach { url ->
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                url.substringAfter("://"),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = {
+                                if (engine.removeRelayServer(url)) {
+                                    revision++
+                                    onNotify("Relay removed")
                                 }
-                                val removable = servers.filterNot { engine.isDefaultServer(it) }
-                                if (removable.isNotEmpty()) {
-                                    Spacer(Modifier.height(12.dp))
-                                    Text(
-                                        "Saved servers",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    removable.forEach { url ->
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Text(
-                                                url.substringAfter("://"),
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            TextButton(onClick = {
-                                                if (engine.removeServer(url)) {
-                                                    revision++
-                                                    onNotify("Server removed")
-                                                }
-                                            }) { Text("Remove") }
-                                        }
-                                    }
-                                }
-                                Spacer(Modifier.height(8.dp))
-                                OutlinedTextField(
-                                    value = newServer,
-                                    onValueChange = { newServer = it },
-                                    label = { Text("Add discovery server") },
-                                    placeholder = { Text("https://example.com") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
+                            }) {
+                                Icon(
+                                    painterResource(R.drawable.ic_delete),
+                                    contentDescription = "Remove relay",
+                                    tint = MaterialTheme.colorScheme.error,
                                 )
-                                Spacer(Modifier.height(8.dp))
-                                Button(onClick = {
-                                    val value = newServer.trim()
-                                    if (engine.addServer(value)) {
-                                        engine.selectServer(value)
-                                        newServer = ""
-                                        revision++
-                                        onNotify("Server saved")
-                                    } else {
-                                        onNotify("Enter a full http:// or https:// address")
-                                    }
-                                }) { Text("Save") }
                             }
                         }
                     }
-                    item {
-                        SectionLabel("Relay")
-                        SettingsCard {
-                            TransportToggle(
-                                title = "Relay",
-                                subtitle = "Last resort when a direct path fails",
-                                enabled = state.options.relay,
-                                auto = false,
-                                onEnabled = { engine.setConnectionOptions(state.options.copy(relay = it)) },
-                                onAuto = {},
-                            )
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Relay provider", "iroh n0")
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            LongInfoRow("Relay server", engine.relayServer() ?: "Chosen automatically")
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            Text(
-                                "Relay servers are selected automatically by iroh (n0). Custom relay servers are not configurable in this build.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(16.dp),
-                            )
-                        }
-                    }
-                    item { Spacer(Modifier.height(24.dp)) }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RelaySettingsScreen(
-    state: EngineSnapshot,
-    engine: MithaqEngine,
-    onDismiss: () -> Unit,
-) {
-    androidx.compose.ui.window.Dialog(
-        onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextButton(onClick = onDismiss) { Text("Back") }
-                    Text(
-                        "Relay",
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    SettingsCard {
-                        TransportToggle(
-                            title = "Relay",
-                            subtitle = "Last resort when a direct path fails",
-                            enabled = state.options.relay,
-                            auto = false,
-                            onEnabled = { engine.setConnectionOptions(state.options.copy(relay = it)) },
-                            onAuto = {},
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        OutlinedTextField(
+                            value = newRelay,
+                            onValueChange = { newRelay = it },
+                            label = { Text("Add relay server") },
+                            placeholder = { Text("https://relay.example.com") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
                         )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        InfoRow("Relay provider", "iroh n0")
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        LongInfoRow("Relay server", engine.relayServer() ?: "Chosen automatically")
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        Text(
-                            "Relayed traffic is encrypted end to end, but it is less private than a direct path. Relay servers are provided automatically by iroh (n0); custom relay configuration is not available in this build.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(16.dp),
-                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = {
+                            val value = newRelay.trim()
+                            if (engine.addRelayServer(value)) {
+                                newRelay = ""
+                                revision++
+                                onNotify("Relay saved")
+                            } else {
+                                onNotify("Enter a full http:// or https:// address")
+                            }
+                        }) { Text("Add relay") }
                     }
                 }
             }
+            item { Spacer(Modifier.height(24.dp)) }
         }
     }
 }
@@ -1114,7 +1097,9 @@ private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(onClick = onDismiss) { Text("Back") }
+                    IconButton(onClick = onDismiss) {
+                        Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
+                    }
                     Text(
                         "Connection test",
                         style = MaterialTheme.typography.titleLarge,
@@ -1212,7 +1197,6 @@ private fun SettingsScreen(
     onNotify: (String) -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenIroh: () -> Unit,
-    onOpenRelay: () -> Unit,
 ) {
     var ip by remember { mutableStateOf(engine.localAddress()) }
 
@@ -1253,7 +1237,13 @@ private fun SettingsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    TextButton(onClick = onChangeName) { Text("Edit") }
+                    IconButton(onClick = onChangeName) {
+                        Icon(
+                            painterResource(R.drawable.ic_edit),
+                            contentDescription = "Edit your name",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
@@ -1292,57 +1282,31 @@ private fun SettingsScreen(
                     title = "Bluetooth",
                     subtitle = "Nearby devices, no shared network",
                     enabled = state.options.bluetooth,
-                    auto = state.options.autoBluetooth,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(bluetooth = it)) },
-                    onAuto = { engine.setConnectionOptions(state.options.copy(autoBluetooth = it)) },
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
                     title = "Wi-Fi",
                     subtitle = "Same network and direct Wi-Fi",
                     enabled = state.options.wifi,
-                    auto = state.options.autoWifi,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(wifi = it)) },
-                    onAuto = { engine.setConnectionOptions(state.options.copy(autoWifi = it)) },
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
                     title = "Wi-Fi Direct",
                     subtitle = "Peer-to-peer without a router",
                     enabled = state.options.wifiDirect,
-                    auto = false,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(wifiDirect = it)) },
-                    onAuto = {},
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                TransportToggle(
-                    title = "Rendezvous",
-                    subtitle = "One-time pairing codes only",
-                    enabled = state.options.rendezvous,
-                    auto = false,
-                    onEnabled = { engine.setConnectionOptions(state.options.copy(rendezvous = it)) },
-                    onAuto = {},
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
                     title = "Iroh",
-                    subtitle = "Direct connection across networks",
+                    subtitle = "Direct and relayed connections across networks",
                     enabled = state.options.iroh,
-                    auto = false,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
-                    onAuto = {},
                     onOpen = onOpenIroh,
                 )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                TransportToggle(
-                    title = "Relay",
-                    subtitle = "Last resort when direct fails",
-                    enabled = state.options.relay,
-                    auto = false,
-                    onEnabled = { engine.setConnectionOptions(state.options.copy(relay = it)) },
-                    onAuto = {},
-                    onOpen = onOpenRelay,
-                )
+
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
                     modifier = Modifier.fillMaxWidth()
@@ -1360,6 +1324,27 @@ private fun SettingsScreen(
                     }
                     Text("›", style = MaterialTheme.typography.titleLarge)
                 }
+            }
+        }
+
+        item {
+            SectionLabel("Automation")
+            SettingsCard {
+                AutomationToggle(
+                    title = "Turn on Bluetooth automatically",
+                    subtitle = "When a nearby path needs it",
+                    checked = state.options.autoBluetooth,
+                    enabled = state.options.bluetooth,
+                    onChange = { engine.setConnectionOptions(state.options.copy(autoBluetooth = it)) },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                AutomationToggle(
+                    title = "Turn on Wi-Fi automatically",
+                    subtitle = "When a local or direct path needs it",
+                    checked = state.options.autoWifi,
+                    enabled = state.options.wifi,
+                    onChange = { engine.setConnectionOptions(state.options.copy(autoWifi = it)) },
+                )
             }
         }
 
@@ -1506,7 +1491,9 @@ private fun AppDetailsDialog(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(onClick = onDismiss) { Text("Back") }
+                    IconButton(onClick = onDismiss) {
+                        Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
+                    }
                     Text(
                         label,
                         style = MaterialTheme.typography.titleLarge,
@@ -1725,9 +1712,7 @@ private fun TransportToggle(
     title: String,
     subtitle: String,
     enabled: Boolean,
-    auto: Boolean,
     onEnabled: (Boolean) -> Unit,
-    onAuto: (Boolean) -> Unit,
     onOpen: (() -> Unit)? = null,
 ) {
     Column(
@@ -1749,21 +1734,63 @@ private fun TransportToggle(
             }
             Switch(checked = enabled, onCheckedChange = onEnabled)
         }
-        if (title == "Bluetooth" || title == "Wi-Fi") {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Turn on automatically",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                Switch(
-                    checked = auto,
-                    onCheckedChange = onAuto,
-                    enabled = enabled,
-                )
-            }
+    }
+}
+
+@Composable
+private fun AutomationToggle(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
+        Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
+    }
+}
+
+@Composable
+private fun ScreenDialog(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) { content() }
+        }
+    }
+}
+
+@Composable
+private fun ScreenHeader(title: String, onBack: () -> Unit, trailing: @Composable () -> Unit = {}) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onClick = onBack) {
+            Icon(
+                painterResource(R.drawable.ic_arrow_back),
+                contentDescription = "Back",
+            )
+        }
+        Text(
+            title,
+            style = MaterialTheme.typography.titleLarge,
+            modifier = Modifier.weight(1f),
+        )
+        trailing()
     }
 }
 
@@ -1909,6 +1936,46 @@ private fun NameDialog(current: String, onDismiss: () -> Unit, onSave: (String) 
 }
 
 @Composable
+private fun ContactNameDialog(
+    current: String,
+    peerName: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var name by remember { mutableStateOf(current) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Contact name") },
+        text = {
+            Column {
+                if (peerName.isNotBlank()) {
+                    Text(
+                        "Their display name is $peerName.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                }
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    label = { Text("Name") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(name) },
+                enabled = name.isNotBlank() && name != current,
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
 private fun ContactDialog(
     contact: ContactView,
     commonApps: List<String>,
@@ -1919,6 +1986,7 @@ private fun ContactDialog(
     onDeny: () -> Unit,
 ) {
     var confirmRemove by remember { mutableStateOf(false) }
+    var editingName by remember { mutableStateOf(false) }
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
@@ -1929,15 +1997,21 @@ private fun ContactDialog(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(onClick = onDismiss) { Text("Back") }
+                    IconButton(onClick = onDismiss) {
+                        Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
+                    }
                     Text(
                         "Contact",
                         style = MaterialTheme.typography.titleLarge,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(
-                        onClick = { confirmRemove = true },
-                    ) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+                    IconButton(onClick = { confirmRemove = true }) {
+                        Icon(
+                            painterResource(R.drawable.ic_delete),
+                            contentDescription = "Remove contact",
+                            tint = MaterialTheme.colorScheme.error,
+                        )
+                    }
                 }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
@@ -1951,11 +2025,30 @@ private fun ContactDialog(
                         ) {
                             Avatar(contact.displayName, size = 84)
                             Spacer(Modifier.height(12.dp))
-                            Text(
-                                contact.displayName,
-                                style = MaterialTheme.typography.headlineSmall,
-                                textAlign = TextAlign.Center,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    contact.displayName,
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    textAlign = TextAlign.Center,
+                                )
+                                IconButton(onClick = { editingName = true }) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_edit),
+                                        contentDescription = "Rename contact",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            if (contact.peerDisplayName.isNotBlank() &&
+                                contact.peerDisplayName != contact.displayName
+                            ) {
+                                Text(
+                                    contact.peerDisplayName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             Spacer(Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(
@@ -2137,14 +2230,25 @@ private fun ContactDialog(
             }
         }
     }
+    if (editingName) {
+        ContactNameDialog(
+            current = contact.displayName,
+            peerName = contact.peerDisplayName,
+            onDismiss = { editingName = false },
+            onSave = {
+                engine.setContactAlias(contact.contactId, it)
+                editingName = false
+                onNotify("Contact name updated")
+            },
+        )
+    }
     if (confirmRemove) {
         AlertDialog(
             onDismissRequest = { confirmRemove = false },
             title = { Text("Remove contact?") },
             text = {
                 Text(
-                    "This removes ${contact.displayName} from Mithaq and closes the connection. " +
-                        "Chats in connected apps stay on this device.",
+                    "This removes ${contact.displayName} from Mithaq and closes the connection.",
                 )
             },
             confirmButton = {
@@ -2535,7 +2639,9 @@ private fun PairingSection(
             },
             enabled = !busy && code.length == 6,
         ) { Text(if (busy) "Connecting…" else "Connect") }
-        TextButton(onClick = onBack) { Text("Back") }
+        IconButton(onClick = onBack) {
+            Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
+        }
     }
 }
 
@@ -2563,7 +2669,9 @@ private fun IpSection(
     Spacer(Modifier.height(16.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(onClick = onAdd) { Text("Add") }
-        TextButton(onClick = onBack) { Text("Back") }
+        IconButton(onClick = onBack) {
+            Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
+        }
     }
 }
 
@@ -2591,7 +2699,9 @@ private fun InviteSection(
     Spacer(Modifier.height(16.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(onClick = onAdd, enabled = code.isNotBlank()) { Text("Add") }
-        TextButton(onClick = onBack) { Text("Back") }
+        IconButton(onClick = onBack) {
+            Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
+        }
     }
 }
 
