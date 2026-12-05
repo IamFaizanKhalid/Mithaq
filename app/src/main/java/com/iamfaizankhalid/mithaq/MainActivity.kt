@@ -99,7 +99,6 @@ import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.ui.BrandMark
 import com.iamfaizankhalid.mithaq.ui.MithaqTheme
 import com.iamfaizankhalid.mithaq.ui.QrCodeImage
-import com.iamfaizankhalid.mithaq.ui.QrGlyph
 import com.iamfaizankhalid.mithaq.ui.QrScannerDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -271,7 +270,11 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                         qrBaseline = state.sessions.toSet()
                         showQr = true
                     }) {
-                        QrGlyph(tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Icon(
+                            painterResource(R.drawable.ic_qr_code),
+                            contentDescription = "Share",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -674,7 +677,17 @@ private fun QrShareScreen(
     var pairing by remember { mutableStateOf<MithaqEngine.PairingOffer?>(null) }
     var pairingError by remember { mutableStateOf<String?>(null) }
     var creating by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     val canPair = state.options.rendezvous && state.options.iroh
+    val invite = engine.inviteCode()
+    val shortKey = state.contactId.let {
+        if (it.length > 12) it.take(4) + "…" + it.takeLast(4) else it
+    }
+
+    fun copy(text: String, message: String) {
+        clipboard.setText(AnnotatedString(text))
+        onNotify(message)
+    }
 
     fun createCode() {
         if (!canPair || creating) return
@@ -692,134 +705,219 @@ private fun QrShareScreen(
         if (canPair && pairing == null) createCode()
     }
 
-    androidx.compose.ui.window.Dialog(
-        onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextButton(onClick = onDismiss) { Text("Back") }
-                    Text(
-                        "Share",
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    item {
-                        SettingsCard {
-                            Column(
-                                Modifier.fillMaxWidth().padding(16.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Avatar(state.displayName, size = 52)
-                                Spacer(Modifier.height(8.dp))
+    LaunchedEffect(pairing) {
+        while (pairing != null) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000)
+        }
+    }
+
+    val expiryMs = pairing?.expiresAt?.let {
+        runCatching { Instant.parse(it).toEpochMilli() }.getOrNull()
+    }
+    val remaining = ((expiryMs ?: nowMs) - nowMs).coerceAtLeast(0)
+    val fraction = (remaining / 360_000f).coerceIn(0f, 1f)
+    val localAddresses = engine.localAddresses()
+
+    ScreenDialog(onDismiss = onDismiss) {
+        ScreenHeader("Share", onDismiss)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                SettingsCard {
+                    Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                        Text(
+                            state.displayName,
+                            style = MaterialTheme.typography.headlineMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    state.displayName,
+                                    shortKey,
                                     style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Medium,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(start = 14.dp, top = 8.dp, bottom = 8.dp),
                                 )
-                                Text(
-                                    "This device",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.height(14.dp))
-                                QrCodeImage(engine.inviteCode())
-                                Spacer(Modifier.height(10.dp))
-                                Text(
-                                    "Scan to add this device. The connection opens automatically.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    textAlign = TextAlign.Center,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.height(10.dp))
-                                OutlinedButton(onClick = {
-                                    clipboard.setText(AnnotatedString(engine.inviteCode()))
-                                    onNotify("Invite code copied")
-                                }) { Text("Copy invite code") }
+                                IconButton(onClick = { copy(state.contactId, "Invite key copied") }) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_copy),
+                                        contentDescription = "Copy invite key",
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                }
                             }
                         }
-                    }
-                    item {
-                        SectionLabel("One-time pairing code")
-                        SettingsCard {
-                            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                                when {
-                                    !canPair -> Text(
-                                        "Pairing codes are disabled. Enable Iroh and Rendezvous in Settings → Transports.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Spacer(Modifier.height(10.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(10.dp).background(ActivePathGreen, CircleShape))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (state.tcpPort > 0) "Ready" else "Starting…",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = ActivePathGreen,
+                            )
+                        }
+                        Spacer(Modifier.height(28.dp))
+                        Text(
+                            "RECEIVE CODE",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        when {
+                            !canPair -> Text(
+                                "Pairing codes are disabled. Enable Iroh and Rendezvous in Settings.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            creating -> Text("Creating code…", style = MaterialTheme.typography.bodyLarge)
+                            pairing != null -> {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        pairing!!.code.chunked(3).joinToString("  "),
+                                        style = MaterialTheme.typography.displaySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f),
                                     )
-                                    creating -> Text(
-                                        "Creating code…",
-                                        style = MaterialTheme.typography.bodyLarge,
-                                    )
-                                    pairing != null -> {
-                                        Text(
-                                            pairing!!.code.chunked(3).joinToString(" "),
-                                            style = MaterialTheme.typography.headlineLarge,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold,
+                                    IconButton(onClick = { copy(pairing!!.code, "Code copied") }) {
+                                        Icon(
+                                            painterResource(R.drawable.ic_copy),
+                                            contentDescription = "Copy code",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
-                                        if (pairing!!.expiresAt.isNotBlank()) {
-                                            Text(
-                                                "Expires at ${expiryLabel(pairing!!.expiresAt)}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
                                     }
-                                    else -> Text(
-                                        pairingError ?: "No pairing code",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.error,
-                                    )
-                                }
-                                Spacer(Modifier.height(10.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            pairing?.let {
-                                                clipboard.setText(AnnotatedString(it.code))
-                                                onNotify("Pairing code copied")
-                                            }
-                                        },
-                                        enabled = pairing != null,
-                                    ) { Text("Copy code") }
                                     OutlinedButton(
                                         onClick = { createCode() },
-                                        enabled = canPair && !creating,
-                                    ) { Text("New code") }
+                                        enabled = !creating,
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(10.dp),
+                                    ) {
+                                        Icon(
+                                            painterResource(R.drawable.ic_refresh),
+                                            contentDescription = "New code",
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(14.dp))
+                                Box(
+                                    Modifier.fillMaxWidth().height(6.dp)
+                                        .background(MaterialTheme.colorScheme.outlineVariant, CircleShape),
+                                ) {
+                                    Box(
+                                        Modifier.fillMaxWidth(fraction).height(6.dp)
+                                            .background(ActivePathGreen, CircleShape),
+                                    )
                                 }
                                 Spacer(Modifier.height(8.dp))
                                 Text(
-                                    "Only used to exchange addresses. Messages never pass through the pairing server.",
+                                    "Expires at ${expiryLabel(pairing!!.expiresAt)}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                            else -> Text(
+                                pairingError ?: "No pairing code",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
                         }
                     }
-                    item {
-                        SectionLabel("Device")
-                        SettingsCard {
-                            InfoRow("Contact ID", state.contactId.take(16) + "…")
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Local address", engine.localAddress())
-                        }
-                    }
-                    item { Spacer(Modifier.height(24.dp)) }
                 }
             }
+            item {
+                SectionLabel("QR code")
+                SettingsCard {
+                    Column(
+                        Modifier.fillMaxWidth().padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        QrCodeImage(invite)
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Scan to add this device. The connection opens automatically.",
+                            style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedButton(onClick = { copy(invite, "Invite code copied") }) {
+                            Icon(
+                                painterResource(R.drawable.ic_copy),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Copy invite code")
+                        }
+                    }
+                }
+            }
+            item {
+                SectionLabel("This device on the network")
+                if (localAddresses.isEmpty()) {
+                    SettingsCard {
+                        Text(
+                            "Connect to Wi-Fi or another local network to share this device.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        localAddresses.forEach { address ->
+                            SettingsCard {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_device_hub),
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Spacer(Modifier.width(12.dp))
+                                    Text(
+                                        address,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(onClick = { copy(address, "Address copied") }) {
+                                        Icon(
+                                            painterResource(R.drawable.ic_copy),
+                                            contentDescription = "Copy address",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "No internet needed — both devices just need the same Wi-Fi.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                )
+            }
+            item { Spacer(Modifier.height(24.dp)) }
         }
     }
 }
