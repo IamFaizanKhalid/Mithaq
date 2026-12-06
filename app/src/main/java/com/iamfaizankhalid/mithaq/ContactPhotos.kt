@@ -60,12 +60,17 @@ object ContactPhotos {
             }
 
             mithaqBytes == null && phoneBytes != null -> {
-                path = saveImported(context, contact.contactId, contact.avatarPath, phoneBytes)
-                origin = "phone"
-                synced = phoneHash!!
-                phonePrev = phoneHash
-                setByUs = false
-                changed = true
+                // A user who removed the photo on the Mithaq side means it:
+                // only import again once the phone photo itself changes.
+                val removedHere = origin == "removed" && phoneHash == phonePrev
+                if (!removedHere) {
+                    path = saveImported(context, contact.contactId, contact.avatarPath, phoneBytes)
+                    origin = "phone"
+                    synced = phoneHash!!
+                    phonePrev = phoneHash
+                    setByUs = false
+                    changed = true
+                }
             }
 
             mithaqBytes != null && phoneBytes != null -> {
@@ -99,6 +104,10 @@ object ContactPhotos {
 
         Sync(path, origin, synced, phonePrev, setByUs, changed)
     }.getOrNull()
+
+    /** Hash of the phone contact's current photo, used to anchor a removal. */
+    fun currentPhonePhotoHash(context: Context, contactId: Long): String =
+        readPhonePhoto(context, contactId)?.sha256().orEmpty()
 
     private fun readPhonePhoto(context: Context, contactId: Long): ByteArray? = runCatching {
         val uri = ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, contactId)

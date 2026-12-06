@@ -39,6 +39,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
@@ -93,6 +95,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -287,6 +290,8 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var avatarTarget by remember { mutableStateOf<String?>(null) }
     var cropSource by remember { mutableStateOf<Bitmap?>(null) }
     var cropTarget by remember { mutableStateOf<String?>(null) }
+    var photoMenu by remember { mutableStateOf<String?>(null) }
+    var viewingPhoto by remember { mutableStateOf<String?>(null) }
     val avatarPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent(),
     ) { uri ->
@@ -662,7 +667,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 engine = engine,
                 modifier = Modifier.fillMaxSize().padding(padding),
                 onChangeName = { showName = true },
-                onPickProfileImage = { pickAvatar(PROFILE_AVATAR) },
+                onAvatarOptions = { photoMenu = PROFILE_AVATAR },
                 onNotify = ::notify,
                 onOpenDiagnostics = { showDiagnostics = true },
                 onOpenIroh = { showIroh = true },
@@ -728,7 +733,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 engine = engine,
                 onDismiss = { selectedId = null },
                 onNotify = ::notify,
-                onPickPhoto = { pickAvatar(contact.contactId) },
+                onPhotoOptions = { photoMenu = contact.contactId },
                 onApprove = {
                     engine.approveContact(contact.contactId)
                     notify("Connection allowed")
@@ -741,6 +746,59 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 onSyncPhoneContact = { startPhoneSync(contact.contactId) },
                 connectionSpeed = connectionSpeed(contact.contactId, state.appConnections),
             )
+        }
+    }
+
+    photoMenu?.let { target ->
+        val profileTarget = target == PROFILE_AVATAR
+        val contact = if (profileTarget) {
+            null
+        } else {
+            state.contacts.firstOrNull { it.contactId == target }
+        }
+        if (profileTarget || contact != null) {
+            val menuName = if (profileTarget) state.displayName else contact!!.displayName
+            val menuPath = if (profileTarget) state.profileImagePath else contact!!.avatarPath
+            AvatarOptionsDialog(
+                name = menuName,
+                subtitle = if (profileTarget) "Profile photo" else "Contact photo",
+                imagePath = menuPath,
+                onDismiss = { photoMenu = null },
+                onView = {
+                    photoMenu = null
+                    viewingPhoto = menuPath
+                },
+                onChange = {
+                    photoMenu = null
+                    pickAvatar(target)
+                },
+                onRemove = {
+                    photoMenu = null
+                    if (profileTarget) {
+                        engine.clearProfileImage()
+                        notify("Photo removed")
+                    } else {
+                        val phoneId = contact!!.phoneContactId
+                        scope.launch {
+                            val phoneHash = withContext(Dispatchers.IO) {
+                                if (phoneId != 0L) {
+                                    ContactPhotos.currentPhonePhotoHash(context, phoneId)
+                                } else {
+                                    ""
+                                }
+                            }
+                            engine.clearContactAvatar(target, phoneHash)
+                            notify("Photo removed")
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    viewingPhoto?.let { path ->
+        if (path.isNotBlank()) {
+            PhotoViewerDialog(path) { viewingPhoto = null }
         }
     }
 
@@ -1124,6 +1182,141 @@ private fun Avatar(name: String, size: Int = 44, imagePath: String? = null) {
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
         )
+    }
+}
+
+@Composable
+private fun AvatarOptionsDialog(
+    name: String,
+    subtitle: String,
+    imagePath: String,
+    onDismiss: () -> Unit,
+    onView: () -> Unit,
+    onChange: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val hasPhoto = imagePath.isNotBlank()
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            tonalElevation = 6.dp,
+        ) {
+            Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Avatar(name, size = 48, imagePath = imagePath)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            name,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            if (hasPhoto) subtitle else "No photo",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+                PhotoOptionRow(
+                    iconRes = R.drawable.ic_visibility,
+                    label = "View photo",
+                    enabled = hasPhoto,
+                    onClick = onView,
+                )
+                PhotoOptionRow(
+                    iconRes = R.drawable.ic_edit,
+                    label = "Change photo",
+                    onClick = onChange,
+                )
+                PhotoOptionRow(
+                    iconRes = R.drawable.ic_delete,
+                    label = "Remove photo",
+                    enabled = hasPhoto,
+                    destructive = true,
+                    onClick = onRemove,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoOptionRow(
+    iconRes: Int,
+    label: String,
+    enabled: Boolean = true,
+    destructive: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val color = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+        destructive -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painterResource(iconRes),
+            contentDescription = null,
+            tint = color,
+            modifier = Modifier.size(20.dp),
+        )
+        Spacer(Modifier.width(14.dp))
+        Text(label, style = MaterialTheme.typography.bodyLarge, color = color)
+    }
+}
+
+@Composable
+private fun PhotoViewerDialog(imagePath: String, onDismiss: () -> Unit) {
+    val bitmap = remember(imagePath, File(imagePath).lastModified()) {
+        runCatching { BitmapFactory.decodeFile(imagePath) }.getOrNull()
+    }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .clickable(onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+            bitmap?.let {
+                Image(
+                    bitmap = it.asImageBitmap(),
+                    contentDescription = "Photo",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize().padding(16.dp),
+                )
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.align(Alignment.TopEnd).safeDrawingPadding().padding(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "Close",
+                    tint = Color.White,
+                )
+            }
+        }
     }
 }
 
@@ -1600,9 +1793,6 @@ private fun QrShareScreen(
     var creating by remember { mutableStateOf(false) }
     val canPair = state.options.rendezvous && state.options.iroh
     val invite = engine.inviteCode()
-    val shortKey = state.contactId.let {
-        if (it.length > 12) it.take(4) + "..." + it.takeLast(4) else it
-    }
 
     fun copy(text: String, message: String) {
         clipboard.setText(AnnotatedString(text))
@@ -1659,6 +1849,30 @@ private fun QrShareScreen(
         )
     }
     val localAddresses = engine.localAddresses()
+    val statusText: String
+    val statusColor: Color
+    when {
+        !canPair -> {
+            statusText = "Pairing off"
+            statusColor = MaterialTheme.colorScheme.onSurfaceVariant
+        }
+        creating -> {
+            statusText = "Creating code…"
+            statusColor = StandbyPathAmber
+        }
+        pairingError != null -> {
+            statusText = "Failed"
+            statusColor = MaterialTheme.colorScheme.error
+        }
+        pairing != null -> {
+            statusText = "Ready"
+            statusColor = ActivePathGreen
+        }
+        else -> {
+            statusText = "Starting…"
+            statusColor = StandbyPathAmber
+        }
+    }
 
     ScreenDialog(onDismiss = onDismiss) {
         ScreenHeader("Share", onDismiss)
@@ -1676,37 +1890,17 @@ private fun QrShareScreen(
                             fontWeight = FontWeight.Bold,
                         )
                         Spacer(Modifier.height(10.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Surface(
-                                shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                            ) {
-                                Text(
-                                    shortKey,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                )
-                            }
-                            Spacer(Modifier.width(4.dp))
-                            IconButton(onClick = { copy(state.contactId, "Invite key copied") }) {
-                                Icon(
-                                    painterResource(R.drawable.ic_copy),
-                                    contentDescription = "Copy invite key",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                        PublicKeyPill(state.contactId) {
+                            copy(state.contactId, "Invite key copied")
                         }
                         Spacer(Modifier.height(10.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(10.dp).background(ActivePathGreen, CircleShape))
+                            Box(Modifier.size(10.dp).background(statusColor, CircleShape))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "Ready",
+                                statusText,
                                 style = MaterialTheme.typography.titleMedium,
-                                color = ActivePathGreen,
+                                color = statusColor,
                             )
                         }
                         Spacer(Modifier.height(28.dp))
@@ -1725,6 +1919,11 @@ private fun QrShareScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             creating -> Text("Creating code…", style = MaterialTheme.typography.bodyLarge)
+                            pairingError != null -> Text(
+                                pairingError!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
                             pairing != null -> {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
@@ -1771,9 +1970,9 @@ private fun QrShareScreen(
                                 )
                             }
                             else -> Text(
-                                pairingError ?: "No pairing code",
+                                "No pairing code",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
@@ -2234,7 +2433,7 @@ private fun SettingsScreen(
     engine: MithaqEngine,
     modifier: Modifier,
     onChangeName: () -> Unit,
-    onPickProfileImage: () -> Unit,
+    onAvatarOptions: () -> Unit,
     onNotify: (String) -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenIroh: () -> Unit,
@@ -2244,9 +2443,6 @@ private fun SettingsScreen(
 ) {
     var ip by remember { mutableStateOf(engine.localAddress()) }
     val clipboard = LocalClipboardManager.current
-    val shortId = state.contactId.let {
-        if (it.length > 16) it.take(8) + "..." + it.takeLast(8) else it
-    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -2269,7 +2465,7 @@ private fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
-                            Modifier.size(56.dp).clickable(onClick = onPickProfileImage),
+                            Modifier.size(56.dp).clip(CircleShape).clickable(onClick = onAvatarOptions),
                             contentAlignment = Alignment.Center,
                         ) {
                             Avatar(
@@ -2277,64 +2473,34 @@ private fun SettingsScreen(
                                 size = 56,
                                 imagePath = state.profileImagePath,
                             )
-                            Box(
-                                Modifier.align(Alignment.BottomEnd).size(20.dp)
-                                    .background(MaterialTheme.colorScheme.primary, CircleShape),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    painterResource(R.drawable.ic_edit),
-                                    contentDescription = "Change photo",
-                                    tint = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.size(12.dp),
-                                )
-                            }
                         }
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(
-                                state.displayName,
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(start = 8.dp, end = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    state.displayName,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                IconButton(
+                                    onClick = onChangeName,
+                                    modifier = Modifier.size(32.dp),
                                 ) {
-                                    Text(
-                                        shortId,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    Icon(
+                                        painterResource(R.drawable.ic_edit),
+                                        contentDescription = "Edit your name",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
                                     )
-                                    Spacer(Modifier.width(4.dp))
-                                    Box(
-                                        Modifier.size(20.dp).clip(CircleShape).clickable {
-                                            clipboard.setText(AnnotatedString(state.contactId))
-                                            onNotify("Public key copied")
-                                        },
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            painterResource(R.drawable.ic_copy),
-                                            contentDescription = "Copy public key",
-                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            modifier = Modifier.size(13.dp),
-                                        )
-                                    }
                                 }
                             }
-                        }
-                        IconButton(onClick = onChangeName) {
-                            Icon(
-                                painterResource(R.drawable.ic_edit),
-                                contentDescription = "Edit your name",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Spacer(Modifier.height(6.dp))
+                            PublicKeyPill(state.contactId) {
+                                clipboard.setText(AnnotatedString(state.contactId))
+                                onNotify("Public key copied")
+                            }
                         }
                     }
                 }
@@ -2918,6 +3084,64 @@ private fun SettingsCard(content: @Composable () -> Unit) {
     }
 }
 
+/**
+ * Compact, copyable public-key chip, modelled on Wisp's `CopyablePubkeyBadge`:
+ * a short "ABCD…WXYZ" pill at 11sp with a leading copy icon that turns into a
+ * check for a moment after tapping.
+ */
+@Composable
+private fun PublicKeyPill(key: String, onCopy: () -> Unit) {
+    val short = if (key.length > 9) key.take(4) + "…" + key.takeLast(4) else key
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_400)
+            copied = false
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable {
+                    onCopy()
+                    copied = true
+                }
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (copied) {
+                Icon(
+                    imageVector = Icons.Filled.Check,
+                    contentDescription = "Copy public key",
+                    tint = ActivePathGreen,
+                    modifier = Modifier.size(13.dp),
+                )
+            } else {
+                Icon(
+                    painter = painterResource(R.drawable.ic_copy),
+                    contentDescription = "Copy public key",
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+            Spacer(Modifier.width(5.dp))
+            Text(
+                short,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.4.sp,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
 @Composable
 private fun IdentityActionRow(iconRes: Int, title: String, onClick: () -> Unit) {
     Row(
@@ -3135,7 +3359,7 @@ private fun ContactDialog(
     engine: MithaqEngine,
     onDismiss: () -> Unit,
     onNotify: (String) -> Unit,
-    onPickPhoto: () -> Unit,
+    onPhotoOptions: () -> Unit,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
     onSyncPhoneContact: () -> Unit,
@@ -3180,7 +3404,7 @@ private fun ContactDialog(
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Box(
-                                Modifier.size(92.dp).clickable(onClick = onPickPhoto),
+                                Modifier.size(92.dp).clickable(onClick = onPhotoOptions),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Avatar(

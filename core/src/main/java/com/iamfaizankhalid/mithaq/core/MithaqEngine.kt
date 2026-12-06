@@ -620,6 +620,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
+    fun clearProfileImage() {
+        profile.avatarPath = ""
+        refresh()
+    }
+
+    fun clearContactAvatar(contactId: String, phoneHash: String) {
+        contacts.clearAvatar(contactId, phoneHash)
+        refresh()
+    }
+
     fun applyContactPhotoSync(
         contactId: String,
         path: String,

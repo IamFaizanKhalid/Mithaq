@@ -230,6 +230,22 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         onChange()
     }
 
+    /** Clears the Mithaq avatar and stops the phone photo being re-imported. */
+    fun clearAvatar(contactId: String, phoneHash: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            contacts[contactId] = existing.copy(
+                avatarPath = "",
+                avatarOrigin = "removed",
+                avatarSyncedHash = "",
+                avatarPhoneHash = phoneHash,
+                phonePhotoSetByUs = false,
+            )
+            persist()
+        }
+        onChange()
+    }
+
     fun applyPhotoSync(
         contactId: String,
         path: String,
