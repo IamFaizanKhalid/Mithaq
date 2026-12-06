@@ -711,10 +711,33 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val target = persons.get(personId) ?: return
         contacts.assignPerson(contactId, personId, target.name)
         contacts.clearPersonalMetadata(contactId)
-        if (target.blocked && !device.blocked) contacts.setBlocked(contactId, true)
+        if (target.blocked != device.blocked) contacts.setBlocked(contactId, target.blocked)
         if (previousPerson != personId && devicesOf(previousPerson).isEmpty()) {
             persons.remove(previousPerson)
         }
+        refresh()
+    }
+
+    /**
+     * Folds one contact into another. Every device of [sourceId] is moved to
+     * [targetId], then the source contact is removed. The target keeps its
+     * own name and photo, but adopts the source photo or phone link when it
+     * has none, and blocking is merged conservatively.
+     */
+    fun mergePersons(sourceId: String, targetId: String) {
+        if (sourceId == targetId) return
+        val source = persons.get(sourceId) ?: return
+        val target = persons.get(targetId) ?: return
+        val blocked = target.blocked || source.blocked
+        // Move the devices first: removing the source person while it still
+        // owns devices would make the next snapshot recreate it.
+        devicesOf(sourceId).forEach { device ->
+            contacts.assignPerson(device.contactId, targetId, target.name)
+            contacts.clearPersonalMetadata(device.contactId)
+            if (device.blocked != blocked) contacts.setBlocked(device.contactId, blocked)
+        }
+        persons.merge(sourceId, targetId)
+        log("contact: merged $sourceId into $targetId")
         refresh()
     }
 

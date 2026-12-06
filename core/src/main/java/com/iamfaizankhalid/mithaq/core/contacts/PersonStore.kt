@@ -258,6 +258,42 @@ class PersonStore(context: Context, private val onChange: () -> Unit = {}) {
         onChange()
     }
 
+    /**
+     * Folds [sourceId] into [targetId] and removes the source. The target
+     * keeps its name and any data it already has, adopting the source photo,
+     * phone link or blocked state only where the target has none.
+     */
+    fun merge(sourceId: String, targetId: String) {
+        if (sourceId == targetId) return
+        var changed = false
+        synchronized(lock) {
+            val source = persons[sourceId] ?: return
+            val target = persons[targetId] ?: return
+            var merged = target
+            if (merged.phoneContactId == 0L && source.phoneContactId != 0L) {
+                merged = merged.copy(
+                    phoneContactId = source.phoneContactId,
+                    phoneContactName = source.phoneContactName,
+                )
+            }
+            if (merged.avatarPath.isBlank() && source.avatarPath.isNotBlank()) {
+                merged = merged.copy(
+                    avatarPath = source.avatarPath,
+                    avatarOrigin = source.avatarOrigin,
+                    avatarSyncedHash = source.avatarSyncedHash,
+                    avatarPhoneHash = source.avatarPhoneHash,
+                    phonePhotoSetByUs = source.phonePhotoSetByUs,
+                )
+            }
+            if (source.blocked && !merged.blocked) merged = merged.copy(blocked = true)
+            if (merged != target) persons[targetId] = merged
+            persons.remove(sourceId)
+            persist()
+            changed = true
+        }
+        if (changed) onChange()
+    }
+
     fun remove(personId: String) {
         var removed = false
         synchronized(lock) {
