@@ -233,9 +233,10 @@ class PeerConnection(
         write(FrameType.AVAILABILITY, 0, array.toString().toByteArray(Charsets.UTF_8))
     }
 
-    fun sendContactRequest(displayName: String, counter: Long?) {
+    fun sendContactRequest(displayName: String, counter: Long?, deviceKind: String = "") {
         val json = org.json.JSONObject().put("name", displayName.take(64))
         if (counter != null) json.put("counter", counter)
+        if (deviceKind.isNotBlank()) json.put("kind", deviceKind)
         write(FrameType.CONTACT_REQUEST, 0, json.toString().toByteArray(Charsets.UTF_8))
     }
 

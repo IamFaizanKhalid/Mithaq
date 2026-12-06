@@ -73,6 +73,7 @@ class ConnectionManager(
     private val scope: CoroutineScope,
     private val localApps: () -> List<String>,
     private val localDisplayName: () -> String,
+    private val localDeviceKind: () -> String = { "" },
     private val host: PeerConnectionHost,
     private val hasActiveStreams: (String) -> Boolean = { false },
     private val options: () -> ConnectionOptions = { ConnectionOptions() },
@@ -287,9 +288,6 @@ class ConnectionManager(
             null
         }
         val localAttempts = mutableListOf<Deferred<PeerConnection?>>(lan)
-        if (options().wifi && options().wifiDirect) {
-            localAttempts += scope.async { runCatching { dialWifiDirect(contact) }.getOrNull() }
-        }
         if (options().bluetooth) {
             localAttempts += scope.async {
                 runCatching { dialBluetoothFallback(contact) }.getOrNull()
@@ -321,6 +319,12 @@ class ConnectionManager(
                     awaitFirst(localAttempts)
                 }
                 if (nearby != null) winner = nearby
+            }
+            if (winner == null && options().wifi && options().wifiDirect) {
+                // Wi-Fi Direct makes Android show a system invitation on the
+                // peer, so only try it when no shared network, Bluetooth or
+                // internet path already worked.
+                winner = runCatching { dialWifiDirect(contact) }.getOrNull()
             }
             if (winner != null) {
                 setReachability(contact.contactId, Reachability.REACHABLE)
@@ -979,7 +983,7 @@ class ConnectionManager(
             if (approved) session.sendAvailability(localApps())
             session.start()
             if (contact != null && !contact.approved && contact.pendingOutgoing) {
-                session.sendContactRequest(localDisplayName(), null)
+                session.sendContactRequest(localDisplayName(), null, localDeviceKind())
             } else if (approved) {
                 // If the peer approved us while we were offline, this lets its
                 // pending request complete on the next connection.
@@ -1334,7 +1338,7 @@ class ConnectionManager(
             connection.close("could not solve challenge")
             return
         }
-        connection.sendContactRequest(localDisplayName(), counter)
+        connection.sendContactRequest(localDisplayName(), counter, localDeviceKind())
         host.onLog("contact: solved proof for ${connection.contactId}")
     }
 
@@ -1349,6 +1353,7 @@ class ConnectionManager(
             return
         }
         val name = json.optString("name").trim().take(64).ifBlank { "Mithaq peer" }
+        val deviceKind = json.optString("kind").trim().take(24)
         val counter = if (json.has("counter")) json.optLong("counter") else null
         // The proof-of-work answer is a second request on the same connection,
         // so the per-connection cooldown applies only to fresh requests.
@@ -1433,6 +1438,7 @@ class ConnectionManager(
             publicKey = connection.remotePublicKey,
             endpoint = connection.endpoint,
             transport = connection.transport.label,
+            deviceKind = deviceKind,
         )
         if (added == null) {
             host.onLog("contact: could not store request from $contactId")

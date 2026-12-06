@@ -40,6 +40,8 @@ data class Contact(
     val avatarPhoneHash: String = "",
     /** True only while the phone photo is one Mithaq wrote. */
     val phonePhotoSetByUs: Boolean = false,
+    /** Coarse device class advertised by the peer: phone, tablet, TV, ... */
+    val deviceKind: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("contactId", contactId)
@@ -61,6 +63,7 @@ data class Contact(
         .put("avatarSyncedHash", avatarSyncedHash)
         .put("avatarPhoneHash", avatarPhoneHash)
         .put("phonePhotoSetByUs", phonePhotoSetByUs)
+        .put("deviceKind", deviceKind)
         .apply {
             irohTicket?.let { put("iroh", it) }
             lastEndpoint?.let {
@@ -111,6 +114,7 @@ data class Contact(
                 avatarSyncedHash = json.optString("avatarSyncedHash"),
                 avatarPhoneHash = json.optString("avatarPhoneHash"),
                 phonePhotoSetByUs = json.optBoolean("phonePhotoSetByUs", false),
+                deviceKind = json.optString("deviceKind"),
             )
         }
     }
@@ -201,6 +205,19 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
             val cleaned = alias.trim().take(40)
             if (existing.alias == cleaned) return
             contacts[contactId] = existing.copy(alias = cleaned)
+            persist()
+        }
+        onChange()
+    }
+
+    /** Records the device class a peer advertised, once it is known. */
+    fun setDeviceKind(contactId: String, deviceKind: String) {
+        val kind = deviceKind.trim()
+        if (kind.isEmpty()) return
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            if (existing.deviceKind == kind) return
+            contacts[contactId] = existing.copy(deviceKind = kind)
             persist()
         }
         onChange()
@@ -330,6 +347,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         publicKey: ByteArray,
         endpoint: Endpoint?,
         transport: String,
+        deviceKind: String = "",
     ): Contact? {
         if (ContactId.fromPublicKey(publicKey) != contactId) return null
         val now = System.currentTimeMillis()
@@ -346,6 +364,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     requestEndpoint = endpoint,
                     requestTransport = transport,
                     requestedAtEpochMs = now,
+                    deviceKind = deviceKind.ifBlank { existing.deviceKind },
                 )
                 contacts[contactId] = updated
                 persist()
@@ -363,6 +382,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     requestEndpoint = endpoint,
                     requestTransport = transport,
                     requestedAtEpochMs = now,
+                    deviceKind = deviceKind,
                 )
                 contacts[contactId] = contact
                 persist()
@@ -443,6 +463,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
             invite.endpoints.firstOrNull(),
             approved = false,
             pendingOutgoing = true,
+            deviceKind = invite.deviceKind,
         )
         if (result is AddContactResult.Added || result is AddContactResult.AlreadyExists) {
             invite.irohTicket?.let { setIroh(invite.contactId, it) }
@@ -464,6 +485,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         endpoint: Endpoint?,
         approved: Boolean = true,
         pendingOutgoing: Boolean = false,
+        deviceKind: String = "",
     ): AddContactResult {
         val derived = ContactId.fromPublicKey(publicKey)
         if (derived != contactId) return AddContactResult.Invalid("contact id does not match key")
@@ -483,6 +505,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                         } else {
                             existing.pendingOutgoing || pendingOutgoing
                         },
+                        deviceKind = deviceKind.ifBlank { existing.deviceKind },
                     )
                     contacts[contactId] = updated
                     persist()
@@ -497,6 +520,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     lastEndpoint = endpoint,
                     approved = approved,
                     pendingOutgoing = pendingOutgoing,
+                    deviceKind = deviceKind,
                 )
                 contacts[contact.contactId] = contact
                 persist()
@@ -528,6 +552,7 @@ object InviteCode {
         val publicKey: ByteArray,
         val endpoints: List<Endpoint> = emptyList(),
         val irohTicket: String? = null,
+        val deviceKind: String = "",
     )
 
     fun create(
@@ -536,12 +561,14 @@ object InviteCode {
         publicKey: ByteArray,
         endpoints: List<Endpoint> = emptyList(),
         irohTicket: String? = null,
+        deviceKind: String = "",
     ): String {
         val json = JSONObject()
             .put("v", 1)
             .put("id", contactId)
             .put("name", displayName)
             .put("key", Base64.encodeToString(publicKey, Base64.NO_WRAP))
+        deviceKind.takeIf { it.isNotBlank() }?.let { json.put("kind", it) }
         if (endpoints.isNotEmpty()) {
             json.put("ep", JSONArray().apply {
                 endpoints.forEach { endpoint ->
@@ -584,6 +611,7 @@ object InviteCode {
             publicKey = publicKey,
             endpoints = endpoints,
             irohTicket = json.optString("iroh").takeIf { it.isNotEmpty() },
+            deviceKind = json.optString("kind"),
         )
     }
 }
@@ -595,11 +623,5 @@ class ProfileStore(context: Context) {
         get() = prefs.getString("displayName", "") ?: ""
         set(value) {
             prefs.edit().putString("displayName", value.trim().take(40)).apply()
-        }
-
-    var avatarPath: String
-        get() = prefs.getString("avatarPath", "") ?: ""
-        set(value) {
-            prefs.edit().putString("avatarPath", value).apply()
         }
 }

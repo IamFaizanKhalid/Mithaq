@@ -12,6 +12,7 @@ import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.contacts.ProfileStore
 import com.iamfaizankhalid.mithaq.core.contacts.RequestNotifier
+import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
@@ -83,6 +84,27 @@ data class ContactView(
     val avatarSyncedHash: String = "",
     val avatarPhoneHash: String = "",
     val phonePhotoSetByUs: Boolean = false,
+    val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
+)
+
+/**
+ * A local contact: one person, with one or more Mithaq devices underneath.
+ * Grouping is local to this device. It is derived from the phonebook link when
+ * one exists, and otherwise a device is its own contact.
+ */
+data class ContactGroupView(
+    val groupId: String,
+    val displayName: String,
+    val phoneContactId: Long,
+    val phoneContactName: String,
+    val avatarPath: String,
+    val devices: List<ContactView>,
+    val reachability: Int,
+    val approved: Boolean,
+    val blocked: Boolean,
+    val pendingIncoming: Boolean,
+    val pendingOutgoing: Boolean,
+    val nearby: Boolean,
 )
 
 data class BluetoothPeerView(
@@ -173,6 +195,7 @@ data class EngineSnapshot(
     val inviteCode: String,
     val tcpPort: Int,
     val contacts: List<ContactView>,
+    val contactGroups: List<ContactGroupView> = emptyList(),
     val discovered: List<DiscoveredPeer>,
     val nearbyVisible: Boolean,
     val registeredApps: List<String>,
@@ -185,8 +208,8 @@ data class EngineSnapshot(
     val log: List<String>,
     val options: ConnectionOptions = ConnectionOptions(),
     val appConnections: List<AppConnectionView> = emptyList(),
-    val profileImagePath: String = "",
     val photoSync: PhotoSyncMode = PhotoSyncMode.OFF,
+    val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
 )
 
 /**
@@ -200,6 +223,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val identity: Identity = Identity.loadOrCreate(appContext)
     val profile = ProfileStore(appContext)
+    val localDeviceKind: DeviceKind by lazy { DeviceKind.detect(appContext) }
     val contacts = ContactStore(appContext) { refresh() }
     private val notifier = RequestNotifier(appContext)
     private val prefs = appContext.getSharedPreferences("mithaq", Context.MODE_PRIVATE)
@@ -247,6 +271,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val discovery = LanDiscovery(
         identity = identity,
         localDisplayName = { displayName() },
+        localDeviceKind = { localDeviceKind.id },
         tcpPort = { transport.port },
         contacts = contacts,
         discoverable = ::isVisible,
@@ -270,6 +295,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         scope = scope,
         localApps = ::registeredAppIds,
         localDisplayName = ::displayName,
+        localDeviceKind = { localDeviceKind.id },
         host = this,
         hasActiveStreams = ::hasOpenStreams,
         options = { options },
@@ -616,20 +642,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
-    fun profileImagePath(): String = profile.avatarPath
-
-    fun setProfileImage(path: String) {
-        profile.avatarPath = path
-        refresh()
-    }
-
     fun setContactAvatar(contactId: String, path: String) {
         contacts.setAvatar(contactId, path)
-        refresh()
-    }
-
-    fun clearProfileImage() {
-        profile.avatarPath = ""
         refresh()
     }
 
@@ -707,6 +721,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             displayName = displayName(),
             publicKey = identity.publicKey,
             endpoints = endpoints,
+            deviceKind = localDeviceKind.id,
         )
     }
 
@@ -738,6 +753,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             peer.endpoint,
             approved = false,
             pendingOutgoing = true,
+            deviceKind = peer.deviceKind,
         )
         return when (result) {
             is AddContactResult.Added -> {
@@ -773,6 +789,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 .put("cid", identity.contactId)
                 .put("pk", Base64.encodeToString(identity.publicKey, Base64.NO_WRAP))
                 .put("name", displayName())
+                .put("kind", localDeviceKind.id)
                 .toString()
         }.getOrNull()
     }
@@ -839,6 +856,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             null,
             approved = false,
             pendingOutgoing = true,
+            deviceKind = ticket.deviceKind,
         )
         val contact = when (result) {
             is AddContactResult.Added -> result.contact
@@ -2048,42 +2066,67 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private fun buildSnapshot(): EngineSnapshot {
         val apps = callbacks.keys.sorted()
         val discoveredIds = discovery.known().mapTo(HashSet()) { it.contactId }
+        val contactViews = contacts.all().map { contact ->
+            val activeEndpoint = connections.activeEndpoint(contact.contactId)
+            val activePath = connections.activePath(contact.contactId)
+            ContactView(
+                contactId = contact.contactId,
+                displayName = contact.alias.ifBlank { contact.displayName },
+                peerDisplayName = contact.displayName,
+                reachability = connections.currentReachability(contact.contactId),
+                remoteApps = remoteApps[contact.contactId] ?: contact.remoteApps,
+                endpoint = (activeEndpoint ?: contact.lastEndpoint)?.label(),
+                transport = connections.activeTransport(contact.contactId)?.label,
+                pathKind = activePath?.kind,
+                pathAddress = activePath?.address,
+                blocked = contact.blocked,
+                addedAtEpochMs = contact.addedAtEpochMs,
+                lastConnectedAtEpochMs = contact.lastConnectedAtEpochMs,
+                nearby = contact.contactId in discoveredIds,
+                approved = contact.approved,
+                pendingIncoming = contact.pendingIncoming,
+                pendingOutgoing = contact.pendingOutgoing,
+                requestedAtEpochMs = contact.requestedAtEpochMs,
+                paths = pathsFor(contact.contactId),
+                phoneContactId = contact.phoneContactId,
+                phoneContactName = contact.phoneContactName,
+                avatarPath = contact.avatarPath,
+                avatarOrigin = contact.avatarOrigin,
+                avatarSyncedHash = contact.avatarSyncedHash,
+                avatarPhoneHash = contact.avatarPhoneHash,
+                phonePhotoSetByUs = contact.phonePhotoSetByUs,
+                deviceKind = DeviceKind.from(contact.deviceKind, contact.displayName),
+            )
+        }
+        val contactGroups = contactViews
+            .groupBy { view ->
+                if (view.phoneContactId != 0L) "phone:${view.phoneContactId}"
+                else "device:${view.contactId}"
+            }
+            .map { (groupId, devices) ->
+                val first = devices.first()
+                ContactGroupView(
+                    groupId = groupId,
+                    displayName = first.phoneContactName.ifBlank { first.displayName },
+                    phoneContactId = first.phoneContactId,
+                    phoneContactName = first.phoneContactName,
+                    avatarPath = devices.firstOrNull { it.avatarPath.isNotBlank() }?.avatarPath.orEmpty(),
+                    devices = devices,
+                    reachability = devices.maxOf { it.reachability },
+                    approved = devices.all { it.approved },
+                    blocked = devices.all { it.blocked },
+                    pendingIncoming = devices.any { it.pendingIncoming },
+                    pendingOutgoing = devices.any { it.pendingOutgoing },
+                    nearby = devices.any { it.nearby },
+                )
+            }
         return EngineSnapshot(
             contactId = identity.contactId,
             displayName = displayName(),
             inviteCode = inviteCode(),
             tcpPort = transport.port,
-            contacts = contacts.all().map { contact ->
-                val activeEndpoint = connections.activeEndpoint(contact.contactId)
-                val activePath = connections.activePath(contact.contactId)
-                ContactView(
-                    contactId = contact.contactId,
-                    displayName = contact.alias.ifBlank { contact.displayName },
-                    peerDisplayName = contact.displayName,
-                    reachability = connections.currentReachability(contact.contactId),
-                    remoteApps = remoteApps[contact.contactId] ?: contact.remoteApps,
-                    endpoint = (activeEndpoint ?: contact.lastEndpoint)?.label(),
-                    transport = connections.activeTransport(contact.contactId)?.label,
-                    pathKind = activePath?.kind,
-                    pathAddress = activePath?.address,
-                    blocked = contact.blocked,
-                    addedAtEpochMs = contact.addedAtEpochMs,
-                    lastConnectedAtEpochMs = contact.lastConnectedAtEpochMs,
-                    nearby = contact.contactId in discoveredIds,
-                    approved = contact.approved,
-                    pendingIncoming = contact.pendingIncoming,
-                    pendingOutgoing = contact.pendingOutgoing,
-                    requestedAtEpochMs = contact.requestedAtEpochMs,
-                    paths = pathsFor(contact.contactId),
-                    phoneContactId = contact.phoneContactId,
-                    phoneContactName = contact.phoneContactName,
-                    avatarPath = contact.avatarPath,
-                    avatarOrigin = contact.avatarOrigin,
-                    avatarSyncedHash = contact.avatarSyncedHash,
-                    avatarPhoneHash = contact.avatarPhoneHash,
-                    phonePhotoSetByUs = contact.phonePhotoSetByUs,
-                )
-            },
+            contacts = contactViews,
+            contactGroups = contactGroups,
             discovered = discovery.known(),
             nearbyVisible = discoverable,
             registeredApps = apps,
@@ -2111,8 +2154,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             log = synchronized(logLock) { logLines.toList() },
             options = options,
             appConnections = appConnectionViews(),
-            profileImagePath = profile.avatarPath,
             photoSync = photoSync,
+            deviceKind = localDeviceKind,
         )
     }
 
@@ -2134,8 +2177,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         log = emptyList(),
         options = options,
         appConnections = emptyList(),
-        profileImagePath = profile.avatarPath,
         photoSync = photoSync,
+        deviceKind = localDeviceKind,
     )
 
     companion object {

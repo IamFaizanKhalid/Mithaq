@@ -14,6 +14,7 @@ data class PairingTicket(
     val contactId: String,
     val publicKey: ByteArray,
     val displayName: String,
+    val deviceKind: String = "",
 ) {
     companion object {
         fun parse(raw: String): PairingTicket? {
@@ -25,7 +26,13 @@ data class PairingTicket(
             if (key.size != 32) return null
             if (ContactId.fromPublicKey(key) != contactId) return null
             val name = json.optString("name").trim().take(64).ifBlank { "Mithaq peer" }
-            return PairingTicket(raw.trim(), contactId, key, name)
+            return PairingTicket(
+                raw.trim(),
+                contactId,
+                key,
+                name,
+                json.optString("kind"),
+            )
         }
     }
 }

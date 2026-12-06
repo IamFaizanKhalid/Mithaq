@@ -60,7 +60,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -105,7 +104,9 @@ import com.iamfaizankhalid.mithaq.core.AppConnectionView
 import com.iamfaizankhalid.mithaq.core.AppView
 import com.iamfaizankhalid.mithaq.core.ConnectionOptions
 import com.iamfaizankhalid.mithaq.core.PhotoSyncMode
+import com.iamfaizankhalid.mithaq.core.ContactGroupView
 import com.iamfaizankhalid.mithaq.core.ContactView
+import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.DiagCheck
 import com.iamfaizankhalid.mithaq.core.DiagStatus
 import com.iamfaizankhalid.mithaq.core.PathView
@@ -206,8 +207,6 @@ private fun requestDeviceAuth(
         onFallback(intent)
     }
 }
-
-private const val PROFILE_AVATAR = "__profile__"
 
 private enum class Tab(val label: String) {
     CONTACTS("Contacts"),
@@ -340,11 +339,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                         if (path == null) {
                             notify("Could not save that image")
                         } else {
-                            if (target == PROFILE_AVATAR) {
-                                engine.setProfileImage(path)
-                            } else {
-                                engine.setContactAvatar(target, path)
-                            }
+                            engine.setContactAvatar(target, path)
                             notify("Photo updated")
                         }
                     }
@@ -693,7 +688,6 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 engine = engine,
                 modifier = Modifier.fillMaxSize().padding(padding),
                 onChangeName = { showName = true },
-                onAvatarOptions = { photoMenu = PROFILE_AVATAR },
                 onNotify = ::notify,
                 onOpenDiagnostics = { showDiagnostics = true },
                 onOpenIroh = { showIroh = true },
@@ -776,18 +770,12 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     }
 
     photoMenu?.let { target ->
-        val profileTarget = target == PROFILE_AVATAR
-        val contact = if (profileTarget) {
-            null
-        } else {
-            state.contacts.firstOrNull { it.contactId == target }
-        }
-        if (profileTarget || contact != null) {
-            val menuName = if (profileTarget) state.displayName else contact!!.displayName
-            val menuPath = if (profileTarget) state.profileImagePath else contact!!.avatarPath
+        val contact = state.contacts.firstOrNull { it.contactId == target }
+        if (contact != null) {
+            val menuPath = contact.avatarPath
             AvatarOptionsDialog(
-                name = menuName,
-                subtitle = if (profileTarget) "Profile photo" else "Contact photo",
+                name = contact.displayName,
+                subtitle = "Contact photo",
                 imagePath = menuPath,
                 onDismiss = { photoMenu = null },
                 onView = {
@@ -800,22 +788,17 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 },
                 onRemove = {
                     photoMenu = null
-                    if (profileTarget) {
-                        engine.clearProfileImage()
-                        notify("Photo removed")
-                    } else {
-                        val phoneId = contact!!.phoneContactId
-                        scope.launch {
-                            val phoneHash = withContext(Dispatchers.IO) {
-                                if (phoneId != 0L) {
-                                    ContactPhotos.currentPhonePhotoHash(context, phoneId)
-                                } else {
-                                    ""
-                                }
+                    val phoneId = contact.phoneContactId
+                    scope.launch {
+                        val phoneHash = withContext(Dispatchers.IO) {
+                            if (phoneId != 0L) {
+                                ContactPhotos.currentPhonePhotoHash(context, phoneId)
+                            } else {
+                                ""
                             }
-                            engine.clearContactAvatar(target, phoneHash)
-                            notify("Photo removed")
                         }
+                        engine.clearContactAvatar(target, phoneHash)
+                        notify("Photo removed")
                     }
                 },
             )
@@ -953,6 +936,7 @@ private fun ContactsScreen(
         }
     } else {
         val requests = state.contacts.filter { it.pendingIncoming }
+        var expandedGroups by remember { mutableStateOf<Set<String>>(emptySet()) }
         LazyColumn(
             modifier = modifier,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
@@ -977,15 +961,31 @@ private fun ContactsScreen(
                 item { Spacer(Modifier.height(8.dp)) }
             }
             item {
+                val count = state.contactGroups.size
                 Text(
-                    "${state.contacts.size} ${if (state.contacts.size == 1) "contact" else "contacts"}",
+                    "$count ${if (count == 1) "contact" else "contacts"}",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
                 )
             }
-            items(state.contacts, key = { it.contactId }) { contact ->
-                ContactRow(contact, onClick = { onOpen(contact.contactId) })
+            items(state.contactGroups, key = { it.groupId }) { group ->
+                ContactGroupRow(
+                    group = group,
+                    expanded = group.groupId in expandedGroups,
+                    onOpenDevice = onOpen,
+                    onToggle = {
+                        if (group.devices.size == 1) {
+                            onOpen(group.devices.first().contactId)
+                        } else {
+                            expandedGroups = if (group.groupId in expandedGroups) {
+                                expandedGroups - group.groupId
+                            } else {
+                                expandedGroups + group.groupId
+                            }
+                        }
+                    },
+                )
             }
             item { Spacer(Modifier.height(72.dp)) }
         }
@@ -1006,7 +1006,11 @@ private fun RequestRow(
     ) {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Avatar(contact.displayName, imagePath = contact.avatarPath)
+                Avatar(
+                    contact.displayName,
+                    imagePath = contact.avatarPath,
+                    fallback = contact.deviceKind,
+                )
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -1031,39 +1035,96 @@ private fun RequestRow(
 }
 
 @Composable
-private fun ContactRow(contact: ContactView, onClick: () -> Unit) {
+private fun ContactGroupRow(
+    group: ContactGroupView,
+    expanded: Boolean,
+    onOpenDevice: (String) -> Unit,
+    onToggle: () -> Unit,
+) {
+    val single = group.devices.singleOrNull()
     Card(
-        onClick = onClick,
+        onClick = onToggle,
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Avatar(contact.displayName, imagePath = contact.avatarPath)
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    contact.displayName,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Medium,
-                )
-                Spacer(Modifier.height(2.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier
-                            .size(8.dp)
-                            .background(contactStatusColor(contact), CircleShape),
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (single != null) {
+                    Avatar(
+                        single.displayName,
+                        imagePath = single.avatarPath,
+                        fallback = single.deviceKind,
                     )
-                    Spacer(Modifier.width(6.dp))
+                } else if (group.avatarPath.isNotBlank()) {
+                    Avatar(group.displayName, imagePath = group.avatarPath)
+                } else {
+                    DeviceIcon(DeviceKind.UNKNOWN)
+                }
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
                     Text(
-                        contactStatus(contact),
-                        style = MaterialTheme.typography.bodySmall,
+                        group.displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .background(contactGroupStatusColor(group), CircleShape),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            contactGroupStatus(group),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (group.devices.size > 1) {
+                    Text(
+                        if (expanded) "⌃" else "⌄",
+                        style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+            if (expanded && group.devices.size > 1) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                group.devices.forEach { device ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .clickable { onOpenDevice(device.contactId) }
+                            .padding(start = 28.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Avatar(
+                            device.displayName,
+                            size = 34,
+                            imagePath = device.avatarPath,
+                            fallback = device.deviceKind,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                device.displayName,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                "${device.deviceKind.label} · ${contactStatus(device)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1174,7 +1235,42 @@ private fun CropAvatarDialog(
 }
 
 @Composable
-private fun Avatar(name: String, size: Int = 44, imagePath: String? = null) {
+private fun DeviceIcon(kind: DeviceKind, size: Int = 44) {
+    val container = MaterialTheme.colorScheme.primaryContainer
+    val tint = MaterialTheme.colorScheme.onPrimaryContainer
+    Box(
+        Modifier
+            .size(size.dp)
+            .clip(CircleShape)
+            .background(container),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painter = painterResource(kind.iconRes()),
+            contentDescription = kind.label,
+            tint = tint,
+            modifier = Modifier.size((size * 0.52f).dp),
+        )
+    }
+}
+
+private fun DeviceKind.iconRes(): Int = when (this) {
+    DeviceKind.PHONE -> R.drawable.ic_device_phone
+    DeviceKind.TABLET -> R.drawable.ic_device_tablet
+    DeviceKind.LAPTOP -> R.drawable.ic_device_laptop
+    DeviceKind.TV -> R.drawable.ic_device_tv
+    DeviceKind.WATCH -> R.drawable.ic_device_watch
+    DeviceKind.CAR -> R.drawable.ic_device_car
+    DeviceKind.UNKNOWN -> R.drawable.ic_device_hub
+}
+
+@Composable
+private fun Avatar(
+    name: String,
+    size: Int = 44,
+    imagePath: String? = null,
+    fallback: DeviceKind? = null,
+) {
     val bitmap = remember(imagePath, imagePath?.let { File(it).lastModified() }) {
         imagePath?.takeIf { it.isNotBlank() }?.let {
             runCatching { BitmapFactory.decodeFile(it) }.getOrNull()
@@ -1187,6 +1283,10 @@ private fun Avatar(name: String, size: Int = 44, imagePath: String? = null) {
             contentScale = ContentScale.Crop,
             modifier = Modifier.size(size.dp).clip(CircleShape),
         )
+        return
+    }
+    if (fallback != null) {
+        DeviceIcon(fallback, size)
         return
     }
     val palette = listOf(
@@ -2469,7 +2569,6 @@ private fun SettingsScreen(
     engine: MithaqEngine,
     modifier: Modifier,
     onChangeName: () -> Unit,
-    onAvatarOptions: () -> Unit,
     onNotify: (String) -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenIroh: () -> Unit,
@@ -2500,16 +2599,7 @@ private fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth().padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Box(
-                            Modifier.size(56.dp).clip(CircleShape).clickable(onClick = onAvatarOptions),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Avatar(
-                                state.displayName,
-                                size = 56,
-                                imagePath = state.profileImagePath,
-                            )
-                        }
+                        DeviceIcon(state.deviceKind, size = 56)
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2552,42 +2642,6 @@ private fun SettingsScreen(
                         iconRes = R.drawable.ic_restore,
                         title = "Restore identity",
                         onClick = onOpenRestore,
-                    )
-                }
-            }
-        }
-
-        item {
-            SectionLabel("Contact photos")
-            SettingsCard {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Text("Sync with phone contacts", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        "Off by default. Choose which photo wins.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    PhotoSyncChoice(
-                        title = "Off",
-                        subtitle = "Leave both photos alone",
-                        mode = PhotoSyncMode.OFF,
-                        selected = state.photoSync,
-                        onSelect = engine::setPhotoSync,
-                    )
-                    PhotoSyncChoice(
-                        title = "Phone to Mithaq",
-                        subtitle = "Import the phone contact photo",
-                        mode = PhotoSyncMode.PHONE_TO_MITHAQ,
-                        selected = state.photoSync,
-                        onSelect = engine::setPhotoSync,
-                    )
-                    PhotoSyncChoice(
-                        title = "Mithaq to phone",
-                        subtitle = "Write the Mithaq avatar to the phone contact",
-                        mode = PhotoSyncMode.MITHAQ_TO_PHONE,
-                        selected = state.photoSync,
-                        onSelect = engine::setPhotoSync,
                     )
                 }
             }
@@ -2655,7 +2709,7 @@ private fun SettingsScreen(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
                     title = "Wi-Fi Direct",
-                    subtitle = "Peer-to-peer without a router",
+                    subtitle = "Fallback only; Android asks the other device",
                     enabled = state.options.wifiDirect,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(wifiDirect = it)) },
                 )
@@ -2695,6 +2749,11 @@ private fun SettingsScreen(
                     title = "Import contacts from the phonebook",
                     subtitle = "Find contacts that already have a Mithaq identity saved.",
                     onClick = onImportPhoneContacts,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                PhotoSyncSelector(
+                    selected = state.photoSync,
+                    onSelect = engine::setPhotoSync,
                 )
             }
         }
@@ -3217,30 +3276,61 @@ private fun PublicKeyPill(key: String, onCopy: () -> Unit) {
     }
 }
 
+private data class PhotoSyncOption(
+    val mode: PhotoSyncMode,
+    val title: String,
+    val subtitle: String,
+)
+
+private val photoSyncOptions = listOf(
+    PhotoSyncOption(PhotoSyncMode.OFF, "Off", "Leave both photos alone"),
+    PhotoSyncOption(PhotoSyncMode.PHONE_TO_MITHAQ, "Phone to Mithaq", "Import the phone contact photo"),
+    PhotoSyncOption(PhotoSyncMode.MITHAQ_TO_PHONE, "Mithaq to phone", "Write the Mithaq photo to the phone contact"),
+)
+
 @Composable
-private fun PhotoSyncChoice(
-    title: String,
-    subtitle: String,
-    mode: PhotoSyncMode,
+private fun PhotoSyncSelector(
     selected: PhotoSyncMode,
     onSelect: (PhotoSyncMode) -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onSelect(mode) }
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RadioButton(selected = selected == mode, onClick = { onSelect(mode) })
-        Spacer(Modifier.width(4.dp))
-        Column {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+    var expanded by remember { mutableStateOf(false) }
+    val current = photoSyncOptions.firstOrNull { it.mode == selected } ?: photoSyncOptions.first()
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
+        Text("Sync photo to phone contacts", style = MaterialTheme.typography.bodyLarge)
+        Text(
+            current.subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        Box {
+            OutlinedButton(
+                onClick = { expanded = true },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(current.title, modifier = Modifier.weight(1f), textAlign = TextAlign.Start)
+                Text("⌄")
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                photoSyncOptions.forEach { option ->
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text(option.title)
+                                Text(
+                                    option.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        },
+                        onClick = {
+                            onSelect(option.mode)
+                            expanded = false
+                        },
+                    )
+                }
+            }
         }
     }
 }
@@ -3514,6 +3604,7 @@ private fun ContactDialog(
                                     contact.displayName,
                                     size = 84,
                                     imagePath = contact.avatarPath,
+                                    fallback = contact.deviceKind,
                                 )
                             }
                             Spacer(Modifier.height(12.dp))
@@ -4259,6 +4350,26 @@ private val bluetoothAddress = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 
 private fun ContactView.usesBluetooth(): Boolean =
     endpoint?.substringBeforeLast(":")?.let { bluetoothAddress.matches(it) } == true
+
+private fun contactGroupStatus(group: ContactGroupView): String {
+    val deviceCount = group.devices.size
+    val prefix = if (deviceCount > 1) "$deviceCount devices · " else ""
+    return prefix + when {
+        group.pendingIncoming -> "Wants to connect"
+        group.pendingOutgoing -> "Waiting for approval"
+        group.blocked -> "Blocked"
+        group.nearby && group.reachability == Reachability.UNKNOWN -> "Nearby"
+        else -> statusLabel(group.reachability)
+    }
+}
+
+@Composable
+private fun contactGroupStatusColor(group: ContactGroupView): Color = when {
+    group.pendingIncoming -> MaterialTheme.colorScheme.error
+    group.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
+    group.blocked -> MaterialTheme.colorScheme.outline
+    else -> statusColor(group.reachability)
+}
 
 private fun contactStatus(contact: ContactView): String = when {
     contact.pendingIncoming -> "Wants to connect"

@@ -23,6 +23,7 @@ data class DiscoveredPeer(
     val endpoint: Endpoint,
     val lastSeenEpochMs: Long,
     val publicKeyBase64: String,
+    val deviceKind: String = "",
 )
 
 /**
@@ -40,6 +41,7 @@ data class DiscoveredPeer(
 class LanDiscovery(
     private val identity: Identity,
     private val localDisplayName: () -> String,
+    private val localDeviceKind: () -> String = { "" },
     private val tcpPort: () -> Int,
     private val contacts: ContactStore,
     private val discoverable: () -> Boolean = { true },
@@ -262,6 +264,7 @@ class LanDiscovery(
             .put("key", identity.identityKeyBase64())
             .put("port", tcpPort())
             .apply {
+                localDeviceKind().takeIf { it.isNotBlank() }?.let { put("kind", it) }
                 externalPort().takeIf { it in 1..65535 }?.let { put("extPort", it) }
                 externalHost()?.takeIf { it.isNotBlank() }?.let { put("extHost", it) }
             }
@@ -319,6 +322,7 @@ class LanDiscovery(
             endpoint = Endpoint(host, port),
             lastSeenEpochMs = System.currentTimeMillis(),
             publicKeyBase64 = key,
+            deviceKind = json.optString("kind"),
         )
         val isNew = synchronized(discovered) {
             val previous = discovered.put(contactId, peer)
@@ -326,6 +330,7 @@ class LanDiscovery(
         }
         if (contacts.get(contactId) != null) {
             contacts.updateEndpoint(contactId, peer.endpoint)
+            contacts.setDeviceKind(contactId, peer.deviceKind)
         }
         if (isNew) {
             if (contacts.get(contactId) != null) {
