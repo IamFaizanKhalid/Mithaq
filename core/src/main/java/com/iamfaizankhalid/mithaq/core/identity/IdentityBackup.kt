@@ -21,6 +21,9 @@ import javax.crypto.spec.SecretKeySpec
 object IdentityBackup {
     data class Backup(val identity: Identity, val displayName: String)
 
+    /** The password did not decrypt the AES-GCM blob (tag mismatch). */
+    class WrongPasswordException : Exception("Incorrect password")
+
     private const val PREFIX = "mithaq-key:v1:"
     private const val PREFIX_ENCRYPTED = "mithaq-key:v1e:"
     private const val ITERATIONS = 150_000
@@ -78,7 +81,11 @@ object IdentityBackup {
                     deriveKey(password, salt),
                     GCMParameterSpec(TAG_BITS, iv),
                 )
-                cipher.doFinal(sealed)
+                try {
+                    cipher.doFinal(sealed)
+                } catch (e: java.security.GeneralSecurityException) {
+                    throw WrongPasswordException()
+                }
             }
             trimmed.startsWith(PREFIX) -> unb64(trimmed.removePrefix(PREFIX))
             else -> throw IllegalArgumentException("That is not a Mithaq identity backup")

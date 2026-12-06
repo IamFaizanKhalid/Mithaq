@@ -122,6 +122,17 @@ object PhoneContacts {
         nameOf(context, contactId)?.let { Link(contactId, it) }
     }.getOrNull()
 
+    /** The Mithaq ID already stored on this phone contact, if any. */
+    fun storedIdentity(context: Context, phoneContactId: Long): String? = runCatching {
+        context.contentResolver.query(
+            ContactsContract.Data.CONTENT_URI,
+            arrayOf(ContactsContract.Data.DATA1),
+            "${ContactsContract.Data.CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+            arrayOf(phoneContactId.toString(), MIME),
+            null,
+        )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    }.getOrNull()
+
     fun savedIdentities(context: Context): List<Saved> = runCatching {
         val result = LinkedHashMap<String, Saved>()
         context.contentResolver.query(

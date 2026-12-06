@@ -266,7 +266,11 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     // contact changes or its details are opened, so phone-side edits arrive
     // without the user doing anything.
     LaunchedEffect(state.contacts, selectedId) {
-        val linked = state.contacts.filter { it.phoneContactId != 0L }
+        // One phone contact belongs to one Mithaq contact. Ignore legacy
+        // duplicates so two avatars cannot keep rewriting the same photo.
+        val linked = state.contacts
+            .filter { it.phoneContactId != 0L }
+            .distinctBy { it.phoneContactId }
         if (linked.isEmpty()) return@LaunchedEffect
         val results = withContext(Dispatchers.IO) {
             linked.mapNotNull { contact ->
@@ -513,6 +517,25 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         val link = PhoneContacts.selected(context, uri)
         if (link == null) {
             notify("Could not read that phone contact")
+            return@rememberLauncherForActivityResult
+        }
+        val owner = state.contacts.firstOrNull {
+            it.phoneContactId == link.contactId && it.contactId != id
+        }
+        if (owner != null) {
+            notify("${link.displayName} is already linked to ${owner.displayName}")
+            return@rememberLauncherForActivityResult
+        }
+        val storedId = PhoneContacts.storedIdentity(context, link.contactId)
+        if (!storedId.isNullOrBlank() && storedId != id) {
+            val holder = state.contacts.firstOrNull { it.contactId == storedId }
+            notify(
+                if (holder != null) {
+                    "${link.displayName} already holds ${holder.displayName}"
+                } else {
+                    "${link.displayName} already holds another Mithaq identity"
+                },
+            )
             return@rememberLauncherForActivityResult
         }
         val saved = PhoneContacts.save(context, link, id, key, contact.displayName)
@@ -1595,7 +1618,16 @@ private fun RestoreIdentityScreen(
                 restored = true
                 onNotify("Identity restored")
             }
-            .onFailure { error = it.message ?: "Could not restore that identity" }
+            .onFailure {
+                error = when {
+                    it is IdentityBackup.WrongPasswordException ->
+                        "Wrong password. Check it and try again."
+                    needsPassword ->
+                        "Could not decrypt this backup. Check the password and try again."
+                    else ->
+                        "This backup is damaged or incomplete."
+                }
+            }
     }
 
     val pickFile = rememberLauncherForActivityResult(
@@ -1873,6 +1905,7 @@ private fun QrShareScreen(
             statusColor = StandbyPathAmber
         }
     }
+    val readyPairing = pairing.takeIf { canPair && !creating && pairingError == null }
 
     ScreenDialog(onDismiss = onDismiss) {
         ScreenHeader("Share", onDismiss)
@@ -1903,75 +1936,75 @@ private fun QrShareScreen(
                                 color = statusColor,
                             )
                         }
-                        Spacer(Modifier.height(28.dp))
-                        Text(
-                            "RECEIVE CODE",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.5.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(10.dp))
                         when {
-                            !canPair -> Text(
-                                "Pairing codes are disabled. Enable Iroh and Rendezvous in Settings.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            creating -> Text("Creating code…", style = MaterialTheme.typography.bodyLarge)
-                            pairingError != null -> Text(
-                                pairingError!!,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                            pairing != null -> {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        pairing!!.code.chunked(3).joinToString(" "),
-                                        style = MaterialTheme.typography.displaySmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    IconButton(onClick = { copy(pairing!!.code, "Code copied") }) {
-                                        Icon(
-                                            painterResource(R.drawable.ic_copy),
-                                            contentDescription = "Copy code",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    OutlinedButton(
-                                        onClick = { createCode(force = true) },
-                                        enabled = !creating,
-                                        shape = CircleShape,
-                                        contentPadding = PaddingValues(10.dp),
-                                    ) {
-                                        Icon(
-                                            painterResource(R.drawable.ic_refresh),
-                                            contentDescription = "New code",
-                                        )
-                                    }
-                                }
-                                Spacer(Modifier.height(14.dp))
-                                Box(
-                                    Modifier.fillMaxWidth().height(6.dp)
-                                        .background(MaterialTheme.colorScheme.outlineVariant, CircleShape),
-                                ) {
-                                    Box(
-                                        Modifier.fillMaxWidth(progress.value).height(6.dp)
-                                            .background(ActivePathGreen, CircleShape),
-                                    )
-                                }
-                                Spacer(Modifier.height(8.dp))
+                            !canPair -> {
+                                Spacer(Modifier.height(10.dp))
                                 Text(
-                                    "Expires at ${expiryLabel(pairing!!.expiresAt)}",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    "Pairing codes are disabled. Enable Iroh and Rendezvous in Settings.",
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            else -> Text(
-                                "No pairing code",
-                                style = MaterialTheme.typography.bodySmall,
+                            pairingError != null -> {
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    pairingError!!,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                        if (readyPairing != null) {
+                            Spacer(Modifier.height(28.dp))
+                            Text(
+                                "RECEIVE CODE",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    readyPairing.code.chunked(3).joinToString(" "),
+                                    style = MaterialTheme.typography.displaySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                IconButton(onClick = { copy(readyPairing.code, "Code copied") }) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_copy),
+                                        contentDescription = "Copy code",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { createCode(force = true) },
+                                    enabled = !creating,
+                                    shape = CircleShape,
+                                    contentPadding = PaddingValues(10.dp),
+                                ) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_refresh),
+                                        contentDescription = "New code",
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(14.dp))
+                            Box(
+                                Modifier.fillMaxWidth().height(6.dp)
+                                    .background(MaterialTheme.colorScheme.outlineVariant, CircleShape),
+                            ) {
+                                Box(
+                                    Modifier.fillMaxWidth(progress.value).height(6.dp)
+                                        .background(ActivePathGreen, CircleShape),
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Expires at ${expiryLabel(readyPairing.expiresAt)}",
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
@@ -3099,36 +3132,11 @@ private fun PublicKeyPill(key: String, onCopy: () -> Unit) {
             copied = false
         }
     }
-    Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer,
-    ) {
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .clickable {
-                    onCopy()
-                    copied = true
-                }
-                .padding(horizontal = 6.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer,
         ) {
-            if (copied) {
-                Icon(
-                    imageVector = Icons.Filled.Check,
-                    contentDescription = "Copy public key",
-                    tint = ActivePathGreen,
-                    modifier = Modifier.size(13.dp),
-                )
-            } else {
-                Icon(
-                    painter = painterResource(R.drawable.ic_copy),
-                    contentDescription = "Copy public key",
-                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.size(13.dp),
-                )
-            }
-            Spacer(Modifier.width(5.dp))
             Text(
                 short,
                 style = MaterialTheme.typography.labelSmall,
@@ -3137,7 +3145,35 @@ private fun PublicKeyPill(key: String, onCopy: () -> Unit) {
                 letterSpacing = 0.4.sp,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                 maxLines = 1,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             )
+        }
+        Spacer(Modifier.width(2.dp))
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable {
+                    onCopy()
+                    copied = true
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (copied) {
+                Icon(
+                    imageVector = Icons.Filled.Check,
+                    contentDescription = "Copy public key",
+                    tint = ActivePathGreen,
+                    modifier = Modifier.size(17.dp),
+                )
+            } else {
+                Icon(
+                    painter = painterResource(R.drawable.ic_copy),
+                    contentDescription = "Copy public key",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                    modifier = Modifier.size(17.dp),
+                )
+            }
         }
     }
 }
