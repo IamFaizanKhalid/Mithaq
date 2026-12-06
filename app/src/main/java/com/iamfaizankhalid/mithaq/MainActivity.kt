@@ -22,13 +22,16 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -1308,26 +1311,44 @@ private fun ContactGroupRow(
             }
             if (expanded) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                group.devices.forEach { device ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth()
-                            .clickable { onOpenDevice(device.contactId) }
-                            .padding(start = 28.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        DeviceIcon(device.deviceKind, size = 34)
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                device.displayName,
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                "${device.deviceKind.label} · ${contactStatus(device)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                ) {
+                    Box(
+                        Modifier
+                            .padding(start = 39.dp)
+                            .fillMaxHeight()
+                            .width(1.dp)
+                            .background(MaterialTheme.colorScheme.outlineVariant),
+                    )
+                    Column(Modifier.weight(1f)) {
+                        group.devices.forEach { device ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable { onOpenDevice(device.contactId) }
+                                    .padding(start = 20.dp, end = 16.dp, top = 9.dp, bottom = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                DeviceIcon(device.deviceKind, size = 28)
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        device.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        contactStatus(device),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Text(
+                                    "›",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }
@@ -3142,8 +3163,6 @@ private fun AppDetailsDialog(
                     IconButton(onClick = onDismiss) {
                         Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
                     }
-                    AppAvatar(app.appId, size = 38)
-                    Spacer(Modifier.width(12.dp))
                     Text(
                         label,
                         style = MaterialTheme.typography.titleLarge,
@@ -3157,23 +3176,30 @@ private fun AppDetailsDialog(
                 ) {
                     item {
                         SettingsCard {
-                            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                                Text(
-                                    app.appId,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    appStatus(app),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = when {
-                                        app.revoked -> MaterialTheme.colorScheme.error
-                                        !app.approved -> MaterialTheme.colorScheme.tertiary
-                                        else -> MaterialTheme.colorScheme.primary
-                                    },
-                                )
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                AppAvatar(app.appId, size = 40)
+                                Spacer(Modifier.width(14.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        app.appId,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        appStatus(app),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = when {
+                                            app.revoked -> MaterialTheme.colorScheme.error
+                                            !app.approved -> MaterialTheme.colorScheme.tertiary
+                                            else -> MaterialTheme.colorScheme.primary
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -3933,24 +3959,18 @@ private fun PersonDialog(
                             Column(Modifier.fillMaxWidth()) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth()
-                                        .padding(start = 4.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+                                        .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    Text(
+                                        "Devices",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        modifier = Modifier.weight(1f),
+                                    )
                                     IconButton(onClick = { addingDevice = true }) {
                                         Icon(
                                             Icons.Filled.Add,
                                             contentDescription = "Add device",
-                                        )
-                                    }
-                                    Column(Modifier.weight(1f)) {
-                                        Text(
-                                            "Devices",
-                                            style = MaterialTheme.typography.titleSmall,
-                                        )
-                                        Text(
-                                            "All devices share this contact's name, photo and blocking.",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
                                 }
@@ -4086,10 +4106,17 @@ private fun PersonDialog(
                                         ) {
                                             AppAvatar(appId, size = 26)
                                             Spacer(Modifier.width(12.dp))
-                                            Text(
-                                                appLabel(appId),
-                                                style = MaterialTheme.typography.bodyLarge,
-                                            )
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    appLabel(appId),
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                )
+                                                Text(
+                                                    appId,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -4434,10 +4461,17 @@ private fun ContactDialog(
                                         ) {
                                             AppAvatar(appId, size = 26)
                                             Spacer(Modifier.width(12.dp))
-                                            Text(
-                                                appLabel(appId),
-                                                style = MaterialTheme.typography.bodyLarge,
-                                            )
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    appLabel(appId),
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                )
+                                                Text(
+                                                    appId,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -4517,19 +4551,75 @@ private fun ContactPickerDialog(
     onDismiss: () -> Unit,
     onPick: (ContactGroupView) -> Unit,
 ) {
-    AlertDialog(
+    var query by remember { mutableStateOf("") }
+    val needle = query.trim()
+    val filtered = people.filter {
+        needle.isEmpty() || it.displayName.contains(needle, ignoreCase = true)
+    }
+
+    androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column {
-                Text(
-                    explanation,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(10.dp))
-                LazyColumn(Modifier.heightIn(max = 340.dp)) {
-                    items(people, key = { it.groupId }) { person ->
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onDismiss) {
+                        Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
+                    }
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                    Text(
+                        explanation,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    SearchField(
+                        value = query,
+                        onValueChange = { query = it },
+                        placeholder = "Search contacts",
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    if (onAction != null) {
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable { onAction() }
+                                    .padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Filled.Add,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    actionLabel,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                            )
+                        }
+                    }
+                    items(filtered, key = { it.groupId }) { person ->
                         Row(
                             modifier = Modifier.fillMaxWidth()
                                 .clickable { onPick(person) }
@@ -4558,39 +4648,20 @@ private fun ContactPickerDialog(
                             }
                         }
                     }
-                    if (onAction != null) {
+                    if (filtered.isEmpty()) {
                         item {
-                            HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant,
+                            Text(
+                                "No contacts match your search.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 12.dp),
                             )
-                            Row(
-                                modifier = Modifier.fillMaxWidth()
-                                    .clickable { onAction() }
-                                    .padding(vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(
-                                    Icons.Filled.Add,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                                Spacer(Modifier.width(12.dp))
-                                Text(
-                                    actionLabel,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            }
                         }
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        },
-    )
+        }
+    }
 }
 
 private fun formatTime(epochMs: Long): String {
