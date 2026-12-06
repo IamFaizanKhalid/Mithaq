@@ -32,6 +32,14 @@ data class Contact(
     val phoneContactId: Long = 0L,
     val phoneContactName: String = "",
     val avatarPath: String = "",
+    /** "app" when set inside Mithaq, "phone" when imported from Contacts. */
+    val avatarOrigin: String = "",
+    /** Hash of the Mithaq image at the last successful phone sync. */
+    val avatarSyncedHash: String = "",
+    /** Hash of the phone photo at the last successful phone sync. */
+    val avatarPhoneHash: String = "",
+    /** True only while the phone photo is one Mithaq wrote. */
+    val phonePhotoSetByUs: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("contactId", contactId)
@@ -49,6 +57,10 @@ data class Contact(
         .put("phoneContactId", phoneContactId)
         .put("phoneContactName", phoneContactName)
         .put("avatarPath", avatarPath)
+        .put("avatarOrigin", avatarOrigin)
+        .put("avatarSyncedHash", avatarSyncedHash)
+        .put("avatarPhoneHash", avatarPhoneHash)
+        .put("phonePhotoSetByUs", phonePhotoSetByUs)
         .apply {
             irohTicket?.let { put("iroh", it) }
             lastEndpoint?.let {
@@ -95,6 +107,10 @@ data class Contact(
                 phoneContactId = json.optLong("phoneContactId", 0L),
                 phoneContactName = json.optString("phoneContactName"),
                 avatarPath = json.optString("avatarPath"),
+                avatarOrigin = json.optString("avatarOrigin"),
+                avatarSyncedHash = json.optString("avatarSyncedHash"),
+                avatarPhoneHash = json.optString("avatarPhoneHash"),
+                phonePhotoSetByUs = json.optBoolean("phonePhotoSetByUs", false),
             )
         }
     }
@@ -207,8 +223,32 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
     fun setAvatar(contactId: String, path: String) {
         synchronized(lock) {
             val existing = contacts[contactId] ?: return
-            if (existing.avatarPath == path) return
-            contacts[contactId] = existing.copy(avatarPath = path)
+            if (existing.avatarPath == path && existing.avatarOrigin == "app") return
+            contacts[contactId] = existing.copy(avatarPath = path, avatarOrigin = "app")
+            persist()
+        }
+        onChange()
+    }
+
+    fun applyPhotoSync(
+        contactId: String,
+        path: String,
+        origin: String,
+        syncedHash: String,
+        phoneHash: String,
+        setByUs: Boolean,
+    ) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            val updated = existing.copy(
+                avatarPath = path,
+                avatarOrigin = origin,
+                avatarSyncedHash = syncedHash,
+                avatarPhoneHash = phoneHash,
+                phonePhotoSetByUs = setByUs,
+            )
+            if (updated == existing) return
+            contacts[contactId] = updated
             persist()
         }
         onChange()

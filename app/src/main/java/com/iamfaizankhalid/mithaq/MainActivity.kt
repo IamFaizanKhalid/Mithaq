@@ -259,6 +259,31 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         }
     }
 
+    // Keep linked phone photos and Mithaq avatars in sync. Re-runs when a
+    // contact changes or its details are opened, so phone-side edits arrive
+    // without the user doing anything.
+    LaunchedEffect(state.contacts, selectedId) {
+        val linked = state.contacts.filter { it.phoneContactId != 0L }
+        if (linked.isEmpty()) return@LaunchedEffect
+        val results = withContext(Dispatchers.IO) {
+            linked.mapNotNull { contact ->
+                ContactPhotos.sync(context, contact)?.let { contact.contactId to it }
+            }
+        }
+        results.forEach { (id, sync) ->
+            if (sync.changed) {
+                engine.applyContactPhotoSync(
+                    id,
+                    sync.path,
+                    sync.origin,
+                    sync.syncedHash,
+                    sync.phoneHash,
+                    sync.setByUs,
+                )
+            }
+        }
+    }
+
     var avatarTarget by remember { mutableStateOf<String?>(null) }
     var cropSource by remember { mutableStateOf<Bitmap?>(null) }
     var cropTarget by remember { mutableStateOf<String?>(null) }
@@ -714,6 +739,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                     selectedId = null
                 },
                 onSyncPhoneContact = { startPhoneSync(contact.contactId) },
+                connectionSpeed = connectionSpeed(contact.contactId, state.appConnections),
             )
         }
     }
@@ -2276,27 +2302,35 @@ private fun SettingsScreen(
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Medium,
                             )
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    shortId,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Box(
-                                    Modifier.size(22.dp).clip(CircleShape).clickable {
-                                        clipboard.setText(AnnotatedString(state.contactId))
-                                        onNotify("Public key copied")
-                                    },
-                                    contentAlignment = Alignment.Center,
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 8.dp, end = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_copy),
-                                        contentDescription = "Copy public key",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(14.dp),
+                                    Text(
+                                        shortId,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
                                     )
+                                    Spacer(Modifier.width(4.dp))
+                                    Box(
+                                        Modifier.size(20.dp).clip(CircleShape).clickable {
+                                            clipboard.setText(AnnotatedString(state.contactId))
+                                            onNotify("Public key copied")
+                                        },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            painterResource(R.drawable.ic_copy),
+                                            contentDescription = "Copy public key",
+                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2501,7 +2535,7 @@ private fun AppsScreen(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Avatar(appLabel(app.appId))
+                    AppAvatar(app.appId)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
@@ -3110,6 +3144,7 @@ private fun ContactDialog(
     onApprove: () -> Unit,
     onDeny: () -> Unit,
     onSyncPhoneContact: () -> Unit,
+    connectionSpeed: String,
 ) {
     var confirmRemove by remember { mutableStateOf(false) }
     var editingName by remember { mutableStateOf(false) }
@@ -3158,41 +3193,17 @@ private fun ContactDialog(
                                     size = 84,
                                     imagePath = contact.avatarPath,
                                 )
-                                Box(
-                                    Modifier.align(Alignment.BottomEnd).size(24.dp)
-                                        .background(MaterialTheme.colorScheme.primary, CircleShape),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_edit),
-                                        contentDescription = "Change photo",
-                                        tint = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                }
                             }
                             Spacer(Modifier.height(12.dp))
-                            Box(Modifier.fillMaxWidth()) {
-                                Text(
-                                    contact.displayName,
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier
-                                        .align(Alignment.Center)
-                                        .padding(horizontal = 48.dp),
-                                )
-                                IconButton(
-                                    onClick = { editingName = true },
-                                    modifier = Modifier.align(Alignment.CenterEnd),
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_edit),
-                                        contentDescription = "Rename contact",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
-                            }
+                            Text(
+                                contact.displayName,
+                                style = MaterialTheme.typography.headlineSmall,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { editingName = true }
+                                    .padding(horizontal = 48.dp),
+                            )
                             if (contact.peerDisplayName.isNotBlank() &&
                                 contact.peerDisplayName != contact.displayName
                             ) {
@@ -3279,6 +3290,8 @@ private fun ContactDialog(
                         SectionLabel("Connection")
                         SettingsCard {
                             InfoRow("Status", contactStatus(contact))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            InfoRow("Connection speed", connectionSpeed)
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
                                 if (contact.paths.isEmpty()) {
@@ -3473,6 +3486,37 @@ private fun appLabel(appId: String): String {
         }.getOrElse {
             appId.substringAfterLast('.').replaceFirstChar { it.uppercase() }
         }
+    }
+}
+
+@Composable
+private fun AppAvatar(appId: String, size: Int = 44) {
+    val context = LocalContext.current
+    val icon = remember(appId) { AppIcons.load(context, appId) }
+    if (icon != null) {
+        Image(
+            bitmap = icon.asImageBitmap(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.size(size.dp).clip(RoundedCornerShape(size.dp / 5)),
+        )
+    } else {
+        Avatar(appLabel(appId), size)
+    }
+}
+
+private fun connectionSpeed(contactId: String, connections: List<AppConnectionView>): String {
+    val live = connections.filter {
+        it.contactId == contactId && it.activeLink && it.streamOpen && it.openForMs > 1_000
+    }
+    if (live.isEmpty()) return "—"
+    val bytes = live.sumOf { it.bytes }
+    val ms = live.maxOf { it.openForMs }
+    val bps = bytes * 1000.0 / ms
+    return when {
+        bps >= 1_000_000 -> String.format(Locale.US, "%.1f MB/s", bps / 1_000_000)
+        bps >= 1_000 -> String.format(Locale.US, "%.0f KB/s", bps / 1_000)
+        else -> String.format(Locale.US, "%.0f B/s", bps)
     }
 }
 

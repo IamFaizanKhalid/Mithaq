@@ -79,6 +79,10 @@ data class ContactView(
     val phoneContactId: Long = 0L,
     val phoneContactName: String = "",
     val avatarPath: String = "",
+    val avatarOrigin: String = "",
+    val avatarSyncedHash: String = "",
+    val avatarPhoneHash: String = "",
+    val phonePhotoSetByUs: Boolean = false,
 )
 
 data class BluetoothPeerView(
@@ -613,6 +617,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun setContactAvatar(contactId: String, path: String) {
         contacts.setAvatar(contactId, path)
+        refresh()
+    }
+
+    fun applyContactPhotoSync(
+        contactId: String,
+        path: String,
+        origin: String,
+        syncedHash: String,
+        phoneHash: String,
+        setByUs: Boolean,
+    ) {
+        contacts.applyPhotoSync(contactId, path, origin, syncedHash, phoneHash, setByUs)
         refresh()
     }
 
@@ -2038,6 +2054,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     phoneContactId = contact.phoneContactId,
                     phoneContactName = contact.phoneContactName,
                     avatarPath = contact.avatarPath,
+                    avatarOrigin = contact.avatarOrigin,
+                    avatarSyncedHash = contact.avatarSyncedHash,
+                    avatarPhoneHash = contact.avatarPhoneHash,
+                    phonePhotoSetByUs = contact.phonePhotoSetByUs,
                 )
             },
             discovered = discovery.known(),
