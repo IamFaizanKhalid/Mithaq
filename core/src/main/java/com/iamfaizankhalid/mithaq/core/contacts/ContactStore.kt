@@ -323,6 +323,30 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         onChange()
     }
 
+    /**
+     * Person-owned data lives in [PersonStore]. When a device moves to a
+     * different person, drop any legacy per-device copy so it cannot leak into
+     * the new person.
+     */
+    fun clearPersonalMetadata(contactId: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            val cleared = existing.copy(
+                phoneContactId = 0L,
+                phoneContactName = "",
+                avatarPath = "",
+                avatarOrigin = "",
+                avatarSyncedHash = "",
+                avatarPhoneHash = "",
+                phonePhotoSetByUs = false,
+            )
+            if (cleared == existing) return
+            contacts[contactId] = cleared
+            persist()
+        }
+        onChange()
+    }
+
     fun setAvatar(contactId: String, path: String) {
         synchronized(lock) {
             val existing = contacts[contactId] ?: return

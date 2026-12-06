@@ -4,7 +4,6 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.provider.ContactsContract
-import com.iamfaizankhalid.mithaq.core.ContactView
 import com.iamfaizankhalid.mithaq.core.PhotoSyncMode
 import java.io.File
 import java.io.FileOutputStream
@@ -33,14 +32,25 @@ object ContactPhotos {
         val changed: Boolean,
     )
 
+    /** Person-level photo state. Device contact-photo fields are legacy only. */
+    data class Target(
+        val personId: String,
+        val phoneContactId: Long,
+        val avatarPath: String,
+        val avatarOrigin: String,
+        val avatarSyncedHash: String,
+        val avatarPhoneHash: String,
+        val phonePhotoSetByUs: Boolean,
+    )
+
     fun sync(
         context: Context,
-        contact: ContactView,
+        target: Target,
         mode: PhotoSyncMode,
     ): Sync? = runCatching {
-        if (mode == PhotoSyncMode.OFF || contact.phoneContactId == 0L) return null
-        val phoneBytes = readPhonePhoto(context, contact.phoneContactId)
-        val mithaqFile = contact.avatarPath
+        if (mode == PhotoSyncMode.OFF || target.phoneContactId == 0L) return null
+        val phoneBytes = readPhonePhoto(context, target.phoneContactId)
+        val mithaqFile = target.avatarPath
             .takeIf { it.isNotBlank() }
             ?.let(::File)
             ?.takeIf { it.isFile }
@@ -48,11 +58,11 @@ object ContactPhotos {
         val mithaqHash = mithaqBytes?.sha256()
         val phoneHash = phoneBytes?.sha256()
 
-        var path = contact.avatarPath
-        var origin = contact.avatarOrigin
-        var synced = contact.avatarSyncedHash
-        var phonePrev = contact.avatarPhoneHash
-        var setByUs = contact.phonePhotoSetByUs
+        var path = target.avatarPath
+        var origin = target.avatarOrigin
+        var synced = target.avatarSyncedHash
+        var phonePrev = target.avatarPhoneHash
+        var setByUs = target.phonePhotoSetByUs
         var changed = false
 
         when (mode) {
@@ -63,7 +73,7 @@ object ContactPhotos {
                     val removedHere = origin == "removed" && phoneHash == phonePrev
                     val phoneChanged = phoneHash != phonePrev
                     if (!removedHere && (mithaqBytes == null || phoneChanged)) {
-                        path = saveImported(context, contact.contactId, contact.avatarPath, phoneBytes)
+                        path = saveImported(context, target.personId, target.avatarPath, phoneBytes)
                         origin = "phone"
                         synced = phoneHash!!
                         phonePrev = phoneHash
@@ -78,10 +88,10 @@ object ContactPhotos {
                     val phoneChanged = phoneHash != phonePrev
                     val mithaqChanged = mithaqHash != synced
                     if (phoneBytes == null || mithaqChanged || phoneChanged) {
-                        writePhonePhoto(context, contact.phoneContactId, mithaqBytes)
+                        writePhonePhoto(context, target.phoneContactId, mithaqBytes)
                         origin = "app"
                         synced = mithaqHash!!
-                        phonePrev = readPhonePhoto(context, contact.phoneContactId)
+                        phonePrev = readPhonePhoto(context, target.phoneContactId)
                             ?.sha256() ?: mithaqHash
                         setByUs = true
                         changed = true
@@ -100,7 +110,7 @@ object ContactPhotos {
 
                     mithaqBytes == null && phoneBytes != null -> {
                         if (!removedHere) {
-                            path = saveImported(context, contact.contactId, contact.avatarPath, phoneBytes)
+                            path = saveImported(context, target.personId, target.avatarPath, phoneBytes)
                             origin = "phone"
                             synced = phoneHash!!
                             phonePrev = phoneHash
@@ -110,10 +120,10 @@ object ContactPhotos {
                     }
 
                     phoneBytes == null && mithaqBytes != null -> {
-                        writePhonePhoto(context, contact.phoneContactId, mithaqBytes)
+                        writePhonePhoto(context, target.phoneContactId, mithaqBytes)
                         origin = "app"
                         synced = mithaqHash!!
-                        phonePrev = readPhonePhoto(context, contact.phoneContactId)
+                        phonePrev = readPhonePhoto(context, target.phoneContactId)
                             ?.sha256() ?: mithaqHash
                         setByUs = true
                         changed = true
@@ -128,7 +138,7 @@ object ContactPhotos {
                     }
 
                     phoneChanged && !mithaqChanged -> {
-                        path = saveImported(context, contact.contactId, contact.avatarPath, phoneBytes!!)
+                        path = saveImported(context, target.personId, target.avatarPath, phoneBytes!!)
                         origin = "phone"
                         synced = phoneHash!!
                         phonePrev = phoneHash
@@ -137,10 +147,10 @@ object ContactPhotos {
                     }
 
                     mithaqChanged && !phoneChanged -> {
-                        writePhonePhoto(context, contact.phoneContactId, mithaqBytes!!)
+                        writePhonePhoto(context, target.phoneContactId, mithaqBytes!!)
                         origin = "app"
                         synced = mithaqHash!!
-                        phonePrev = readPhonePhoto(context, contact.phoneContactId)
+                        phonePrev = readPhonePhoto(context, target.phoneContactId)
                             ?.sha256() ?: mithaqHash
                         setByUs = true
                         changed = true
@@ -148,7 +158,7 @@ object ContactPhotos {
 
                     phoneChanged && mithaqChanged -> {
                         // Both changed independently; the phonebook wins.
-                        path = saveImported(context, contact.contactId, contact.avatarPath, phoneBytes!!)
+                        path = saveImported(context, target.personId, target.avatarPath, phoneBytes!!)
                         origin = "phone"
                         synced = phoneHash!!
                         phonePrev = phoneHash
