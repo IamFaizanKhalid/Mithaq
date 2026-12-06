@@ -17,7 +17,9 @@ import java.security.MessageDigest
  *  - [PhotoSyncMode.PHONE_TO_MITHAQ] imports the phone photo, and re-imports
  *    when the phone photo changes;
  *  - [PhotoSyncMode.MITHAQ_TO_PHONE] writes the Mithaq avatar, and keeps the
- *    phone photo matching it.
+ *    phone photo matching it;
+ *  - [PhotoSyncMode.BI_DIRECTIONAL] applies whichever side changed, and uses
+ *    the phone photo when both changed independently.
  * Hashes remember what was last exchanged so provider recompression does not
  * cause a write loop.
  */
@@ -82,6 +84,75 @@ object ContactPhotos {
                         phonePrev = readPhonePhoto(context, contact.phoneContactId)
                             ?.sha256() ?: mithaqHash
                         setByUs = true
+                        changed = true
+                    }
+                }
+            }
+
+            PhotoSyncMode.BI_DIRECTIONAL -> {
+                val removedHere = origin == "removed" && phoneHash == phonePrev
+                val phoneChanged = phoneHash != phonePrev
+                val mithaqChanged = mithaqHash != synced
+                val firstSync = synced.isEmpty() && phonePrev.isEmpty()
+
+                when {
+                    phoneBytes == null && mithaqBytes == null -> Unit
+
+                    mithaqBytes == null && phoneBytes != null -> {
+                        if (!removedHere) {
+                            path = saveImported(context, contact.contactId, contact.avatarPath, phoneBytes)
+                            origin = "phone"
+                            synced = phoneHash!!
+                            phonePrev = phoneHash
+                            setByUs = false
+                            changed = true
+                        }
+                    }
+
+                    phoneBytes == null && mithaqBytes != null -> {
+                        writePhonePhoto(context, contact.phoneContactId, mithaqBytes)
+                        origin = "app"
+                        synced = mithaqHash!!
+                        phonePrev = readPhonePhoto(context, contact.phoneContactId)
+                            ?.sha256() ?: mithaqHash
+                        setByUs = true
+                        changed = true
+                    }
+
+                    // On first enable, remember both sides without overwriting
+                    // either photo. Later edits are then unambiguous.
+                    firstSync -> {
+                        synced = mithaqHash!!
+                        phonePrev = phoneHash!!
+                        changed = true
+                    }
+
+                    phoneChanged && !mithaqChanged -> {
+                        path = saveImported(context, contact.contactId, contact.avatarPath, phoneBytes!!)
+                        origin = "phone"
+                        synced = phoneHash!!
+                        phonePrev = phoneHash
+                        setByUs = false
+                        changed = true
+                    }
+
+                    mithaqChanged && !phoneChanged -> {
+                        writePhonePhoto(context, contact.phoneContactId, mithaqBytes!!)
+                        origin = "app"
+                        synced = mithaqHash!!
+                        phonePrev = readPhonePhoto(context, contact.phoneContactId)
+                            ?.sha256() ?: mithaqHash
+                        setByUs = true
+                        changed = true
+                    }
+
+                    phoneChanged && mithaqChanged -> {
+                        // Both changed independently; the phonebook wins.
+                        path = saveImported(context, contact.contactId, contact.avatarPath, phoneBytes!!)
+                        origin = "phone"
+                        synced = phoneHash!!
+                        phonePrev = phoneHash
+                        setByUs = false
                         changed = true
                     }
                 }

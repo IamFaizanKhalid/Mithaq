@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -230,6 +231,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var showScanner by remember { mutableStateOf(false) }
     var qrBaseline by remember { mutableStateOf(emptySet<String>()) }
     var selectedId by remember { mutableStateOf<String?>(null) }
+    var selectedPersonId by remember { mutableStateOf<String?>(null) }
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showIroh by remember { mutableStateOf(false) }
@@ -272,6 +274,30 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             .filter { it.phoneContactId != 0L }
             .distinctBy { it.phoneContactId }
         if (linked.isEmpty()) return@LaunchedEffect
+        // Names follow the same direction as photos. Bi-directional lets the
+        // phonebook win only when it actually changed; otherwise the local
+        // person name is written back.
+        val renamedPeople = withContext(Dispatchers.IO) {
+            linked.mapNotNull { contact ->
+                val phoneName = PhoneContacts.displayName(context, contact.phoneContactId)
+                val localName = contact.personName.ifBlank { contact.displayName }
+                when {
+                    phoneName.isNullOrBlank() -> {
+                        if (state.photoSync != PhotoSyncMode.PHONE_TO_MITHAQ && localName.isNotBlank()) {
+                            PhoneContacts.rename(context, contact.phoneContactId, localName)
+                        }
+                        null
+                    }
+                    phoneName == localName -> null
+                    state.photoSync == PhotoSyncMode.MITHAQ_TO_PHONE -> {
+                        PhoneContacts.rename(context, contact.phoneContactId, localName)
+                        null
+                    }
+                    else -> contact.personId.ifBlank { contact.contactId } to phoneName
+                }
+            }
+        }
+        renamedPeople.forEach { (personId, name) -> engine.renamePerson(personId, name) }
         val results = withContext(Dispatchers.IO) {
             linked.mapNotNull { contact ->
                 ContactPhotos.sync(context, contact, state.photoSync)?.let {
@@ -666,6 +692,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 modifier = Modifier.fillMaxSize().padding(padding),
                 onAdd = { showAdd = true },
                 onOpen = { selectedId = it },
+                onOpenPerson = { selectedPersonId = it },
                 onApprove = {
                     engine.approveContact(it)
                     notify("Connection allowed")
@@ -765,6 +792,31 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 },
                 onSyncPhoneContact = { startPhoneSync(contact.contactId) },
                 connectionSpeed = connectionSpeed(contact.contactId, state.appConnections),
+            )
+        }
+    }
+
+    selectedPersonId?.let { id ->
+        val person = state.contactGroups.firstOrNull { it.groupId == id }
+        if (person == null) {
+            selectedPersonId = null
+        } else {
+            PersonDialog(
+                person = person,
+                allDevices = state.contacts,
+                onDismiss = { selectedPersonId = null },
+                onOpenDevice = { deviceId ->
+                    selectedPersonId = null
+                    selectedId = deviceId
+                },
+                onRename = {
+                    engine.renamePerson(id, it)
+                    notify("Person renamed")
+                },
+                onMoveDevice = { deviceId ->
+                    engine.moveDeviceToPerson(deviceId, id)
+                    notify("Device added to ${person.displayName}")
+                },
             )
         }
     }
@@ -900,6 +952,7 @@ private fun ContactsScreen(
     modifier: Modifier,
     onAdd: () -> Unit,
     onOpen: (String) -> Unit,
+    onOpenPerson: (String) -> Unit,
     onApprove: (String) -> Unit,
     onDeny: (String) -> Unit,
 ) {
@@ -973,16 +1026,13 @@ private fun ContactsScreen(
                 ContactGroupRow(
                     group = group,
                     expanded = group.groupId in expandedGroups,
+                    onOpenPerson = onOpenPerson,
                     onOpenDevice = onOpen,
                     onToggle = {
-                        if (group.devices.size == 1) {
-                            onOpen(group.devices.first().contactId)
+                        expandedGroups = if (group.groupId in expandedGroups) {
+                            expandedGroups - group.groupId
                         } else {
-                            expandedGroups = if (group.groupId in expandedGroups) {
-                                expandedGroups - group.groupId
-                            } else {
-                                expandedGroups + group.groupId
-                            }
+                            expandedGroups + group.groupId
                         }
                     },
                 )
@@ -1038,6 +1088,7 @@ private fun RequestRow(
 private fun ContactGroupRow(
     group: ContactGroupView,
     expanded: Boolean,
+    onOpenPerson: (String) -> Unit,
     onOpenDevice: (String) -> Unit,
     onToggle: () -> Unit,
 ) {
@@ -1055,48 +1106,53 @@ private fun ContactGroupRow(
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (single != null) {
-                    Avatar(
-                        single.displayName,
-                        imagePath = single.avatarPath,
-                        fallback = single.deviceKind,
-                    )
-                } else if (group.avatarPath.isNotBlank()) {
-                    Avatar(group.displayName, imagePath = group.avatarPath)
-                } else {
-                    DeviceIcon(DeviceKind.UNKNOWN)
+                Box(Modifier.clickable { onOpenPerson(group.groupId) }) {
+                    if (single != null) {
+                        Avatar(
+                            single.displayName,
+                            imagePath = single.avatarPath,
+                            fallback = single.deviceKind,
+                        )
+                    } else if (group.avatarPath.isNotBlank()) {
+                        Avatar(group.displayName, imagePath = group.avatarPath)
+                    } else {
+                        DeviceIcon(DeviceKind.UNKNOWN)
+                    }
                 }
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(
-                        group.displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier
-                                .size(8.dp)
-                                .background(contactGroupStatusColor(group), CircleShape),
-                        )
-                        Spacer(Modifier.width(6.dp))
+                    Column(Modifier.clickable { onOpenPerson(group.groupId) }) {
                         Text(
-                            contactGroupStatus(group),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            group.displayName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Medium,
                         )
+                        Spacer(Modifier.height(2.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier
+                                    .size(8.dp)
+                                    .background(contactGroupStatusColor(group), CircleShape),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                contactGroupStatus(group),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
-                if (group.devices.size > 1) {
-                    Text(
-                        if (expanded) "⌃" else "⌄",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                Text(
+                    if (expanded) "⌃" else "⌄",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .clickable(onClick = onToggle)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                )
             }
-            if (expanded && group.devices.size > 1) {
+            if (expanded) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 group.devices.forEach { device ->
                     Row(
@@ -3283,9 +3339,10 @@ private data class PhotoSyncOption(
 )
 
 private val photoSyncOptions = listOf(
-    PhotoSyncOption(PhotoSyncMode.OFF, "Off", "Leave both photos alone"),
-    PhotoSyncOption(PhotoSyncMode.PHONE_TO_MITHAQ, "Phone to Mithaq", "Import the phone contact photo"),
-    PhotoSyncOption(PhotoSyncMode.MITHAQ_TO_PHONE, "Mithaq to phone", "Write the Mithaq photo to the phone contact"),
+    PhotoSyncOption(PhotoSyncMode.OFF, "Off", "Leave phone and Mithaq separate"),
+    PhotoSyncOption(PhotoSyncMode.PHONE_TO_MITHAQ, "Phone to Mithaq", "Import the phone contact info"),
+    PhotoSyncOption(PhotoSyncMode.MITHAQ_TO_PHONE, "Mithaq to phone", "Write the Mithaq info to the phone contact"),
+    PhotoSyncOption(PhotoSyncMode.BI_DIRECTIONAL, "Bi-directional", "Apply whichever side changed"),
 )
 
 @Composable
@@ -3295,20 +3352,23 @@ private fun PhotoSyncSelector(
 ) {
     var expanded by remember { mutableStateOf(false) }
     val current = photoSyncOptions.firstOrNull { it.mode == selected } ?: photoSyncOptions.first()
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
-        Text("Sync photo to phone contacts", style = MaterialTheme.typography.bodyLarge)
-        Text(
-            current.subtitle,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(8.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Sync contact info with phone", style = MaterialTheme.typography.bodyLarge)
+            Text(
+                current.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
         Box {
-            OutlinedButton(
-                onClick = { expanded = true },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(current.title, modifier = Modifier.weight(1f), textAlign = TextAlign.Start)
+            OutlinedButton(onClick = { expanded = true }) {
+                Text(current.title)
+                Spacer(Modifier.width(6.dp))
                 Text("⌄")
             }
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
@@ -3542,6 +3602,246 @@ private fun ContactNameDialog(
             ) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun PersonDialog(
+    person: ContactGroupView,
+    allDevices: List<ContactView>,
+    onDismiss: () -> Unit,
+    onOpenDevice: (String) -> Unit,
+    onRename: (String) -> Unit,
+    onMoveDevice: (String) -> Unit,
+) {
+    var editingName by remember { mutableStateOf(false) }
+    var addingDevice by remember { mutableStateOf(false) }
+    val otherDevices = allDevices.filter {
+        it.personId.ifBlank { it.contactId } != person.groupId
+    }
+    val fallback = person.devices.singleOrNull()?.deviceKind ?: DeviceKind.UNKNOWN
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onDismiss) {
+                        Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
+                    }
+                    Text(
+                        "Person",
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Avatar(
+                                person.displayName,
+                                size = 84,
+                                imagePath = person.avatarPath,
+                                fallback = fallback,
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                person.displayName,
+                                style = MaterialTheme.typography.headlineSmall,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { editingName = true }
+                                    .padding(horizontal = 48.dp),
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                if (person.devices.size == 1) "1 device" else
+                                    "${person.devices.size} devices",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (person.phoneContactName.isNotBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "Phone contact: ${person.phoneContactName}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        SettingsCard {
+                            Column(Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "Devices",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (otherDevices.isNotEmpty()) {
+                                        TextButton(onClick = { addingDevice = true }) {
+                                            Text("Add device")
+                                        }
+                                    }
+                                }
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                person.devices.forEach { device ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth()
+                                            .clickable { onOpenDevice(device.contactId) }
+                                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Avatar(
+                                            device.displayName,
+                                            size = 40,
+                                            imagePath = device.avatarPath,
+                                            fallback = device.deviceKind,
+                                        )
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                device.displayName,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                            Text(
+                                                "${device.deviceKind.label} · ${contactStatus(device)}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        Text(
+                                            "›",
+                                            style = MaterialTheme.typography.titleLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (editingName) {
+        PersonNameDialog(
+            current = person.displayName,
+            onDismiss = { editingName = false },
+            onSave = {
+                onRename(it)
+                editingName = false
+            },
+        )
+    }
+
+    if (addingDevice) {
+        AddDeviceToPersonDialog(
+            personName = person.displayName,
+            devices = otherDevices,
+            onDismiss = { addingDevice = false },
+            onPick = {
+                onMoveDevice(it.contactId)
+                addingDevice = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun PersonNameDialog(current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    var name by remember { mutableStateOf(current) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Person name") },
+        text = {
+            Column {
+                Text(
+                    "This name is local to this device. It is not sent to the other side.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    label = { Text("Name") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(name) },
+                enabled = name.isNotBlank() && name != current,
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun AddDeviceToPersonDialog(
+    personName: String,
+    devices: List<ContactView>,
+    onDismiss: () -> Unit,
+    onPick: (ContactView) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add device to $personName") },
+        text = {
+            LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                items(devices, key = { it.contactId }) { device ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .clickable { onPick(device) }
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Avatar(
+                            device.displayName,
+                            size = 38,
+                            imagePath = device.avatarPath,
+                            fallback = device.deviceKind,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(device.displayName, style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "${device.deviceKind.label} · currently under ${device.personName}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
     )
 }
 

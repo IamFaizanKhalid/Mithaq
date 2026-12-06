@@ -169,6 +169,61 @@ object PhoneContacts {
         result.values.toList()
     }.getOrDefault(emptyList())
 
+    /** Current display name of a linked phone contact. */
+    fun displayName(context: Context, contactId: Long): String? = nameOf(context, contactId)
+
+    /**
+     * Writes a person's name onto a linked phone contact. Only the structured
+     * name row is touched, so numbers, photos and notes stay intact.
+     */
+    fun rename(context: Context, contactId: Long, newName: String): Boolean = runCatching {
+        val name = newName.trim()
+        if (name.isEmpty()) return false
+        val rawIds = mutableListOf<Long>()
+        context.contentResolver.query(
+            ContactsContract.RawContacts.CONTENT_URI,
+            arrayOf(ContactsContract.RawContacts._ID),
+            "${ContactsContract.RawContacts.CONTACT_ID}=?",
+            arrayOf(contactId.toString()),
+            null,
+        )?.use { cursor ->
+            while (cursor.moveToNext()) rawIds += cursor.getLong(0)
+        }
+        if (rawIds.isEmpty()) return false
+        val parts = name.split(" ", limit = 2)
+        var changed = false
+        rawIds.forEach { rawId ->
+            val values = ContentValues().apply {
+                put(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                put(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, name)
+                put(ContactsContract.CommonDataKinds.StructuredName.GIVEN_NAME, parts.first())
+                put(
+                    ContactsContract.CommonDataKinds.StructuredName.FAMILY_NAME,
+                    parts.getOrNull(1).orEmpty(),
+                )
+            }
+            val updated = context.contentResolver.update(
+                ContactsContract.Data.CONTENT_URI,
+                values,
+                "${ContactsContract.Data.RAW_CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+                arrayOf(
+                    rawId.toString(),
+                    ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE,
+                ),
+            )
+            if (updated > 0) {
+                changed = true
+            } else {
+                values.put(ContactsContract.Data.RAW_CONTACT_ID, rawId)
+                changed = context.contentResolver.insert(
+                    ContactsContract.Data.CONTENT_URI,
+                    values,
+                ) != null || changed
+            }
+        }
+        changed
+    }.getOrDefault(false)
+
     private fun nameOf(context: Context, contactId: Long): String? = runCatching {
         context.contentResolver.query(
             ContentUris.withAppendedId(ContactsContract.Contacts.CONTENT_URI, contactId),

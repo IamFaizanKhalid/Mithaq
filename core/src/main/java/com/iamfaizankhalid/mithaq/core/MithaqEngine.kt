@@ -85,6 +85,8 @@ data class ContactView(
     val avatarPhoneHash: String = "",
     val phonePhotoSetByUs: Boolean = false,
     val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
+    val personId: String = "",
+    val personName: String = "",
 )
 
 /**
@@ -130,7 +132,7 @@ data class AppView(
     val bytesReceived: Long = 0L,
 )
 
-enum class PhotoSyncMode { OFF, PHONE_TO_MITHAQ, MITHAQ_TO_PHONE }
+enum class PhotoSyncMode { OFF, PHONE_TO_MITHAQ, MITHAQ_TO_PHONE, BI_DIRECTIONAL }
 
 data class ConnectionOptions(
     val bluetooth: Boolean = true,
@@ -639,6 +641,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun setContactAlias(contactId: String, alias: String) {
         contacts.setAlias(contactId, alias)
+        refresh()
+    }
+
+    fun renamePerson(personId: String, name: String) {
+        contacts.setPersonName(personId, name)
+        refresh()
+    }
+
+    fun moveDeviceToPerson(contactId: String, personId: String) {
+        contacts.assignPerson(contactId, personId)
         refresh()
     }
 
@@ -2096,20 +2108,23 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 avatarPhoneHash = contact.avatarPhoneHash,
                 phonePhotoSetByUs = contact.phonePhotoSetByUs,
                 deviceKind = DeviceKind.from(contact.deviceKind, contact.displayName),
+                personId = contact.personId.ifBlank { contact.contactId },
+                personName = contact.personName.ifBlank { contact.displayName },
             )
         }
         val contactGroups = contactViews
-            .groupBy { view ->
-                if (view.phoneContactId != 0L) "phone:${view.phoneContactId}"
-                else "device:${view.contactId}"
-            }
-            .map { (groupId, devices) ->
+            .groupBy { view -> view.personId.ifBlank { view.contactId } }
+            .map { (personId, devices) ->
                 val first = devices.first()
                 ContactGroupView(
-                    groupId = groupId,
-                    displayName = first.phoneContactName.ifBlank { first.displayName },
-                    phoneContactId = first.phoneContactId,
-                    phoneContactName = first.phoneContactName,
+                    groupId = personId,
+                    displayName = first.personName.ifBlank {
+                        first.phoneContactName.ifBlank { first.displayName }
+                    },
+                    phoneContactId = devices.firstOrNull { it.phoneContactId != 0L }
+                        ?.phoneContactId ?: 0L,
+                    phoneContactName = devices.firstOrNull { it.phoneContactName.isNotBlank() }
+                        ?.phoneContactName.orEmpty(),
                     avatarPath = devices.firstOrNull { it.avatarPath.isNotBlank() }?.avatarPath.orEmpty(),
                     devices = devices,
                     reachability = devices.maxOf { it.reachability },

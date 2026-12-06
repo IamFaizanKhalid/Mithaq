@@ -42,6 +42,10 @@ data class Contact(
     val phonePhotoSetByUs: Boolean = false,
     /** Coarse device class advertised by the peer: phone, tablet, TV, ... */
     val deviceKind: String = "",
+    /** Local person this device belongs to. Never shared with the peer. */
+    val personId: String = "",
+    /** Local person name shown in the contacts list. */
+    val personName: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("contactId", contactId)
@@ -64,6 +68,8 @@ data class Contact(
         .put("avatarPhoneHash", avatarPhoneHash)
         .put("phonePhotoSetByUs", phonePhotoSetByUs)
         .put("deviceKind", deviceKind)
+        .put("personId", personId)
+        .put("personName", personName)
         .apply {
             irohTicket?.let { put("iroh", it) }
             lastEndpoint?.let {
@@ -115,6 +121,8 @@ data class Contact(
                 avatarPhoneHash = json.optString("avatarPhoneHash"),
                 phonePhotoSetByUs = json.optBoolean("phonePhotoSetByUs", false),
                 deviceKind = json.optString("deviceKind"),
+                personId = json.optString("personId"),
+                personName = json.optString("personName"),
             )
         }
     }
@@ -139,13 +147,17 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
 
     private fun load() {
         if (!file.exists()) return
+        var migrated = false
         runCatching {
             val array = JSONArray(file.readText())
             for (i in 0 until array.length()) {
-                val contact = Contact.fromJson(array.getJSONObject(i))
+                val stored = Contact.fromJson(array.getJSONObject(i))
+                val contact = normalizePerson(stored)
+                if (contact != stored) migrated = true
                 contacts[contact.contactId] = contact
             }
         }
+        if (migrated) runCatching { persist() }
         runCatching {
             if (!removedFile.exists()) return@runCatching
             val array = JSONArray(removedFile.readText())
@@ -153,6 +165,28 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                 removed += array.getString(i)
             }
         }
+    }
+
+    /**
+     * Every device belongs to a local person. Older installs had no person
+     * layer, so each device becomes its own person until the user merges them.
+     */
+    private fun normalizePerson(contact: Contact): Contact {
+        val linked = contact.phoneContactId != 0L
+        val fallbackName = contact.phoneContactName.ifBlank {
+            contact.alias.ifBlank { contact.displayName }
+        }
+        val legacyName = contact.personName.isBlank() ||
+            (contact.personId.isBlank() || contact.personId == contact.contactId) &&
+            (contact.personName == contact.displayName || contact.personName == contact.alias)
+        val personId = if (linked) {
+            "phone:${contact.phoneContactId}"
+        } else {
+            contact.personId.ifBlank { contact.contactId }
+        }
+        val name = if (legacyName) fallbackName else contact.personName
+        if (personId == contact.personId && name == contact.personName) return contact
+        return contact.copy(personId = personId, personName = name)
     }
 
     fun isRemoved(contactId: String): Boolean = synchronized(lock) { contactId in removed }
@@ -173,8 +207,9 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
     fun get(contactId: String): Contact? = synchronized(lock) { contacts[contactId] }
 
     fun upsert(contact: Contact) {
+        val normalized = normalizePerson(contact)
         synchronized(lock) {
-            contacts[contact.contactId] = contact
+            contacts[normalized.contactId] = normalized
             persist()
         }
         onChange()
@@ -223,15 +258,66 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         onChange()
     }
 
+    /** Renames a local person and every device that belongs to them. */
+    fun setPersonName(personId: String, name: String) {
+        val cleaned = name.trim().take(40)
+        if (cleaned.isEmpty()) return
+        var changed = false
+        synchronized(lock) {
+            contacts.entries.forEach { (contactId, contact) ->
+                if (contact.personId == personId && contact.personName != cleaned) {
+                    contacts[contactId] = contact.copy(personName = cleaned)
+                    changed = true
+                }
+            }
+            if (changed) persist()
+        }
+        if (changed) onChange()
+    }
+
+    /** Moves one device under another local person. */
+    fun assignPerson(contactId: String, personId: String, personName: String = "") {
+        val targetId = personId.trim()
+        if (targetId.isEmpty()) return
+        var changed = false
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            val targetName = personName.trim().ifBlank {
+                contacts.values.firstOrNull { it.personId == targetId }?.personName.orEmpty()
+            }.ifBlank { existing.personName }
+            if (existing.personId == targetId && existing.personName == targetName) return
+            contacts[contactId] = existing.copy(
+                personId = targetId,
+                personName = targetName,
+            )
+            changed = true
+            persist()
+        }
+        if (changed) onChange()
+    }
+
     fun setPhoneContact(contactId: String, phoneContactId: Long, phoneContactName: String) {
         synchronized(lock) {
             val existing = contacts[contactId] ?: return
             val name = phoneContactName.trim()
             if (existing.phoneContactId == phoneContactId && existing.phoneContactName == name) return
+            // A phone contact is the local person. Every device that is linked
+            // to the same phone contact collapses into that person.
+            val personId = if (phoneContactId != 0L) "phone:$phoneContactId" else existing.personId
+            val personName = name.ifBlank { existing.personName }
             contacts[contactId] = existing.copy(
                 phoneContactId = phoneContactId,
                 phoneContactName = name,
+                personId = personId,
+                personName = personName,
             )
+            if (phoneContactId != 0L) {
+                contacts.entries.forEach { (id, contact) ->
+                    if (id != contactId && contact.phoneContactId == phoneContactId) {
+                        contacts[id] = contact.copy(personId = personId, personName = personName)
+                    }
+                }
+            }
             persist()
         }
         onChange()
@@ -383,6 +469,8 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     requestTransport = transport,
                     requestedAtEpochMs = now,
                     deviceKind = deviceKind,
+                    personId = contactId,
+                    personName = displayName.ifBlank { contactId },
                 )
                 contacts[contactId] = contact
                 persist()
@@ -521,6 +609,8 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     approved = approved,
                     pendingOutgoing = pendingOutgoing,
                     deviceKind = deviceKind,
+                    personId = contactId,
+                    personName = displayName.ifBlank { contactId },
                 )
                 contacts[contact.contactId] = contact
                 persist()
