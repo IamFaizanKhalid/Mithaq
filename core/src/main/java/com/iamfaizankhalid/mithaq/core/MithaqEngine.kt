@@ -108,6 +108,8 @@ data class AppView(
     val bytesReceived: Long = 0L,
 )
 
+enum class PhotoSyncMode { OFF, PHONE_TO_MITHAQ, MITHAQ_TO_PHONE }
+
 data class ConnectionOptions(
     val bluetooth: Boolean = true,
     val autoBluetooth: Boolean = false,
@@ -184,6 +186,7 @@ data class EngineSnapshot(
     val options: ConnectionOptions = ConnectionOptions(),
     val appConnections: List<AppConnectionView> = emptyList(),
     val profileImagePath: String = "",
+    val photoSync: PhotoSyncMode = PhotoSyncMode.OFF,
 )
 
 /**
@@ -215,6 +218,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         iroh = prefs.getBoolean(KEY_USE_IROH, true),
         relay = prefs.getBoolean(KEY_USE_RELAY, true),
     )
+
+    @Volatile
+    private var photoSync: PhotoSyncMode = runCatching {
+        PhotoSyncMode.valueOf(prefs.getString(KEY_PHOTO_SYNC, null) ?: PhotoSyncMode.OFF.name)
+    }.getOrDefault(PhotoSyncMode.OFF)
 
     private val transport = TcpTransport()
     private val ble = BleTransport(appContext, ::log).also {
@@ -1169,6 +1177,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
+    fun setPhotoSync(mode: PhotoSyncMode) {
+        photoSync = mode
+        prefs.edit().putString(KEY_PHOTO_SYNC, mode.name).apply()
+        refresh()
+    }
+
     /** One foreground tick of the nearby list: announce, expire, repaint. */
     fun nearbyTick() {
         if (!started) return
@@ -2098,6 +2112,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             options = options,
             appConnections = appConnectionViews(),
             profileImagePath = profile.avatarPath,
+            photoSync = photoSync,
         )
     }
 
@@ -2120,6 +2135,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         options = options,
         appConnections = emptyList(),
         profileImagePath = profile.avatarPath,
+        photoSync = photoSync,
     )
 
     companion object {
@@ -2138,6 +2154,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val NEARBY_TTL_MS = 20_000L
         private const val PENDING_REQUEST_TTL_MS = 24L * 60 * 60 * 1000
         private const val KEY_DISCOVERABLE = "discoverable"
+        private const val KEY_PHOTO_SYNC = "photo_sync"
         private const val KEY_USE_BLUETOOTH = "useBluetooth"
         private const val KEY_AUTO_BLUETOOTH = "autoBluetooth"
         private const val KEY_USE_WIFI = "useWifi"

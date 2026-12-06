@@ -5,21 +5,21 @@ import android.content.ContentValues
 import android.content.Context
 import android.provider.ContactsContract
 import com.iamfaizankhalid.mithaq.core.ContactView
+import com.iamfaizankhalid.mithaq.core.PhotoSyncMode
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 
 /**
- * Keeps a Mithaq avatar and its linked phone contact photo in sync.
+ * Applies the global contact-photo preference to a linked phone contact.
  *
- * Neither side blindly overwrites the other:
- *  - a missing phone photo is filled from Mithaq;
- *  - a missing Mithaq avatar is imported from the phone;
- *  - a Mithaq edit is pushed only while the phone photo is still the one
- *    Mithaq wrote;
- *  - a phone edit is imported only while the Mithaq avatar is still the one
- *    imported from that phone.
- * Both directions are automatic; there is nothing for the user to configure.
+ * Sync is off by default. When enabled the user picks the authoritative side:
+ *  - [PhotoSyncMode.PHONE_TO_MITHAQ] imports the phone photo, and re-imports
+ *    when the phone photo changes;
+ *  - [PhotoSyncMode.MITHAQ_TO_PHONE] writes the Mithaq avatar, and keeps the
+ *    phone photo matching it.
+ * Hashes remember what was last exchanged so provider recompression does not
+ * cause a write loop.
  */
 object ContactPhotos {
     data class Sync(
@@ -31,8 +31,12 @@ object ContactPhotos {
         val changed: Boolean,
     )
 
-    fun sync(context: Context, contact: ContactView): Sync? = runCatching {
-        if (contact.phoneContactId == 0L) return null
+    fun sync(
+        context: Context,
+        contact: ContactView,
+        mode: PhotoSyncMode,
+    ): Sync? = runCatching {
+        if (mode == PhotoSyncMode.OFF || contact.phoneContactId == 0L) return null
         val phoneBytes = readPhonePhoto(context, contact.phoneContactId)
         val mithaqFile = contact.avatarPath
             .takeIf { it.isNotBlank() }
@@ -49,50 +53,16 @@ object ContactPhotos {
         var setByUs = contact.phonePhotoSetByUs
         var changed = false
 
-        when {
-            mithaqBytes != null && phoneBytes == null -> {
-                writePhonePhoto(context, contact.phoneContactId, mithaqBytes)
-                origin = "app"
-                synced = mithaqHash!!
-                phonePrev = readPhonePhoto(context, contact.phoneContactId)?.sha256() ?: mithaqHash
-                setByUs = true
-                changed = true
-            }
-
-            mithaqBytes == null && phoneBytes != null -> {
-                // A user who removed the photo on the Mithaq side means it:
-                // only import again once the phone photo itself changes.
-                val removedHere = origin == "removed" && phoneHash == phonePrev
-                if (!removedHere) {
-                    path = saveImported(context, contact.contactId, contact.avatarPath, phoneBytes)
-                    origin = "phone"
-                    synced = phoneHash!!
-                    phonePrev = phoneHash
-                    setByUs = false
-                    changed = true
-                }
-            }
-
-            mithaqBytes != null && phoneBytes != null -> {
-                when {
-                    synced.isEmpty() -> {
-                        synced = mithaqHash!!
-                        phonePrev = phoneHash!!
-                        changed = synced != contact.avatarSyncedHash ||
-                            phonePrev != contact.avatarPhoneHash
-                    }
-
-                    mithaqHash != synced && phoneHash == phonePrev && setByUs -> {
-                        writePhonePhoto(context, contact.phoneContactId, mithaqBytes)
-                        synced = mithaqHash!!
-                        phonePrev = readPhonePhoto(context, contact.phoneContactId)
-                            ?.sha256() ?: mithaqHash
-                        setByUs = true
-                        changed = true
-                    }
-
-                    mithaqHash == synced && phoneHash != phonePrev && origin == "phone" -> {
+        when (mode) {
+            PhotoSyncMode.PHONE_TO_MITHAQ -> {
+                if (phoneBytes != null) {
+                    // Removing the local avatar sticks until the phone photo
+                    // itself changes.
+                    val removedHere = origin == "removed" && phoneHash == phonePrev
+                    val phoneChanged = phoneHash != phonePrev
+                    if (!removedHere && (mithaqBytes == null || phoneChanged)) {
                         path = saveImported(context, contact.contactId, contact.avatarPath, phoneBytes)
+                        origin = "phone"
                         synced = phoneHash!!
                         phonePrev = phoneHash
                         setByUs = false
@@ -100,6 +70,24 @@ object ContactPhotos {
                     }
                 }
             }
+
+            PhotoSyncMode.MITHAQ_TO_PHONE -> {
+                if (mithaqBytes != null) {
+                    val phoneChanged = phoneHash != phonePrev
+                    val mithaqChanged = mithaqHash != synced
+                    if (phoneBytes == null || mithaqChanged || phoneChanged) {
+                        writePhonePhoto(context, contact.phoneContactId, mithaqBytes)
+                        origin = "app"
+                        synced = mithaqHash!!
+                        phonePrev = readPhonePhoto(context, contact.phoneContactId)
+                            ?.sha256() ?: mithaqHash
+                        setByUs = true
+                        changed = true
+                    }
+                }
+            }
+
+            PhotoSyncMode.OFF -> Unit
         }
 
         Sync(path, origin, synced, phonePrev, setByUs, changed)

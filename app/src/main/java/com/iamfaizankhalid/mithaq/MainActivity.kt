@@ -104,6 +104,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.iamfaizankhalid.mithaq.core.AppConnectionView
 import com.iamfaizankhalid.mithaq.core.AppView
 import com.iamfaizankhalid.mithaq.core.ConnectionOptions
+import com.iamfaizankhalid.mithaq.core.PhotoSyncMode
 import com.iamfaizankhalid.mithaq.core.ContactView
 import com.iamfaizankhalid.mithaq.core.DiagCheck
 import com.iamfaizankhalid.mithaq.core.DiagStatus
@@ -262,10 +263,10 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         }
     }
 
-    // Keep linked phone photos and Mithaq avatars in sync. Re-runs when a
-    // contact changes or its details are opened, so phone-side edits arrive
-    // without the user doing anything.
-    LaunchedEffect(state.contacts, selectedId) {
+    // Apply the global photo preference. Off by default; when enabled the
+    // chosen side is authoritative.
+    LaunchedEffect(state.contacts, selectedId, state.photoSync) {
+        if (state.photoSync == PhotoSyncMode.OFF) return@LaunchedEffect
         // One phone contact belongs to one Mithaq contact. Ignore legacy
         // duplicates so two avatars cannot keep rewriting the same photo.
         val linked = state.contacts
@@ -274,7 +275,9 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         if (linked.isEmpty()) return@LaunchedEffect
         val results = withContext(Dispatchers.IO) {
             linked.mapNotNull { contact ->
-                ContactPhotos.sync(context, contact)?.let { contact.contactId to it }
+                ContactPhotos.sync(context, contact, state.photoSync)?.let {
+                    contact.contactId to it
+                }
             }
         }
         results.forEach { (id, sync) ->
@@ -2555,6 +2558,42 @@ private fun SettingsScreen(
         }
 
         item {
+            SectionLabel("Contact photos")
+            SettingsCard {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text("Sync with phone contacts", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        "Off by default. Choose which photo wins.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    PhotoSyncChoice(
+                        title = "Off",
+                        subtitle = "Leave both photos alone",
+                        mode = PhotoSyncMode.OFF,
+                        selected = state.photoSync,
+                        onSelect = engine::setPhotoSync,
+                    )
+                    PhotoSyncChoice(
+                        title = "Phone to Mithaq",
+                        subtitle = "Import the phone contact photo",
+                        mode = PhotoSyncMode.PHONE_TO_MITHAQ,
+                        selected = state.photoSync,
+                        onSelect = engine::setPhotoSync,
+                    )
+                    PhotoSyncChoice(
+                        title = "Mithaq to phone",
+                        subtitle = "Write the Mithaq avatar to the phone contact",
+                        mode = PhotoSyncMode.MITHAQ_TO_PHONE,
+                        selected = state.photoSync,
+                        onSelect = engine::setPhotoSync,
+                    )
+                }
+            }
+        }
+
+        item {
             SectionLabel("Connection")
             SettingsCard {
                 InfoRow("IP address", ip)
@@ -3174,6 +3213,34 @@ private fun PublicKeyPill(key: String, onCopy: () -> Unit) {
                     modifier = Modifier.size(17.dp),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun PhotoSyncChoice(
+    title: String,
+    subtitle: String,
+    mode: PhotoSyncMode,
+    selected: PhotoSyncMode,
+    onSelect: (PhotoSyncMode) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onSelect(mode) }
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected == mode, onClick = { onSelect(mode) })
+        Spacer(Modifier.width(4.dp))
+        Column {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
