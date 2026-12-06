@@ -3,6 +3,7 @@ package com.iamfaizankhalid.mithaq
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
@@ -17,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +35,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -76,9 +79,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
@@ -88,6 +95,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.iamfaizankhalid.mithaq.core.AppConnectionView
@@ -117,8 +125,10 @@ import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.io.File
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -250,26 +260,60 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     }
 
     var avatarTarget by remember { mutableStateOf<String?>(null) }
+    var cropSource by remember { mutableStateOf<Bitmap?>(null) }
+    var cropTarget by remember { mutableStateOf<String?>(null) }
     val avatarPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.GetContent(),
     ) { uri ->
         val target = avatarTarget
         avatarTarget = null
         if (uri == null || target == null) return@rememberLauncherForActivityResult
-        val path = Avatars.save(context, uri, target)
-        if (path == null) {
-            notify("Could not read that image")
-        } else {
-            if (target == PROFILE_AVATAR) engine.setProfileImage(path) else {
-                engine.setContactAvatar(target, path)
+        scope.launch {
+            val bitmap = withContext(Dispatchers.IO) { Avatars.load(context, uri) }
+            if (bitmap == null) {
+                notify("Could not read that image")
+            } else {
+                cropTarget = target
+                cropSource = bitmap
             }
-            notify("Photo updated")
         }
     }
 
     fun pickAvatar(target: String) {
         avatarTarget = target
         avatarPicker.launch("image/*")
+    }
+
+    cropSource?.let { source ->
+        CropAvatarDialog(
+            source = source,
+            onDismiss = {
+                cropSource = null
+                cropTarget = null
+            },
+            onCrop = { cropped ->
+                val target = cropTarget
+                cropSource = null
+                cropTarget = null
+                if (target != null) {
+                    scope.launch {
+                        val path = withContext(Dispatchers.IO) {
+                            Avatars.save(context, cropped, target)
+                        }
+                        if (path == null) {
+                            notify("Could not save that image")
+                        } else {
+                            if (target == PROFILE_AVATAR) {
+                                engine.setProfileImage(path)
+                            } else {
+                                engine.setContactAvatar(target, path)
+                            }
+                            notify("Photo updated")
+                        }
+                    }
+                }
+            },
+        )
     }
 
     var pendingAuthAction by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -917,8 +961,111 @@ private fun ContactRow(contact: ContactView, onClick: () -> Unit) {
 }
 
 @Composable
+private fun CropAvatarDialog(
+    source: Bitmap,
+    onDismiss: () -> Unit,
+    onCrop: (Bitmap) -> Unit,
+) {
+    var boxSide by remember { mutableStateOf(0f) }
+    var scale by remember { mutableStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ) {
+            Column(
+                Modifier.padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    "Crop photo",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(16.dp))
+                Box(
+                    Modifier
+                        .size(300.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.Black)
+                        .onSizeChanged {
+                            boxSide = it.width.toFloat()
+                            scale = 1f
+                            offset = Offset.Zero
+                        }
+                        .pointerInput(source) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                scale = (scale * zoom).coerceIn(1f, 4f)
+                                val box = size.width.toFloat()
+                                val base = if (box > 0f) {
+                                    maxOf(box / source.width, box / source.height)
+                                } else {
+                                    1f
+                                }
+                                val maxX = ((source.width * base * scale - box) / 2f)
+                                    .coerceAtLeast(0f)
+                                val maxY = ((source.height * base * scale - box) / 2f)
+                                    .coerceAtLeast(0f)
+                                offset = Offset(
+                                    (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                    (offset.y + pan.y).coerceIn(-maxY, maxY),
+                                )
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = source.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offset.x,
+                                translationY = offset.y,
+                            ),
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "Drag to position, pinch to zoom.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                    TextButton(
+                        onClick = {
+                            val box = boxSide
+                            if (box <= 0f) return@TextButton
+                            val base = maxOf(box / source.width, box / source.height)
+                            val finalScale = base * scale
+                            val side = (box / finalScale)
+                                .coerceAtMost(minOf(source.width, source.height).toFloat())
+                            val sideInt = side.roundToInt().coerceAtLeast(1)
+                            val centerX = source.width / 2f - offset.x / finalScale
+                            val centerY = source.height / 2f - offset.y / finalScale
+                            val left = (centerX - side / 2f).roundToInt()
+                                .coerceIn(0, source.width - sideInt)
+                            val top = (centerY - side / 2f).roundToInt()
+                                .coerceIn(0, source.height - sideInt)
+                            onCrop(Bitmap.createBitmap(source, left, top, sideInt, sideInt))
+                        },
+                    ) { Text("Done") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun Avatar(name: String, size: Int = 44, imagePath: String? = null) {
-    val bitmap = remember(imagePath) {
+    val bitmap = remember(imagePath, imagePath?.let { File(it).lastModified() }) {
         imagePath?.takeIf { it.isNotBlank() }?.let {
             runCatching { BitmapFactory.decodeFile(it) }.getOrNull()
         }
@@ -1531,7 +1678,7 @@ private fun QrShareScreen(
                             Box(Modifier.size(10.dp).background(ActivePathGreen, CircleShape))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                if (state.tcpPort > 0) "Ready" else "Starting…",
+                                "Ready",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = ActivePathGreen,
                             )
@@ -2129,11 +2276,29 @@ private fun SettingsScreen(
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Medium,
                             )
-                            Text(
-                                "This device",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    shortId,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Box(
+                                    Modifier.size(22.dp).clip(CircleShape).clickable {
+                                        clipboard.setText(AnnotatedString(state.contactId))
+                                        onNotify("Public key copied")
+                                    },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_copy),
+                                        contentDescription = "Copy public key",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
                         }
                         IconButton(onClick = onChangeName) {
                             Icon(
@@ -2145,39 +2310,6 @@ private fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(14.dp))
-                Text(
-                    "Public key",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                    ) {
-                        Text(
-                            shortId,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                        )
-                    }
-                    IconButton(onClick = {
-                        clipboard.setText(AnnotatedString(state.contactId))
-                        onNotify("Public key copied")
-                    }) {
-                        Icon(
-                            painterResource(R.drawable.ic_copy),
-                            contentDescription = "Copy public key",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
                 SettingsCard {
                     IdentityActionRow(
                         iconRes = R.drawable.ic_backup,
