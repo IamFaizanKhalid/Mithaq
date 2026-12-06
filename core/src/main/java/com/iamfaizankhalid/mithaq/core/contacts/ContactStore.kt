@@ -31,6 +31,7 @@ data class Contact(
     val alias: String = "",
     val phoneContactId: Long = 0L,
     val phoneContactName: String = "",
+    val avatarPath: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("contactId", contactId)
@@ -47,6 +48,7 @@ data class Contact(
         .put("alias", alias)
         .put("phoneContactId", phoneContactId)
         .put("phoneContactName", phoneContactName)
+        .put("avatarPath", avatarPath)
         .apply {
             irohTicket?.let { put("iroh", it) }
             lastEndpoint?.let {
@@ -92,6 +94,7 @@ data class Contact(
                 alias = json.optString("alias"),
                 phoneContactId = json.optLong("phoneContactId", 0L),
                 phoneContactName = json.optString("phoneContactName"),
+                avatarPath = json.optString("avatarPath"),
             )
         }
     }
@@ -196,6 +199,16 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                 phoneContactId = phoneContactId,
                 phoneContactName = name,
             )
+            persist()
+        }
+        onChange()
+    }
+
+    fun setAvatar(contactId: String, path: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            if (existing.avatarPath == path) return
+            contacts[contactId] = existing.copy(avatarPath = path)
             persist()
         }
         onChange()
@@ -526,5 +539,11 @@ class ProfileStore(context: Context) {
         get() = prefs.getString("displayName", "") ?: ""
         set(value) {
             prefs.edit().putString("displayName", value.trim().take(40)).apply()
+        }
+
+    var avatarPath: String
+        get() = prefs.getString("avatarPath", "") ?: ""
+        set(value) {
+            prefs.edit().putString("avatarPath", value).apply()
         }
 }

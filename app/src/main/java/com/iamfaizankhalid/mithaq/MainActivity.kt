@@ -3,13 +3,18 @@ package com.iamfaizankhalid.mithaq
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
+import android.app.KeyguardManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.CancellationSignal
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -70,7 +75,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
@@ -92,6 +100,7 @@ import com.iamfaizankhalid.mithaq.core.PathView
 import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
 import com.iamfaizankhalid.mithaq.service.MithaqNotifier
 import com.iamfaizankhalid.mithaq.service.MithaqService
@@ -100,8 +109,10 @@ import com.iamfaizankhalid.mithaq.ui.BrandMark
 import com.iamfaizankhalid.mithaq.ui.MithaqTheme
 import com.iamfaizankhalid.mithaq.ui.QrCodeImage
 import com.iamfaizankhalid.mithaq.ui.QrScannerDialog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.ZoneId
@@ -130,6 +141,60 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Shows Android's own biometric or device-credential prompt and only runs
+ * [onSuccess] after the owner is verified. [onFallback] is used on older
+ * releases that only offer the system credential screen.
+ */
+private fun requestDeviceAuth(
+    activity: ComponentActivity,
+    subtitle: String,
+    onSuccess: () -> Unit,
+    onFailure: (String) -> Unit,
+    onFallback: (android.content.Intent) -> Unit,
+) {
+    val keyguard = activity.getSystemService(KeyguardManager::class.java)
+    if (keyguard == null || !keyguard.isDeviceSecure) {
+        onFailure("Set up a screen lock or fingerprint in system settings first")
+        return
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val executor = ContextCompat.getMainExecutor(activity)
+        val prompt = BiometricPrompt.Builder(activity)
+            .setTitle("Verify it's you")
+            .setSubtitle(subtitle)
+            .setDeviceCredentialAllowed(true)
+            .build()
+        runCatching {
+            prompt.authenticate(
+                CancellationSignal(),
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(
+                        result: BiometricPrompt.AuthenticationResult,
+                    ) = onSuccess()
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        if (errString.contains("cancel", ignoreCase = true)) return
+                        onFailure(errString.toString())
+                    }
+                },
+            )
+        }.onFailure { onFailure(it.message ?: "Verification failed") }
+        return
+    }
+
+    val intent = keyguard.createConfirmDeviceCredentialIntent("Verify it's you", subtitle)
+    if (intent == null) {
+        onFailure("Device verification is unavailable")
+    } else {
+        onFallback(intent)
+    }
+}
+
+private const val PROFILE_AVATAR = "__profile__"
+
 private enum class Tab(val label: String) {
     CONTACTS("Contacts"),
     APPS("Apps"),
@@ -143,6 +208,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val activity = context as? ComponentActivity
 
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     var showAdd by remember { mutableStateOf(false) }
@@ -158,9 +224,82 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var showRestore by remember { mutableStateOf(false) }
     var syncContactId by remember { mutableStateOf<String?>(null) }
     var pendingImport by remember { mutableStateOf(false) }
-
     fun notify(text: String) {
         scope.launch { snackbar.showSnackbar(text) }
+    }
+
+    // Older builds only wrote the invisible custom MIME row. Re-add the
+    // readable note once so the identity shows up in the system Contacts app.
+    val healedContacts = remember { mutableSetOf<String>() }
+    LaunchedEffect(state.contacts) {
+        val linked = state.contacts.filter {
+            it.phoneContactId != 0L && healedContacts.add(it.contactId)
+        }
+        if (linked.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                linked.forEach { contact ->
+                    PhoneContacts.ensureNote(
+                        context,
+                        contact.phoneContactId,
+                        contact.contactId,
+                        contact.displayName,
+                    )
+                }
+            }
+        }
+    }
+
+    var avatarTarget by remember { mutableStateOf<String?>(null) }
+    val avatarPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(),
+    ) { uri ->
+        val target = avatarTarget
+        avatarTarget = null
+        if (uri == null || target == null) return@rememberLauncherForActivityResult
+        val path = Avatars.save(context, uri, target)
+        if (path == null) {
+            notify("Could not read that image")
+        } else {
+            if (target == PROFILE_AVATAR) engine.setProfileImage(path) else {
+                engine.setContactAvatar(target, path)
+            }
+            notify("Photo updated")
+        }
+    }
+
+    fun pickAvatar(target: String) {
+        avatarTarget = target
+        avatarPicker.launch("image/*")
+    }
+
+    var pendingAuthAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val credentialFallback = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val action = pendingAuthAction
+        pendingAuthAction = null
+        when (result.resultCode) {
+            android.app.Activity.RESULT_OK -> action?.invoke()
+            android.app.Activity.RESULT_CANCELED -> notify("Verification cancelled")
+        }
+    }
+
+    fun verifyDeviceThen(subtitle: String, action: () -> Unit) {
+        val host = activity
+        if (host == null) {
+            notify("Device verification is unavailable")
+            return
+        }
+        requestDeviceAuth(
+            activity = host,
+            subtitle = subtitle,
+            onSuccess = action,
+            onFailure = { message -> if (message.isNotBlank()) notify(message) },
+            onFallback = { intent ->
+                pendingAuthAction = action
+                credentialFallback.launch(intent)
+            },
+        )
     }
 
     // Nearby devices are refreshed only while the app is in front. Discovery
@@ -454,10 +593,15 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 engine = engine,
                 modifier = Modifier.fillMaxSize().padding(padding),
                 onChangeName = { showName = true },
+                onPickProfileImage = { pickAvatar(PROFILE_AVATAR) },
                 onNotify = ::notify,
                 onOpenDiagnostics = { showDiagnostics = true },
                 onOpenIroh = { showIroh = true },
-                onOpenBackup = { showBackup = true },
+                onOpenBackup = {
+                    verifyDeviceThen(
+                        "Confirm it's you before showing your identity backup",
+                    ) { showBackup = true }
+                },
                 onOpenRestore = { showRestore = true },
                 onImportPhoneContacts = { startPhoneImport() },
             )
@@ -515,6 +659,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 engine = engine,
                 onDismiss = { selectedId = null },
                 onNotify = ::notify,
+                onPickPhoto = { pickAvatar(contact.contactId) },
                 onApprove = {
                     engine.approveContact(contact.contactId)
                     notify("Connection allowed")
@@ -707,7 +852,7 @@ private fun RequestRow(
     ) {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Avatar(contact.displayName)
+                Avatar(contact.displayName, imagePath = contact.avatarPath)
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -744,7 +889,7 @@ private fun ContactRow(contact: ContactView, onClick: () -> Unit) {
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Avatar(contact.displayName)
+            Avatar(contact.displayName, imagePath = contact.avatarPath)
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -772,7 +917,21 @@ private fun ContactRow(contact: ContactView, onClick: () -> Unit) {
 }
 
 @Composable
-private fun Avatar(name: String, size: Int = 44) {
+private fun Avatar(name: String, size: Int = 44, imagePath: String? = null) {
+    val bitmap = remember(imagePath) {
+        imagePath?.takeIf { it.isNotBlank() }?.let {
+            runCatching { BitmapFactory.decodeFile(it) }.getOrNull()
+        }
+    }
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = name,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.size(size.dp).clip(CircleShape),
+        )
+        return
+    }
     val palette = listOf(
         Color(0xFF14665B),
         Color(0xFF3D5A80),
@@ -805,16 +964,25 @@ private fun BackupIdentityScreen(
     val clipboard = LocalClipboardManager.current
     var protect by remember { mutableStateOf(false) }
     var password by remember { mutableStateOf("") }
-    val ready = !protect || password.isNotBlank()
-    var code by remember { mutableStateOf("") }
-    LaunchedEffect(protect, password, ready) {
-        if (!ready) {
-            code = ""
-            return@LaunchedEffect
-        }
-        if (protect) delay(400)
-        code = runCatching { engine.exportIdentity(if (protect) password else "") }.getOrDefault("")
+    var confirm by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var code by remember {
+        mutableStateOf(runCatching { engine.exportIdentity("") }.getOrDefault(""))
     }
+    val passwordTooShort = protect && password.length < 6
+    val passwordsDiffer = protect && confirm.isNotEmpty() && confirm != password
+
+    fun showBackup() {
+        when {
+            password.length < 6 -> error = "Use at least 6 characters."
+            password != confirm -> error = "Passwords don't match."
+            else -> {
+                code = runCatching { engine.exportIdentity(password) }.getOrDefault("")
+                error = null
+            }
+        }
+    }
+
     val saveFile = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
@@ -881,94 +1049,143 @@ private fun BackupIdentityScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Switch(checked = protect, onCheckedChange = { protect = it })
+                        Switch(
+                            checked = protect,
+                            onCheckedChange = { checked ->
+                                protect = checked
+                                password = ""
+                                confirm = ""
+                                error = null
+                                code = if (checked) {
+                                    ""
+                                } else {
+                                    runCatching { engine.exportIdentity("") }.getOrDefault("")
+                                }
+                            },
+                        )
                     }
                     if (protect) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        OutlinedTextField(
-                            value = password,
-                            onValueChange = { password = it },
-                            singleLine = true,
-                            label = { Text("Password") },
-                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                            OutlinedTextField(
+                                value = password,
+                                onValueChange = {
+                                    password = it
+                                    error = null
+                                    code = ""
+                                },
+                                singleLine = true,
+                                label = { Text("Password") },
+                                isError = passwordTooShort,
+                                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            OutlinedTextField(
+                                value = confirm,
+                                onValueChange = {
+                                    confirm = it
+                                    error = null
+                                    code = ""
+                                },
+                                singleLine = true,
+                                label = { Text("Confirm password") },
+                                isError = passwordsDiffer,
+                                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            if (passwordTooShort || passwordsDiffer || error != null) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    error ?: if (passwordTooShort) {
+                                        "Use at least 6 characters."
+                                    } else {
+                                        "Passwords don't match."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            Spacer(Modifier.height(14.dp))
+                            Button(
+                                onClick = { showBackup() },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("Show backup") }
+                        }
+                    }
+                }
+            }
+            if (code.isNotBlank()) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            QrCodeImage(code, size = 240.dp)
+                        }
+                    }
+                }
+                item {
+                    Text(
+                        "Scan this on the new device, or copy the code below.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                item {
+                    SettingsCard {
+                        Row(
                             modifier = Modifier.fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
-                        )
-                    }
-                }
-            }
-            item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color.White),
-                ) {
-                    Column(
-                        Modifier.fillMaxWidth().padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        if (ready && code.isNotBlank()) {
-                            QrCodeImage(code, size = 240.dp)
-                        } else if (!ready) {
-                            Text(
-                                "Enter a password to generate the protected code.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color(0xFF444444),
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                    }
-                }
-            }
-            item {
-                Text(
-                    "Scan this on the new device, or copy the code below.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            item {
-                SettingsCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SelectionContainer(Modifier.weight(1f)) {
-                            Text(
-                                if (code.isBlank()) "—" else code,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                clipboard.setText(AnnotatedString(code))
-                                onNotify("Backup code copied")
-                            },
-                            enabled = code.isNotBlank(),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(
-                                painterResource(R.drawable.ic_copy),
-                                contentDescription = "Copy backup code",
-                            )
+                            SelectionContainer(Modifier.weight(1f)) {
+                                Text(
+                                    code,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(code))
+                                    onNotify("Backup code copied")
+                                },
+                            ) {
+                                Icon(
+                                    painterResource(R.drawable.ic_copy),
+                                    contentDescription = "Copy backup code",
+                                )
+                            }
                         }
                     }
                 }
-            }
-            item {
-                OutlinedButton(
-                    onClick = { saveFile.launch("mithaq-identity.mithaqkey") },
-                    enabled = code.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_download),
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
+                item {
+                    OutlinedButton(
+                        onClick = { saveFile.launch("mithaq-identity.mithaqkey") },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_download),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Save to file")
+                    }
+                }
+            } else if (protect) {
+                item {
+                    Text(
+                        "Set a password above, then tap \"Show backup\".",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Spacer(Modifier.width(8.dp))
-                    Text("Save to file")
                 }
             }
             item { Spacer(Modifier.height(24.dp)) }
@@ -988,6 +1205,33 @@ private fun RestoreIdentityScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var restored by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
+    var showConfirm by remember { mutableStateOf(false) }
+    val needsPassword = IdentityBackup.isEncrypted(code)
+
+    fun setCode(value: String) {
+        code = value.trim()
+        error = null
+        if (!IdentityBackup.isEncrypted(code)) password = ""
+    }
+
+    fun restore() {
+        if (!IdentityBackup.looksLikeBackup(code)) {
+            error = "That doesn't look like a Mithaq identity backup."
+            return
+        }
+        if (needsPassword && password.isBlank()) {
+            error = "Enter the password for this backup."
+            return
+        }
+        error = null
+        engine.restoreIdentity(code, password)
+            .onSuccess {
+                restored = true
+                onNotify("Identity restored")
+            }
+            .onFailure { error = it.message ?: "Could not restore that identity" }
+    }
+
     val pickFile = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -998,26 +1242,17 @@ private fun RestoreIdentityScreen(
             }
         }.getOrNull()
         if (text.isNullOrBlank()) {
-            onNotify("Could not read that file")
+            error = "Could not read that file."
+        } else if (!IdentityBackup.looksLikeBackup(text)) {
+            error = "That file isn't a Mithaq identity backup."
         } else {
-            code = text.trim()
-            error = null
+            setCode(text)
         }
     }
     val cameraPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) showScanner = true else onNotify("Camera permission is needed to scan QR codes")
-    }
-
-    fun restore() {
-        error = null
-        engine.restoreIdentity(code, password)
-            .onSuccess {
-                restored = true
-                onNotify("Identity restored")
-            }
-            .onFailure { error = it.message ?: "Could not restore that identity" }
     }
 
     ScreenDialog(onDismiss = onDismiss) {
@@ -1029,8 +1264,8 @@ private fun RestoreIdentityScreen(
         ) {
             item {
                 Text(
-                    "Paste a backup code, scan its QR, or pick a saved .mithaqkey file to " +
-                        "restore a previous identity on this device.",
+                    "Paste a backup code, scan its QR, or pick a saved .mithaqkey file. " +
+                        "Encrypted backups need the password that was set when they were saved.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1038,10 +1273,7 @@ private fun RestoreIdentityScreen(
             item {
                 OutlinedTextField(
                     value = code,
-                    onValueChange = {
-                        code = it
-                        error = null
-                    },
+                    onValueChange = { setCode(it) },
                     minLines = 3,
                     maxLines = 7,
                     label = { Text("Backup code") },
@@ -1086,18 +1318,21 @@ private fun RestoreIdentityScreen(
                     }
                 }
             }
-            item {
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = {
-                        password = it
-                        error = null
-                    },
-                    singleLine = true,
-                    label = { Text("Password (if the backup is protected)") },
-                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+            if (needsPassword) {
+                item {
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = {
+                            password = it
+                            error = null
+                        },
+                        singleLine = true,
+                        label = { Text("Password") },
+                        supportingText = { Text("This backup is password-protected.") },
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
             error?.let {
                 item {
@@ -1106,7 +1341,13 @@ private fun RestoreIdentityScreen(
             }
             item {
                 Button(
-                    onClick = { restore() },
+                    onClick = {
+                        if (!IdentityBackup.looksLikeBackup(code)) {
+                            error = "That doesn't look like a Mithaq identity backup."
+                        } else {
+                            showConfirm = true
+                        }
+                    },
                     enabled = code.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Restore identity") }
@@ -1118,11 +1359,38 @@ private fun RestoreIdentityScreen(
     if (showScanner) {
         QrScannerDialog(
             onResult = {
-                code = it.trim()
                 showScanner = false
-                error = null
+                if (IdentityBackup.looksLikeBackup(it)) {
+                    setCode(it)
+                } else {
+                    error = "That QR code isn't a Mithaq identity backup."
+                }
             },
             onDismiss = { showScanner = false },
+        )
+    }
+
+    if (showConfirm) {
+        AlertDialog(
+            onDismissRequest = { showConfirm = false },
+            title = { Text("Replace this device's identity?") },
+            text = {
+                Text(
+                    "The current identity will be overwritten. If you haven't backed " +
+                        "it up, people who saved this device will need to pair again.\n\n" +
+                        "Use a restored identity on only one device at a time. If the old " +
+                        "device still uses this key, the two will conflict.",
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirm = false }) { Text("Cancel") }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showConfirm = false
+                    restore()
+                }) { Text("Replace") }
+            },
         )
     }
 
@@ -1793,6 +2061,7 @@ private fun SettingsScreen(
     engine: MithaqEngine,
     modifier: Modifier,
     onChangeName: () -> Unit,
+    onPickProfileImage: () -> Unit,
     onNotify: (String) -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenIroh: () -> Unit,
@@ -1801,6 +2070,10 @@ private fun SettingsScreen(
     onImportPhoneContacts: () -> Unit,
 ) {
     var ip by remember { mutableStateOf(engine.localAddress()) }
+    val clipboard = LocalClipboardManager.current
+    val shortId = state.contactId.let {
+        if (it.length > 16) it.take(8) + "..." + it.takeLast(8) else it
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -1815,37 +2088,108 @@ private fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            SectionLabel("Profile")
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                ),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Avatar(state.displayName, size = 52)
-                    Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
+            SectionLabel("Identity")
+            Column(Modifier.fillMaxWidth()) {
+                SettingsCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.size(56.dp).clickable(onClick = onPickProfileImage),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Avatar(
+                                state.displayName,
+                                size = 56,
+                                imagePath = state.profileImagePath,
+                            )
+                            Box(
+                                Modifier.align(Alignment.BottomEnd).size(20.dp)
+                                    .background(MaterialTheme.colorScheme.primary, CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painterResource(R.drawable.ic_edit),
+                                    contentDescription = "Change photo",
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(14.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Device name",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                state.displayName,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                "This device",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(onClick = onChangeName) {
+                            Icon(
+                                painterResource(R.drawable.ic_edit),
+                                contentDescription = "Edit your name",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "Public key",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                    ) {
                         Text(
-                            state.displayName,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Text(
-                            "This device",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            shortId,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                         )
                     }
-                    IconButton(onClick = onChangeName) {
+                    IconButton(onClick = {
+                        clipboard.setText(AnnotatedString(state.contactId))
+                        onNotify("Public key copied")
+                    }) {
                         Icon(
-                            painterResource(R.drawable.ic_edit),
-                            contentDescription = "Edit your name",
+                            painterResource(R.drawable.ic_copy),
+                            contentDescription = "Copy public key",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
+                Spacer(Modifier.height(16.dp))
+                SettingsCard {
+                    IdentityActionRow(
+                        iconRes = R.drawable.ic_backup,
+                        title = "Back up identity",
+                        onClick = onOpenBackup,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    IdentityActionRow(
+                        iconRes = R.drawable.ic_restore,
+                        title = "Restore identity",
+                        onClick = onOpenRestore,
+                    )
                 }
             }
         }
@@ -1942,23 +2286,6 @@ private fun SettingsScreen(
                     }
                     Text("›", style = MaterialTheme.typography.titleLarge)
                 }
-            }
-        }
-
-        item {
-            SectionLabel("Identity")
-            SettingsCard {
-                SettingsLinkRow(
-                    title = "Back up identity",
-                    subtitle = "Save a code or QR to keep this identity on a new device.",
-                    onClick = onOpenBackup,
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                SettingsLinkRow(
-                    title = "Restore identity",
-                    subtitle = "Paste, scan or pick a saved backup code.",
-                    onClick = onOpenRestore,
-                )
             }
         }
 
@@ -2431,6 +2758,26 @@ private fun SettingsCard(content: @Composable () -> Unit) {
 }
 
 @Composable
+private fun IdentityActionRow(iconRes: Int, title: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 15.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painterResource(iconRes),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp),
+        )
+        Spacer(Modifier.width(14.dp))
+        Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Text("›", style = MaterialTheme.typography.titleLarge)
+    }
+}
+
+@Composable
 private fun SettingsLinkRow(title: String, subtitle: String, onClick: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth()
@@ -2627,6 +2974,7 @@ private fun ContactDialog(
     engine: MithaqEngine,
     onDismiss: () -> Unit,
     onNotify: (String) -> Unit,
+    onPickPhoto: () -> Unit,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
     onSyncPhoneContact: () -> Unit,
@@ -2669,7 +3017,28 @@ private fun ContactDialog(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            Avatar(contact.displayName, size = 84)
+                            Box(
+                                Modifier.size(92.dp).clickable(onClick = onPickPhoto),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Avatar(
+                                    contact.displayName,
+                                    size = 84,
+                                    imagePath = contact.avatarPath,
+                                )
+                                Box(
+                                    Modifier.align(Alignment.BottomEnd).size(24.dp)
+                                        .background(MaterialTheme.colorScheme.primary, CircleShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_edit),
+                                        contentDescription = "Change photo",
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
                             Spacer(Modifier.height(12.dp))
                             Box(Modifier.fillMaxWidth()) {
                                 Text(

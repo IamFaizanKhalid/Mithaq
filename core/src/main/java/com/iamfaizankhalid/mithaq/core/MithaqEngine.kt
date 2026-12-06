@@ -78,6 +78,7 @@ data class ContactView(
     val paths: List<PathView> = emptyList(),
     val phoneContactId: Long = 0L,
     val phoneContactName: String = "",
+    val avatarPath: String = "",
 )
 
 data class BluetoothPeerView(
@@ -178,6 +179,7 @@ data class EngineSnapshot(
     val log: List<String>,
     val options: ConnectionOptions = ConnectionOptions(),
     val appConnections: List<AppConnectionView> = emptyList(),
+    val profileImagePath: String = "",
 )
 
 /**
@@ -599,6 +601,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun setContactAlias(contactId: String, alias: String) {
         contacts.setAlias(contactId, alias)
+        refresh()
+    }
+
+    fun profileImagePath(): String = profile.avatarPath
+
+    fun setProfileImage(path: String) {
+        profile.avatarPath = path
+        refresh()
+    }
+
+    fun setContactAvatar(contactId: String, path: String) {
+        contacts.setAvatar(contactId, path)
         refresh()
     }
 
@@ -2023,6 +2037,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     paths = pathsFor(contact.contactId),
                     phoneContactId = contact.phoneContactId,
                     phoneContactName = contact.phoneContactName,
+                    avatarPath = contact.avatarPath,
                 )
             },
             discovered = discovery.known(),
@@ -2052,6 +2067,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             log = synchronized(logLock) { logLines.toList() },
             options = options,
             appConnections = appConnectionViews(),
+            profileImagePath = profile.avatarPath,
         )
     }
 
@@ -2073,6 +2089,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         log = emptyList(),
         options = options,
         appConnections = emptyList(),
+        profileImagePath = profile.avatarPath,
     )
 
     companion object {

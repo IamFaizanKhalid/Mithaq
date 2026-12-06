@@ -68,8 +68,46 @@ object PhoneContacts {
             put(ContactsContract.Data.DATA2, publicKeyBase64)
             put(ContactsContract.Data.DATA3, mithaqName)
         }
-        context.contentResolver.insert(ContactsContract.Data.CONTENT_URI, values) != null
+        val stored = context.contentResolver.insert(ContactsContract.Data.CONTENT_URI, values) != null
+        if (stored) writeNote(context, rawId, mithaqId, mithaqName)
+        stored
     }.getOrDefault(false)
+
+    /** Writes the readable note again for a contact linked by an older build. */
+    fun ensureNote(context: Context, contactId: Long, mithaqId: String, mithaqName: String) {
+        runCatching {
+            val rawId = context.contentResolver.query(
+                ContactsContract.RawContacts.CONTENT_URI,
+                arrayOf(ContactsContract.RawContacts._ID),
+                "${ContactsContract.RawContacts.CONTACT_ID}=?",
+                arrayOf(contactId.toString()),
+                null,
+            )?.use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else null } ?: return
+            writeNote(context, rawId, mithaqId, mithaqName)
+        }
+    }
+
+    private fun writeNote(context: Context, rawId: Long, mithaqId: String, mithaqName: String) {
+        // A custom MIME row is invisible in the system Contacts app. Keep a
+        // readable note there too, replacing only notes this app wrote.
+        context.contentResolver.delete(
+            ContactsContract.Data.CONTENT_URI,
+            "${ContactsContract.Data.RAW_CONTACT_ID}=? AND " +
+                "${ContactsContract.Data.MIMETYPE}=? AND ${ContactsContract.Data.DATA1} LIKE ?",
+            arrayOf(rawId.toString(), ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE, "Mithaq identity%"),
+        )
+        context.contentResolver.insert(
+            ContactsContract.Data.CONTENT_URI,
+            ContentValues().apply {
+                put(ContactsContract.Data.RAW_CONTACT_ID, rawId)
+                put(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE)
+                put(
+                    ContactsContract.CommonDataKinds.Note.NOTE,
+                    "Mithaq identity\nName: $mithaqName\nID: $mithaqId",
+                )
+            },
+        )
+    }
 
     fun linkedContact(context: Context, mithaqId: String): Link? = runCatching {
         val contactId = context.contentResolver.query(

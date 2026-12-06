@@ -24,6 +24,13 @@ object IdentityBackup {
     private const val IV_BYTES = 12
     private const val TAG_BITS = 128
 
+    fun isEncrypted(code: String): Boolean = code.trim().startsWith(PREFIX_V2)
+
+    fun looksLikeBackup(code: String): Boolean {
+        val trimmed = code.trim()
+        return trimmed.startsWith(PREFIX_V1) || trimmed.startsWith(PREFIX_V2)
+    }
+
     fun encode(identity: Identity, displayName: String, password: String = ""): String {
         val payload = JSONObject()
             .put("v", 1)
