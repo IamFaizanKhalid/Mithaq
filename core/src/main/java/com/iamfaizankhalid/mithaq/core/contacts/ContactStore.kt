@@ -23,6 +23,8 @@ data class Contact(
     val approved: Boolean = true,
     val pendingIncoming: Boolean = false,
     val pendingOutgoing: Boolean = false,
+    /** True after the peer removed this device from its own contact book. */
+    val removedByPeer: Boolean = false,
     val requestEndpoint: Endpoint? = null,
     val requestTransport: String? = null,
     val requestedAtEpochMs: Long = 0L,
@@ -57,6 +59,7 @@ data class Contact(
         .put("approved", approved)
         .put("pendingIncoming", pendingIncoming)
         .put("pendingOutgoing", pendingOutgoing)
+        .put("removedByPeer", removedByPeer)
         .put("requestedAt", requestedAtEpochMs)
         .put("remoteApps", JSONArray(remoteApps))
         .put("alias", alias)
@@ -100,6 +103,7 @@ data class Contact(
                 approved = json.optBoolean("approved", true),
                 pendingIncoming = json.optBoolean("pendingIncoming", false),
                 pendingOutgoing = json.optBoolean("pendingOutgoing", false),
+                removedByPeer = json.optBoolean("removedByPeer", false),
                 requestEndpoint = if (requestHost != null && requestPort > 0) {
                     Endpoint(requestHost, requestPort)
                 } else {
@@ -136,8 +140,9 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
     private val contacts = LinkedHashMap<String, Contact>()
 
     /**
-     * Contacts the user removed. Their sessions and requests are refused until
-     * the user adds them again, so a removal cannot be undone by the peer.
+     * Contacts the user removed locally. A fresh request from one of them is
+     * still shown, so the peer can ask to connect again instead of being
+     * silently dropped; answering the request replaces the removal.
      */
     private val removed = LinkedHashSet<String>()
 
@@ -441,10 +446,35 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         synchronized(lock) {
             val existing = contacts[contactId] ?: return
             if (existing.approved) return
-            contacts[contactId] = existing.copy(pendingOutgoing = true)
+            contacts[contactId] = existing.copy(
+                pendingOutgoing = true,
+                removedByPeer = false,
+            )
             persist()
         }
         onChange()
+    }
+
+    /** The peer removed this device; keep the record but stop sharing with it. */
+    fun markRemovedByPeer(contactId: String): Contact? {
+        val result = synchronized(lock) {
+            val existing = contacts[contactId] ?: return null
+            val updated = existing.copy(
+                approved = false,
+                // Keep an explicit local block, but a pending request is
+                // stored as blocked only until the user answers it.
+                blocked = existing.blocked && !existing.pendingIncoming,
+                pendingIncoming = false,
+                pendingOutgoing = false,
+                removedByPeer = true,
+                remoteApps = emptyList(),
+            )
+            contacts[contactId] = updated
+            persist()
+            updated
+        }
+        onChange()
+        return result
     }
 
     /**
@@ -462,7 +492,10 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         if (ContactId.fromPublicKey(publicKey) != contactId) return null
         val now = System.currentTimeMillis()
         val result = synchronized(lock) {
-            if (contactId in removed) return null
+            // A request replaces a previous local removal: the user is being
+            // asked again, so they can allow or block instead of the request
+            // disappearing without a trace.
+            forgetRemoved(contactId)
             val existing = contacts[contactId]
             if (existing != null) {
                 if (!existing.publicKey.contentEquals(publicKey)) return null
@@ -470,7 +503,9 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                 val updated = existing.copy(
                     displayName = displayName.ifBlank { existing.displayName },
                     pendingIncoming = true,
+                    pendingOutgoing = false,
                     blocked = true,
+                    removedByPeer = false,
                     requestEndpoint = endpoint,
                     requestTransport = transport,
                     requestedAtEpochMs = now,
@@ -489,6 +524,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     blocked = true,
                     approved = false,
                     pendingIncoming = true,
+                    removedByPeer = false,
                     requestEndpoint = endpoint,
                     requestTransport = transport,
                     requestedAtEpochMs = now,
@@ -514,6 +550,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                 blocked = false,
                 pendingIncoming = false,
                 pendingOutgoing = false,
+                removedByPeer = false,
             )
             persist()
         }
@@ -617,6 +654,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                         } else {
                             existing.pendingOutgoing || pendingOutgoing
                         },
+                        removedByPeer = false,
                         deviceKind = deviceKind.ifBlank { existing.deviceKind },
                     )
                     contacts[contactId] = updated

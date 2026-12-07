@@ -25,12 +25,21 @@ class RequestGuard(
     private val hostEvents = HashMap<String, ArrayDeque<Long>>()
     private val globalEvents = ArrayDeque<Long>()
 
-    fun admit(contactId: String, host: String, pending: Int): Decision = synchronized(lock) {
+    fun admit(
+        contactId: String,
+        host: String,
+        pending: Int,
+        ignoreCooldown: Boolean = false,
+    ): Decision = synchronized(lock) {
         val now = clock()
         prune(now)
         if (pending >= maxPending) return Decision.PENDING_FULL
-        lastByIdentity[contactId]?.let {
-            if (now - it < identityCooldownMs) return Decision.COOLDOWN
+        // A peer the user removed is allowed to ask again right away: its
+        // earlier attempt was dropped without the user seeing it.
+        if (!ignoreCooldown) {
+            lastByIdentity[contactId]?.let {
+                if (now - it < identityCooldownMs) return Decision.COOLDOWN
+            }
         }
         val events = hostEvents.getOrPut(host) { ArrayDeque() }
         if (events.size >= hostLimit) return Decision.HOST_LIMITED

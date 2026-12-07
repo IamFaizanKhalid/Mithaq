@@ -24,6 +24,7 @@ object FrameType {
     const val PONG = 13
     const val ENDPOINT_INFO = 14
     const val ACK = 15
+    const val CONTACT_REMOVED = 16
 }
 
 /**

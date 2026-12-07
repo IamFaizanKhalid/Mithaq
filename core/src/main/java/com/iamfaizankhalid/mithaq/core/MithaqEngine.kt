@@ -77,6 +77,8 @@ data class ContactView(
     val approved: Boolean = true,
     val pendingIncoming: Boolean = false,
     val pendingOutgoing: Boolean = false,
+    /** The peer removed this device; it stays visible but is not a contact. */
+    val removedByPeer: Boolean = false,
     val requestedAtEpochMs: Long = 0L,
     val paths: List<PathView> = emptyList(),
     val phoneContactId: Long = 0L,
@@ -112,6 +114,7 @@ data class ContactGroupView(
     val blocked: Boolean,
     val pendingIncoming: Boolean,
     val pendingOutgoing: Boolean,
+    val removedByPeer: Boolean = false,
     val nearby: Boolean,
     val addedAtEpochMs: Long = 0L,
     val lastConnectedAtEpochMs: Long = 0L,
@@ -837,7 +840,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         publicKey: ByteArray,
     ): AddContactResult {
         if (contactId == identity.contactId) return AddContactResult.Invalid("that is this device")
-        if (contacts.isRemoved(contactId)) return AddContactResult.Invalid("contact was removed")
         val result = contacts.add(
             contactId = contactId,
             displayName = displayName,
@@ -912,10 +914,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return when (result) {
             is AddContactResult.Added -> {
                 log("contact: added ${result.contact.displayName} from nearby; request pending")
+                // Storing a pending outgoing contact is not enough: dial the
+                // peer now so the approval request actually reaches it.
+                connections.requestReachability(contactId)
                 "ADDED"
             }
             is AddContactResult.AlreadyExists -> {
                 contacts.updateEndpoint(contactId, peer.endpoint)
+                connections.requestReachability(contactId)
                 "EXISTS"
             }
             is AddContactResult.Invalid -> "INVALID"
@@ -1440,6 +1446,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun removeContact(contactId: String) {
         val personId = personIdOf(contactId)
+        // Tell the peer before the local record disappears. The other side
+        // keeps the identity but marks it as no longer a contact.
+        connections.sendContactRemoved(contactId)
+        forgetPeerLinks(contactId)
         connections.disconnect(contactId, "contact removed")
         contacts.remove(contactId)
         if (personId != null && devicesOf(personId).isEmpty()) persons.remove(personId)
@@ -1473,12 +1483,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /** The user allows this contact, covering every device they own. */
     fun approvePerson(personId: String) {
-        persons.setBlocked(personId, false)
+        // Approve the devices first: a pending request is stored as blocked,
+        // and the snapshot's person sync would otherwise copy that back onto
+        // the person after the person was already unblocked.
         devicesOf(personId).forEach { device ->
             contacts.approve(device.contactId)
             notifier.cancel(device.contactId)
             connections.sendContactDecision(device.contactId, approved = true)
         }
+        persons.setBlocked(personId, false)
         log("contact: approved $personId")
         refresh()
     }
@@ -2030,8 +2043,34 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     override fun onContactDecision(contactId: String, approved: Boolean) {
         notifier.cancel(contactId)
+        if (approved) {
+            personIdOf(contactId)?.let { persons.setBlocked(it, false) }
+        }
         log("contact: ${if (approved) "allowed" else "denied"} $contactId")
         refresh()
+    }
+
+    override fun onContactRemoved(contactId: String) {
+        log("contact: peer $contactId removed this device")
+        val contact = contacts.markRemovedByPeer(contactId) ?: return
+        notifier.cancel(contactId)
+        forgetPeerLinks(contactId)
+        connections.disconnect(contactId, "removed by peer")
+        log("contact: ${contact.displayName} removed this device")
+        refresh()
+    }
+
+    /**
+     * Stops everything a former contact was using: its advertised apps, the
+     * app links shown to the user, and every open stream.
+     */
+    private fun forgetPeerLinks(contactId: String) {
+        remoteApps.remove(contactId)
+        appLinkContacts.values.forEach { it.remove(contactId) }
+        streams.values
+            .filter { it.contactId == contactId }
+            .toList()
+            .forEach { closeStreamHandle(it, "contact removed") }
     }
 
     override fun onActiveConnectionChanged(
@@ -2292,6 +2331,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 approved = contact.approved,
                 pendingIncoming = contact.pendingIncoming,
                 pendingOutgoing = contact.pendingOutgoing,
+                removedByPeer = contact.removedByPeer,
                 requestedAtEpochMs = contact.requestedAtEpochMs,
                 paths = pathsFor(contact.contactId),
                 phoneContactId = person?.phoneContactId ?: 0L,
@@ -2331,6 +2371,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     blocked = person?.blocked ?: devices.all { it.blocked },
                     pendingIncoming = devices.any { it.pendingIncoming },
                     pendingOutgoing = devices.any { it.pendingOutgoing },
+                    removedByPeer = devices.all { it.removedByPeer },
                     nearby = devices.any { it.nearby },
                     addedAtEpochMs = devices
                         .map { it.addedAtEpochMs }

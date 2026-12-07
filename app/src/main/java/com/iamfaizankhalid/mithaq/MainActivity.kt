@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings as AndroidSettings
+import android.util.Base64
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
@@ -138,6 +139,7 @@ import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
 import com.iamfaizankhalid.mithaq.service.MithaqNotifier
 import com.iamfaizankhalid.mithaq.service.MithaqService
 import com.iamfaizankhalid.mithaq.core.session.Reachability
+import com.iamfaizankhalid.mithaq.core.transport.BleTransport
 import com.iamfaizankhalid.mithaq.ui.BrandMark
 import com.iamfaizankhalid.mithaq.ui.MithaqTheme
 import com.iamfaizankhalid.mithaq.ui.QrCodeImage
@@ -5125,6 +5127,7 @@ private data class NearbyEntry(
 
 private fun nearbyStatus(contact: ContactView?): String? = when {
     contact == null -> null
+    contact.removedByPeer -> "Not a contact"
     contact.blocked -> "Blocked"
     contact.pendingOutgoing -> "Waiting for approval"
     contact.pendingIncoming -> "Wants to connect"
@@ -5145,6 +5148,14 @@ private fun NearbySection(
     val scope = rememberCoroutineScope()
     val nearby = state.discovered
     val lanIds = nearby.mapTo(mutableSetOf()) { it.contactId }
+    // A peer found on both Wi-Fi and Bluetooth must appear once. The
+    // Bluetooth tag is derived from the same public key the LAN card carries.
+    val lanTags = nearby.mapNotNullTo(mutableSetOf()) { peer ->
+        runCatching {
+            BleTransport.tagFor(Base64.decode(peer.publicKeyBase64, Base64.NO_WRAP))
+        }.getOrNull()
+    }
+    val seenBluetoothTags = mutableSetOf<String>()
     val entries = buildList {
         nearby.forEach { peer ->
             val existing = state.contacts.firstOrNull { it.contactId == peer.contactId }
@@ -5155,11 +5166,13 @@ private fun NearbySection(
                     detail = "LAN - ${peer.endpoint.host}",
                     kind = DeviceKind.from(peer.deviceKind, peer.displayName),
                     status = nearbyStatus(existing),
-                    onAdd = if (existing == null) {
+                    onAdd = if (existing == null || existing.removedByPeer) {
                         {
                             when (engine.addNearby(peer.contactId)) {
                                 "ADDED" -> onAdded(peer.contactId, peer.displayName)
-                                "EXISTS" -> onNotify("${peer.displayName} is already a contact")
+                                "EXISTS" -> onNotify(
+                                    "Asked ${peer.displayName} to allow the connection again",
+                                )
                                 else -> onNotify("Could not add this device")
                             }
                         }
@@ -5170,9 +5183,11 @@ private fun NearbySection(
             )
         }
         state.bluetoothPeers.forEach { peer ->
+            if (peer.tag in lanTags) return@forEach
             if (peer.knownContactId != null && peer.knownContactId in lanIds) {
                 return@forEach
             }
+            if (!seenBluetoothTags.add(peer.tag)) return@forEach
             val known = state.contacts.firstOrNull { it.contactId == peer.knownContactId }
             add(
                 NearbyEntry(
@@ -5181,7 +5196,7 @@ private fun NearbySection(
                     detail = "Bluetooth - ${peer.mac}",
                     kind = peer.kind,
                     status = nearbyStatus(known),
-                    onAdd = if (known == null) {
+                    onAdd = if (known == null || known.removedByPeer) {
                         {
                             scope.launch {
                                 onNotify(engine.addBluetoothPeer(peer.tag))
@@ -5508,6 +5523,7 @@ private fun contactGroupStatus(group: ContactGroupView): String {
     val deviceCount = group.devices.size
     val prefix = if (deviceCount > 1) "$deviceCount devices · " else ""
     return prefix + when {
+        group.removedByPeer -> "Not a contact"
         group.pendingIncoming -> "Wants to connect"
         group.pendingOutgoing -> "Waiting for approval"
         group.blocked -> "Blocked"
@@ -5518,6 +5534,7 @@ private fun contactGroupStatus(group: ContactGroupView): String {
 
 @Composable
 private fun contactGroupStatusColor(group: ContactGroupView): Color = when {
+    group.removedByPeer -> MaterialTheme.colorScheme.outline
     group.pendingIncoming -> MaterialTheme.colorScheme.error
     group.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
     group.blocked -> MaterialTheme.colorScheme.outline
@@ -5525,6 +5542,7 @@ private fun contactGroupStatusColor(group: ContactGroupView): Color = when {
 }
 
 private fun contactStatus(contact: ContactView): String = when {
+    contact.removedByPeer -> "Not a contact"
     contact.pendingIncoming -> "Wants to connect"
     contact.pendingOutgoing -> "Waiting for approval"
     contact.blocked -> "Blocked"
@@ -5533,6 +5551,7 @@ private fun contactStatus(contact: ContactView): String = when {
 }
 
 private fun approvalLabel(contact: ContactView): String = when {
+    contact.removedByPeer -> "Removed by them"
     contact.pendingIncoming -> "Waiting for you"
     contact.pendingOutgoing -> "Waiting for them"
     contact.blocked -> "Blocked"
@@ -5542,6 +5561,7 @@ private fun approvalLabel(contact: ContactView): String = when {
 
 @Composable
 private fun contactStatusColor(contact: ContactView): Color = when {
+    contact.removedByPeer -> MaterialTheme.colorScheme.outline
     contact.pendingIncoming -> MaterialTheme.colorScheme.error
     contact.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
     contact.blocked -> MaterialTheme.colorScheme.outline

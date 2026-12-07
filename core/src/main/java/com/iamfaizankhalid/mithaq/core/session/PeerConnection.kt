@@ -116,6 +116,9 @@ interface PeerConnectionHost {
     /** The peer answered a contact request. */
     fun onContactResponse(connection: PeerConnection, payload: ByteArray) = Unit
 
+    /** The peer removed this device from its own contact book. */
+    fun onContactRemoved(contactId: String) = Unit
+
     /** The peer challenged us to prove work before accepting the request. */
     fun onContactChallenge(connection: PeerConnection, payload: ByteArray) = Unit
 
@@ -254,6 +257,10 @@ class PeerConnection(
         write(FrameType.CONTACT_CHALLENGE, 0, payload)
     }
 
+    /** Tells the peer that this device is no longer one of its contacts. */
+    fun sendContactRemoved(): Boolean =
+        write(FrameType.CONTACT_REMOVED, 0, ByteArray(0))
+
     suspend fun openRemoteStream(
         appId: String,
         streamName: String,
@@ -299,13 +306,15 @@ class PeerConnection(
         runCatching { write(FrameType.CLOSE, remoteStreamId, ByteArray(0)) }
     }
 
-    private fun write(type: Int, streamId: Int, payload: ByteArray, offset: Long = 0L) {
-        if (!alive) return
+    private fun write(type: Int, streamId: Int, payload: ByteArray, offset: Long = 0L): Boolean {
+        if (!alive) return false
         synchronized(writeLock) {
-            try {
+            return try {
                 codec.write(channel.output, WireFrame(type, streamId, payload, offset))
+                true
             } catch (error: Exception) {
                 close("write failed: ${error.message}")
+                false
             }
         }
     }
@@ -355,6 +364,7 @@ class PeerConnection(
                     FrameType.CONTACT_REQUEST -> host.onContactRequest(this, frame.payload)
                     FrameType.CONTACT_RESPONSE -> host.onContactResponse(this, frame.payload)
                     FrameType.CONTACT_CHALLENGE -> host.onContactChallenge(this, frame.payload)
+                    FrameType.CONTACT_REMOVED -> host.onContactRemoved(contactId)
                     FrameType.ENDPOINT_INFO -> host.onEndpointInfo(this, frame.payload)
                     FrameType.PING -> write(FrameType.PONG, 0, frame.payload)
                     FrameType.PONG -> Unit

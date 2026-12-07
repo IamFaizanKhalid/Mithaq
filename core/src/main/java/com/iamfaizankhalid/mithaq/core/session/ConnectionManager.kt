@@ -671,11 +671,6 @@ class ConnectionManager(
                 require(type == 1) { "not a Mithaq initiator ($type)" }
                 val card = readCard(channel)
                 val existing = contacts.get(card.contactId)
-                if (existing == null && contacts.isRemoved(card.contactId)) {
-                    host.onLog("bluetooth: removed initiator ${card.contactId}")
-                    channel.close()
-                    return@launch
-                }
                 if (existing?.blocked == true && !existing.pendingIncoming) {
                     host.onLog("bluetooth: blocked initiator ${card.contactId}")
                     channel.close()
@@ -820,11 +815,6 @@ class ConnectionManager(
                 val initiatorBytes = readFully(channel.input, ContactId.BYTE_LENGTH)
                 val initiatorId = Base32.encode(initiatorBytes)
                 val contact = contacts.get(initiatorId)
-                if (contact == null && contacts.isRemoved(initiatorId)) {
-                    host.onLog("inbound: removed initiator $initiatorId")
-                    channel.close()
-                    return@launch
-                }
                 if (contact?.blocked == true && !contact.pendingIncoming) {
                     host.onLog("inbound: blocked initiator $initiatorId")
                     channel.close()
@@ -1387,7 +1377,15 @@ class ConnectionManager(
         val pending = pendingIncomingCount()
         if (existing == null) {
             if (counter == null) {
-                when (val decision = requestGuard.admit(contactId, connection.endpoint.host, pending)) {
+                // A removed peer may ask again immediately instead of waiting
+                // out a cooldown set by the attempt that was silently dropped.
+                val ignoreCooldown = contacts.isRemoved(contactId)
+                when (val decision = requestGuard.admit(
+                    contactId,
+                    connection.endpoint.host,
+                    pending,
+                    ignoreCooldown,
+                )) {
                     RequestGuard.Decision.ACCEPT -> {
                         val nonce = ProofOfWork.newNonce()
                         connection.challengeNonce = nonce
@@ -1417,7 +1415,13 @@ class ConnectionManager(
             connection.challengeNonce = null
             connection.challengeIssuedAtEpochMs = 0L
         } else {
-            when (val decision = requestGuard.admit(contactId, connection.endpoint.host, pending)) {
+            val ignoreCooldown = existing?.removedByPeer == true
+            when (val decision = requestGuard.admit(
+                contactId,
+                connection.endpoint.host,
+                pending,
+                ignoreCooldown,
+            )) {
                 RequestGuard.Decision.ACCEPT -> Unit
                 else -> {
                     host.onLog("contact: request from $contactId rejected ($decision)")
@@ -1454,6 +1458,10 @@ class ConnectionManager(
         connection.sendContactResponse(approved = false, pending = true)
         host.onLog("contact: request from ${added.displayName} awaiting approval")
         scheduleClose(connection, "request pending approval")
+    }
+
+    override fun onContactRemoved(contactId: String) {
+        host.onContactRemoved(contactId)
     }
 
     override fun onContactResponse(connection: PeerConnection, payload: ByteArray) {
@@ -1501,6 +1509,35 @@ class ConnectionManager(
             // direct addresses are known. Now that they are, try a direct
             // iroh link and promote it over the relay if it succeeds.
             wakeMaintenance(connection.contactId)
+        }
+    }
+
+    /**
+     * Tells the peer that this device was removed locally. The peer keeps the
+     * record as "not a contact" and stops sharing apps, so both sides agree
+     * without either side dropping the identity from its book.
+     */
+    fun sendContactRemoved(contactId: String) {
+        val contact = contacts.get(contactId) ?: return
+        // A live link can look open locally while the peer has already gone,
+        // and the removal is about to close every link. A fresh dial gives the
+        // notice its own path instead of racing the teardown.
+        scope.launch(Dispatchers.IO) {
+            runCatching { connect(contact) }
+                .onSuccess { session ->
+                    val sent = runCatching { session.sendContactRemoved() }.getOrDefault(false)
+                    host.onLog(
+                        if (sent) "contact: told ${contact.displayName} about removal"
+                        else "contact: removal notice to ${contact.displayName} was not delivered",
+                    )
+                    // Let the peer read the frame before this short-lived
+                    // connection is closed.
+                    kotlinx.coroutines.delay(500)
+                    session.close("removal notice sent")
+                }
+                .onFailure {
+                    host.onLog("contact: could not tell ${contact.displayName} about removal: ${it.message}")
+                }
         }
     }
 
