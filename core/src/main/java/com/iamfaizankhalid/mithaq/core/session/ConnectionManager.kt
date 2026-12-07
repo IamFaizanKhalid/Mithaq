@@ -5,6 +5,7 @@ import com.iamfaizankhalid.mithaq.core.contacts.Contact
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
+import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
@@ -637,7 +638,12 @@ class ConnectionManager(
                         Endpoint(peer.mac, peer.psm),
                         approved = false,
                         pendingOutgoing = true,
+                        deviceKind = peer.kind.id,
                     )
+                } else if (peer.kind != DeviceKind.UNKNOWN) {
+                    // The advertisement knows the device class even when an
+                    // older record was stored without one.
+                    contacts.setDeviceKind(card.contactId, peer.kind.id)
                 }
                 adopt(session)
                 card.contactId
@@ -669,6 +675,9 @@ class ConnectionManager(
                     throw IOException("Bluetooth peer identity changed")
                 }
                 contacts.updateEndpoint(contact.contactId, Endpoint(peer.mac, peer.psm))
+                if (peer.kind != DeviceKind.UNKNOWN) {
+                    contacts.setDeviceKind(contact.contactId, peer.kind.id)
+                }
                 channel.setReadTimeout(0)
                 channel.output.write(2)
                 channel.output.write(Base32.decode(identity.contactId))
@@ -1406,6 +1415,7 @@ class ConnectionManager(
         }
         val contactId = connection.contactId
         val existing = contacts.get(contactId)
+        if (deviceKind.isNotBlank()) contacts.setDeviceKind(contactId, deviceKind)
 
         val declinedAt = recentDeclines[contactId]
         if (declinedAt != null &&

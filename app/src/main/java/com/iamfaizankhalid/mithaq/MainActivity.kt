@@ -894,7 +894,9 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                     personAvatarPath = person?.avatarPath ?: contact.avatarPath,
                     personDeviceCount = person?.devices?.size ?: 1,
                     commonApps = person?.commonApps ?: contact.remoteApps,
-                    otherPeople = state.contactGroups.filter { it.groupId != contact.personId },
+                    otherPeople = state.contactGroups.filter {
+                        it.groupId != contact.personId && it.isInContactBook()
+                    },
                     engine = engine,
                     onDismiss = ::popContactNav,
                     onNotify = ::notify,
@@ -1133,7 +1135,9 @@ private fun ContactsScreen(
     onApprove: (String) -> Unit,
     onDeny: (String) -> Unit,
 ) {
-    if (state.contacts.isEmpty()) {
+    val listed = state.contactGroups.filter { it.isInContactBook() }
+    val pending = state.contactGroups.filter { it.pendingIncoming }
+    if (listed.isEmpty() && pending.isEmpty()) {
         Column(
             modifier = modifier.padding(32.dp),
             verticalArrangement = Arrangement.Center,
@@ -1169,8 +1173,8 @@ private fun ContactsScreen(
         val needle = query.trim()
         fun matches(group: ContactGroupView): Boolean =
             needle.isEmpty() || group.displayName.contains(needle, ignoreCase = true)
-        val groups = state.contactGroups.filter(::matches)
-        val requests = state.contactGroups.filter { it.pendingIncoming && matches(it) }
+        val groups = listed.filter(::matches)
+        val requests = pending.filter(::matches)
         var expandedGroupId by remember { mutableStateOf<String?>(null) }
         LazyColumn(
             modifier = modifier,
@@ -1202,18 +1206,20 @@ private fun ContactsScreen(
                 }
                 item { Spacer(Modifier.height(8.dp)) }
             }
-            item {
-                val count = groups.size
-                Text(
-                    when {
-                        needle.isNotEmpty() -> "$count ${if (count == 1) "match" else "matches"}"
-                        count == 1 -> "1 contact"
-                        else -> "$count contacts"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
-                )
+            if (groups.isNotEmpty() || needle.isNotEmpty()) {
+                item {
+                    val count = groups.size
+                    Text(
+                        when {
+                            needle.isNotEmpty() -> "$count ${if (count == 1) "match" else "matches"}"
+                            count == 1 -> "1 contact"
+                            else -> "$count contacts"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
+                    )
+                }
             }
             if (groups.isEmpty() && needle.isNotEmpty()) {
                 item {
@@ -1262,6 +1268,7 @@ private fun RequestRow(
                 Avatar(
                     person.displayName,
                     imagePath = person.avatarPath,
+                    fallback = person.avatarDeviceKind(),
                 )
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
@@ -1316,6 +1323,7 @@ private fun ContactGroupRow(
                     Avatar(
                         group.displayName,
                         imagePath = group.avatarPath,
+                        fallback = group.avatarDeviceKind(),
                     )
                 }
                 Spacer(Modifier.width(14.dp))
@@ -1538,7 +1546,7 @@ private fun DeviceKind.iconRes(): Int = when (this) {
     DeviceKind.TV -> R.drawable.ic_device_tv
     DeviceKind.WATCH -> R.drawable.ic_device_watch
     DeviceKind.CAR -> R.drawable.ic_device_car
-    DeviceKind.UNKNOWN -> R.drawable.ic_device_hub
+    DeviceKind.UNKNOWN -> R.drawable.ic_device_unknown
 }
 
 @Composable
@@ -4064,6 +4072,7 @@ private fun PersonDialog(
                                     person.displayName,
                                     size = 92,
                                     imagePath = person.avatarPath,
+                                    fallback = person.avatarDeviceKind(),
                                 )
                             }
                             Spacer(Modifier.height(10.dp))
@@ -4234,6 +4243,7 @@ private fun PersonDialog(
                                                     person.displayName,
                                                     size = 24,
                                                     imagePath = person.avatarPath,
+                                                    fallback = person.avatarDeviceKind(),
                                                 )
                                                 Spacer(Modifier.width(8.dp))
                                                 Text(
@@ -4915,6 +4925,7 @@ private fun ContactPickerDialog(
                                 person.displayName,
                                 size = 36,
                                 imagePath = person.avatarPath,
+                                fallback = person.avatarDeviceKind(),
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
@@ -5195,6 +5206,7 @@ private fun NearbySection(
     val entries = buildList {
         nearby.forEach { peer ->
             val existing = state.contacts.firstOrNull { it.contactId == peer.contactId }
+                ?.takeIf { it.isKnownOrRequesting() }
             add(
                 NearbyEntry(
                     key = "lan:${peer.contactId}",
@@ -5225,6 +5237,7 @@ private fun NearbySection(
             }
             if (!seenBluetoothTags.add(peer.tag)) return@forEach
             val known = state.contacts.firstOrNull { it.contactId == peer.knownContactId }
+                ?.takeIf { it.isKnownOrRequesting() }
             add(
                 NearbyEntry(
                     key = "bt:${peer.mac}",
@@ -5590,6 +5603,28 @@ private fun contactStatus(contact: ContactView): String = when {
     contact.nearby && contact.reachability == Reachability.UNKNOWN -> "Nearby"
     else -> statusLabel(contact.reachability)
 }
+
+/**
+ * A device only belongs in the contact book once the user has allowed it, or
+ * when this device started the request itself. Incoming requests and declined
+ * requests stay in the request queue instead of masquerading as contacts.
+ */
+private fun ContactView.isInContactBook(): Boolean =
+    approved || pendingOutgoing || rejected || removedByPeer ||
+        (blocked && !pendingIncoming)
+
+private fun ContactGroupView.isInContactBook(): Boolean =
+    approved || pendingOutgoing || rejected || removedByPeer ||
+        (blocked && !pendingIncoming) ||
+        devices.any { it.isInContactBook() }
+
+/** Also true while the peer is waiting for our answer, so Nearby can say so. */
+private fun ContactView.isKnownOrRequesting(): Boolean =
+    isInContactBook() || pendingIncoming
+
+/** Device glyph for a person without a photo, when their devices agree. */
+private fun ContactGroupView.avatarDeviceKind(): DeviceKind? =
+    devices.map { it.deviceKind }.distinct().singleOrNull()
 
 private fun approvalLabel(contact: ContactView): String = when {
     contact.pendingIncoming -> "Waiting for you"
