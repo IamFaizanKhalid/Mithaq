@@ -11,10 +11,17 @@ import android.app.KeyguardManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.CancellationSignal
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -238,6 +245,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     val activity = context as? ComponentActivity
 
     var tab by rememberSaveable { mutableStateOf(initialTab) }
+    BackHandler(enabled = tab != Tab.CONTACTS) { tab = Tab.CONTACTS }
     var showAdd by remember { mutableStateOf(false) }
     var showName by remember { mutableStateOf(false) }
     var showQr by remember { mutableStateOf(false) }
@@ -266,15 +274,12 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     }
 
     /**
-     * Opens a device with its contact underneath, so Back always returns to
-     * the contact and the contact/device pair can be walked indefinitely.
+     * Stacks the device on top of whatever is open. From a contact this keeps
+     * Back on the contact; from the contact list Back returns straight to the
+     * list instead of opening a contact the user never visited.
      */
     fun openDevice(contactId: String) {
-        val personId = engine.personIdOf(contactId) ?: return
-        contactNav = listOf(
-            ContactDestination.Person(personId),
-            ContactDestination.Device(contactId),
-        )
+        contactNav = contactNav + ContactDestination.Device(contactId)
     }
 
     // Older builds only wrote the invisible custom MIME row. Re-add the
@@ -829,6 +834,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                         person.devices.first().contactId,
                         state.appConnections,
                     ),
+                    phoneToMithaqSync = state.photoSync == PhotoSyncMode.PHONE_TO_MITHAQ,
                     onDismiss = ::popContactNav,
                     onOpenDevice = { deviceId ->
                         contactNav = contactNav + ContactDestination.Device(deviceId)
@@ -1278,26 +1284,24 @@ private fun ContactGroupRow(
                 }
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
-                    Column(Modifier.clickable { onOpenPerson(group.groupId) }) {
-                        Text(
-                            group.displayName,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Medium,
+                    Text(
+                        group.displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .background(contactGroupStatusColor(group), CircleShape),
                         )
-                        Spacer(Modifier.height(2.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                Modifier
-                                    .size(8.dp)
-                                    .background(contactGroupStatusColor(group), CircleShape),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                contactGroupStatus(group),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            contactGroupStatus(group),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
                 Text(
@@ -1309,45 +1313,56 @@ private fun ContactGroupRow(
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                 )
             }
-            if (expanded) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Row(
-                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-                ) {
-                    Box(
-                        Modifier
-                            .padding(start = 39.dp)
-                            .fillMaxHeight()
-                            .width(1.dp)
-                            .background(MaterialTheme.colorScheme.outlineVariant),
-                    )
-                    Column(Modifier.weight(1f)) {
-                        group.devices.forEach { device ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth()
-                                    .clickable { onOpenDevice(device.contactId) }
-                                    .padding(start = 20.dp, end = 16.dp, top = 9.dp, bottom = 9.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                DeviceIcon(device.deviceKind, size = 28)
-                                Spacer(Modifier.width(10.dp))
-                                Column(Modifier.weight(1f)) {
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(tween(220)) + fadeIn(tween(160)),
+                exit = shrinkVertically(tween(180)) + fadeOut(tween(120)),
+            ) {
+                Column {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                    ) {
+                        Box(
+                            Modifier
+                                .padding(start = 39.dp)
+                                .fillMaxHeight()
+                                .width(1.dp)
+                                .background(MaterialTheme.colorScheme.outlineVariant),
+                        )
+                        Column(Modifier.weight(1f)) {
+                            group.devices.forEach { device ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth()
+                                        .clickable { onOpenDevice(device.contactId) }
+                                        .padding(
+                                            start = 20.dp,
+                                            end = 16.dp,
+                                            top = 9.dp,
+                                            bottom = 9.dp,
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    DeviceIcon(device.deviceKind, size = 28)
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            device.displayName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                        Text(
+                                            contactStatus(device),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                     Text(
-                                        device.displayName,
+                                        "›",
                                         style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                    Text(
-                                        contactStatus(device),
-                                        style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                Text(
-                                    "›",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
                             }
                         }
                     }
@@ -3820,6 +3835,7 @@ private fun PersonDialog(
     person: ContactGroupView,
     allDevices: List<ContactView>,
     connectionSpeed: String,
+    phoneToMithaqSync: Boolean,
     onDismiss: () -> Unit,
     onOpenDevice: (String) -> Unit,
     onRename: (String) -> Unit,
@@ -3868,7 +3884,12 @@ private fun PersonDialog(
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Box(
-                                Modifier.size(96.dp).clickable(onClick = onPhotoOptions),
+                                Modifier
+                                    .size(96.dp)
+                                    .then(
+                                        if (phoneToMithaqSync) Modifier
+                                        else Modifier.clickable(onClick = onPhotoOptions),
+                                    ),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Avatar(
@@ -3884,7 +3905,10 @@ private fun PersonDialog(
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { editingName = true }
+                                    .then(
+                                        if (phoneToMithaqSync) Modifier
+                                        else Modifier.clickable { editingName = true },
+                                    )
                                     .padding(horizontal = 48.dp),
                             )
                             Spacer(Modifier.height(6.dp))
@@ -4738,13 +4762,25 @@ private fun AddContactDialog(
     var code by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
 
-    DialogSurface(onDismiss = onDismiss) {
+    DialogSurface(onDismiss = {
+        if (mode == AddMode.NEARBY) onDismiss() else mode = AddMode.NEARBY
+    }) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (mode != AddMode.NEARBY) {
+                IconButton(onClick = { mode = AddMode.NEARBY }) {
+                    Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
+                }
+            }
             Text(
-                "Add a contact",
+                when (mode) {
+                    AddMode.NEARBY -> "Add a contact"
+                    AddMode.IP -> "Enter IP address"
+                    AddMode.CODE -> "6-character code"
+                    AddMode.INVITE -> "Invite code"
+                },
                 style = MaterialTheme.typography.headlineSmall,
                 modifier = Modifier.weight(1f),
             )
@@ -4765,7 +4801,6 @@ private fun AddContactDialog(
             AddMode.IP -> IpSection(
                 ip = ip,
                 onIpChange = { ip = it },
-                onBack = { mode = AddMode.NEARBY },
                 onAdd = {
                     val host = ip.trim()
                     if (host.isEmpty()) {
@@ -4781,14 +4816,12 @@ private fun AddContactDialog(
             )
             AddMode.CODE -> PairingSection(
                 engine = engine,
-                onBack = { mode = AddMode.NEARBY },
                 onAdded = onAdded,
                 onNotify = onNotify,
             )
             AddMode.INVITE -> InviteSection(
                 code = code,
                 onCodeChange = { code = it },
-                onBack = { mode = AddMode.NEARBY },
                 onAdd = {
                     onDismiss()
                     when (val result = engine.addContact(code.trim())) {
@@ -4865,118 +4898,134 @@ private fun NearbySection(
     onEnterInvite: () -> Unit,
     onEnterCode: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val nearby = state.discovered
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = onScanQr) { Text("Scan QR") }
-        OutlinedButton(onClick = onEnterCode) { Text("6-character code") }
-    }
-    Spacer(Modifier.height(8.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = onEnterIp) { Text("Enter IP") }
-        OutlinedButton(onClick = onEnterInvite) { Text("Invite code") }
-    }
-    Spacer(Modifier.height(20.dp))
-    Text("Nearby", style = MaterialTheme.typography.titleMedium)
-    Text(
-        "Devices on the same Wi-Fi appear here automatically.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    Spacer(Modifier.height(12.dp))
-    if (nearby.isEmpty()) {
-        Text(
-            "Looking for devices…",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    } else {
-        LazyColumn(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            items(nearby, key = { it.contactId }) { peer ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Avatar(peer.displayName, size = 38)
-                    Spacer(Modifier.width(12.dp))
-                    val existing = state.contacts.firstOrNull { it.contactId == peer.contactId }
-                    Column(Modifier.weight(1f)) {
-                        Text(peer.displayName, style = MaterialTheme.typography.bodyLarge)
-                        if (existing != null) {
-                            Text(
-                                "Already a contact",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = 24.dp),
+    ) {
+        item {
+            Button(
+                onClick = onScanQr,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(painterResource(R.drawable.ic_qr_code), contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Scan QR code")
+            }
+        }
+
+        item {
+            Text("Other ways to add", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            SettingsCard {
+                Column(Modifier.fillMaxWidth()) {
+                    AddMethodRow(
+                        title = "Enter IP address",
+                        subtitle = "For a device on the same Wi-Fi",
+                        onClick = onEnterIp,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    AddMethodRow(
+                        title = "6-character code",
+                        subtitle = "Works over the internet",
+                        onClick = onEnterCode,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    AddMethodRow(
+                        title = "Invite code",
+                        subtitle = "Paste a code shared with you",
+                        onClick = onEnterInvite,
+                    )
+                }
+            }
+        }
+
+        item {
+            Text("Nearby", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Devices on the same Wi-Fi appear here automatically.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            SettingsCard {
+                Column(Modifier.fillMaxWidth()) {
+                    if (nearby.isEmpty()) {
+                        Text(
+                            "Looking for devices…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    } else {
+                        nearby.forEachIndexed { index, peer ->
+                            if (index > 0) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            }
+                            val existing = state.contacts.firstOrNull {
+                                it.contactId == peer.contactId
+                            }
+                            PeerAddRow(
+                                name = peer.displayName,
+                                alreadyAdded = existing != null,
+                                onAdd = {
+                                    when (engine.addNearby(peer.contactId)) {
+                                        "ADDED" -> onAdded(peer.contactId, peer.displayName)
+                                        "EXISTS" -> onNotify(
+                                            "${peer.displayName} is already a contact",
+                                        )
+                                        else -> onNotify("Could not add this device")
+                                    }
+                                },
                             )
                         }
-                    }
-                    if (existing == null) {
-                        TextButton(onClick = {
-                            when (engine.addNearby(peer.contactId)) {
-                                "ADDED" -> onAdded(peer.contactId, peer.displayName)
-                                "EXISTS" -> onNotify("${peer.displayName} is already a contact")
-                                else -> onNotify("Could not add this device")
-                            }
-                        }) { Text("Add") }
                     }
                 }
             }
         }
-    }
-    Spacer(Modifier.height(24.dp))
-    Text("Bluetooth", style = MaterialTheme.typography.titleMedium)
-    Text(
-        "Works with Wi-Fi off. No internet or third-party service is used.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    Spacer(Modifier.height(8.dp))
-    when {
-        !state.bluetoothSupported -> Text(
-            "Bluetooth discovery needs Android 10 or newer.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        !state.bluetoothEnabled -> Text(
-            "Turn on Bluetooth to find devices without Wi-Fi.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        !state.bluetoothReady -> Text(
-            "Allow nearby-device access in system settings to use Bluetooth.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        state.bluetoothPeers.isEmpty() -> Text(
-            "Looking for Bluetooth devices…",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        else -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            val scope = rememberCoroutineScope()
-            state.bluetoothPeers.forEach { peer ->
-                val known = state.contacts.firstOrNull { it.contactId == peer.knownContactId }
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Avatar(peer.displayName, size = 38)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(peer.displayName, style = MaterialTheme.typography.bodyLarge)
-                        if (known != null) {
-                            Text(
-                                "Already a contact",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
+
+        item {
+            Text("Bluetooth", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Works with Wi-Fi off. No internet or third-party service is used.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            SettingsCard {
+                Column(Modifier.fillMaxWidth()) {
+                    when {
+                        !state.bluetoothSupported -> BluetoothHint(
+                            "Bluetooth discovery needs Android 10 or newer.",
+                        )
+                        !state.bluetoothEnabled -> BluetoothHint(
+                            "Turn on Bluetooth to find devices without Wi-Fi.",
+                        )
+                        !state.bluetoothReady -> BluetoothHint(
+                            "Allow nearby-device access in system settings to use Bluetooth.",
+                        )
+                        state.bluetoothPeers.isEmpty() -> BluetoothHint(
+                            "Looking for Bluetooth devices…",
+                        )
+                        else -> state.bluetoothPeers.forEachIndexed { index, peer ->
+                            if (index > 0) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            }
+                            val known = state.contacts.firstOrNull {
+                                it.contactId == peer.knownContactId
+                            }
+                            PeerAddRow(
+                                name = peer.displayName,
+                                alreadyAdded = known != null,
+                                onAdd = {
+                                    scope.launch {
+                                        onNotify(engine.addBluetoothPeer(peer.tag))
+                                    }
+                                },
                             )
                         }
-                    }
-                    if (known == null) {
-                        TextButton(onClick = {
-                            scope.launch {
-                                onNotify(engine.addBluetoothPeer(peer.tag))
-                            }
-                        }) { Text("Add") }
                     }
                 }
             }
@@ -4985,9 +5034,70 @@ private fun NearbySection(
 }
 
 @Composable
+private fun AddMethodRow(title: String, subtitle: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Text(
+            "›",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun PeerAddRow(name: String, alreadyAdded: Boolean, onAdd: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Avatar(name, size = 38)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(name, style = MaterialTheme.typography.bodyLarge)
+            if (alreadyAdded) {
+                Text(
+                    "Already a contact",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+        if (!alreadyAdded) {
+            TextButton(onClick = onAdd) { Text("Add") }
+        }
+    }
+}
+
+@Composable
+private fun BluetoothHint(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(16.dp),
+    )
+}
+
+@Composable
 private fun PairingSection(
     engine: MithaqEngine,
-    onBack: () -> Unit,
     onAdded: (String, String) -> Unit,
     onNotify: (String) -> Unit,
 ) {
@@ -5069,9 +5179,6 @@ private fun PairingSection(
             },
             enabled = !busy && code.length == 6,
         ) { Text(if (busy) "Connecting…" else "Connect") }
-        IconButton(onClick = onBack) {
-            Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
-        }
     }
 }
 
@@ -5079,7 +5186,6 @@ private fun PairingSection(
 private fun IpSection(
     ip: String,
     onIpChange: (String) -> Unit,
-    onBack: () -> Unit,
     onAdd: () -> Unit,
 ) {
     Text("Other device's IP", style = MaterialTheme.typography.titleMedium)
@@ -5097,19 +5203,13 @@ private fun IpSection(
         modifier = Modifier.fillMaxWidth(),
     )
     Spacer(Modifier.height(16.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = onAdd) { Text("Add") }
-        IconButton(onClick = onBack) {
-            Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
-        }
-    }
+    Button(onClick = onAdd) { Text("Add") }
 }
 
 @Composable
 private fun InviteSection(
     code: String,
     onCodeChange: (String) -> Unit,
-    onBack: () -> Unit,
     onAdd: () -> Unit,
 ) {
     Text("Invite code", style = MaterialTheme.typography.titleMedium)
@@ -5127,12 +5227,7 @@ private fun InviteSection(
         modifier = Modifier.fillMaxWidth(),
     )
     Spacer(Modifier.height(16.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = onAdd, enabled = code.isNotBlank()) { Text("Add") }
-        IconButton(onClick = onBack) {
-            Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
-        }
-    }
+    Button(onClick = onAdd, enabled = code.isNotBlank()) { Text("Add") }
 }
 
 private val bluetoothAddress = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
