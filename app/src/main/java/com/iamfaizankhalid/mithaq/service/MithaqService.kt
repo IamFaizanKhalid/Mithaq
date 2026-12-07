@@ -10,6 +10,11 @@ import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback
 import com.iamfaizankhalid.mithaq.sdk.IMithaqService
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -27,6 +32,8 @@ class MithaqService : Service() {
     private val applications = ConcurrentHashMap<String, BoundApplication>()
     private val registeredUids = ConcurrentHashMap<Int, String>()
     private val streamOwners = ConcurrentHashMap<Int, String>()
+    private val requestScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var knownRequests: Set<String> = emptySet()
 
     private inner class BoundApplication(
         val appId: String,
@@ -200,6 +207,31 @@ class MithaqService : Service() {
             MithaqNotifier.SERVICE_NOTIFICATION_ID,
             MithaqNotifier.serviceNotification(this),
         )
+        watchConnectionRequests()
+    }
+
+    /** Pops a modal card for every new inbound request, even over other apps. */
+    private fun watchConnectionRequests() {
+        requestScope.launch {
+            engine.state.collect { snapshot ->
+                val pending = snapshot.contactGroups.filter { it.pendingIncoming }
+                val ids = pending.mapTo(HashSet()) { it.groupId }
+                RequestPopup.sync(this@MithaqService, ids)
+                val fresh = pending.filter { it.groupId !in knownRequests }
+                knownRequests = ids
+                fresh.forEach { person ->
+                    RequestPopup.show(
+                        context = this@MithaqService,
+                        personId = person.groupId,
+                        name = person.displayName,
+                        callbacks = RequestPopup.Callbacks(
+                            onAllow = { engine.approvePerson(it) },
+                            onBlock = { engine.denyPerson(it) },
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
@@ -207,6 +239,8 @@ class MithaqService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        requestScope.cancel()
+        RequestPopup.dismissAll(this)
         // The engine lives in the app process and outlives this service. When
         // the last client unbinds, drop its registrations too so a dead app is
         // not advertised or handed streams it can no longer read.

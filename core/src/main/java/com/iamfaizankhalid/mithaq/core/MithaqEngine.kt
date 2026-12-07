@@ -123,6 +123,7 @@ data class BluetoothPeerView(
     val displayName: String,
     val psm: Int,
     val tag: String,
+    val kind: DeviceKind = DeviceKind.UNKNOWN,
     val knownContactId: String?,
 )
 
@@ -264,6 +265,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val ble = BleTransport(appContext, ::log).also {
         it.setLocalNameProvider { displayName() }
         it.setLocalTagProvider { BleTransport.tagFor(identity.publicKey) }
+        it.setLocalKindProvider { localDeviceKind }
     }
     private val wifiDirect = WifiP2pTransport(
         appContext,
@@ -2364,6 +2366,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                             displayName = contact?.alias?.ifBlank { contact.displayName } ?: it.name,
                             psm = it.psm,
                             tag = it.tag,
+                            kind = it.kind,
                             knownContactId = contact?.contactId,
                         )
                     }

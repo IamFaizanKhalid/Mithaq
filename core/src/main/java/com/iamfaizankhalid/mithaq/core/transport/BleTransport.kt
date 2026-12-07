@@ -16,6 +16,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
+import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import java.io.InputStream
 import java.security.MessageDigest
 import java.io.OutputStream
@@ -64,6 +65,7 @@ data class BlePeer(
     val name: String,
     val psm: Int,
     val tag: String,
+    val kind: DeviceKind,
     val lastSeenEpochMs: Long,
 )
 
@@ -180,8 +182,15 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
                 val mac = runCatching { device.address }.getOrNull() ?: return
                 if (data.size < 8) return
                 val tag = data.copyOfRange(2, 10).joinToString("") { "%02x".format(it) }
-                val advertised = if (data.size > 10) {
-                    data.copyOfRange(10, data.size).toString(Charsets.UTF_8).trim()
+                // Newer advertisements carry a one-byte device kind after the
+                // tag. Older ones start the name right away, and ASCII names
+                // never begin with a value below the enum size.
+                val kindIndex = if (data.size > 10) data[10].toInt() and 0xff else -1
+                val hasKind = kindIndex in DeviceKind.entries.indices
+                val kind = if (hasKind) DeviceKind.entries[kindIndex] else DeviceKind.UNKNOWN
+                val nameStart = if (hasKind) 11 else 10
+                val advertised = if (data.size > nameStart) {
+                    data.copyOfRange(nameStart, data.size).toString(Charsets.UTF_8).trim()
                 } else {
                     ""
                 }
@@ -189,7 +198,7 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
                     runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
                         ?: "Bluetooth device"
                 }
-                val peer = BlePeer(mac, name, psm, tag, System.currentTimeMillis())
+                val peer = BlePeer(mac, name, psm, tag, kind, System.currentTimeMillis())
                 val first = synchronized(peers) {
                     peers[mac] = peer
                     val known = peers.values.count { it.tag == tag }
@@ -290,16 +299,30 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     }
 
     private fun advertisementData(psm: Int): ByteArray {
-        val raw = localName().toByteArray(Charsets.UTF_8)
         // Legacy advertising leaves room for 24 data bytes after the flags,
-        // UUID and manufacturer header: 2 psm + 8 identity tag + 14 name.
-        val name = raw.copyOf(minOf(raw.size, 14))
+        // UUID and manufacturer header: 2 psm + 8 tag + 1 kind + 13 name.
+        val name = truncateUtf8(localName(), 13)
+        val kind = localKind().ordinal.toByte()
         return byteArrayOf((psm and 0xff).toByte(), ((psm shr 8) and 0xff).toByte()) +
-            tagBytes(localTag()) + name
+            tagBytes(localTag()) + byteArrayOf(kind) + name
+    }
+
+    /** Truncates on a character boundary so the name stays valid UTF-8. */
+    private fun truncateUtf8(value: String, maxBytes: Int): ByteArray {
+        var used = 0
+        val builder = StringBuilder()
+        for (char in value) {
+            val size = char.toString().toByteArray(Charsets.UTF_8).size
+            if (used + size > maxBytes) break
+            builder.append(char)
+            used += size
+        }
+        return builder.toString().toByteArray(Charsets.UTF_8)
     }
 
     private var nameProvider: () -> String = { "Mithaq" }
     private var tagProvider: () -> String = { "" }
+    private var kindProvider: () -> DeviceKind = { DeviceKind.UNKNOWN }
 
     fun setLocalNameProvider(provider: () -> String) {
         nameProvider = provider
@@ -309,8 +332,14 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         tagProvider = provider
     }
 
+    fun setLocalKindProvider(provider: () -> DeviceKind) {
+        kindProvider = provider
+    }
+
     private fun localName(): String = runCatching { nameProvider() }.getOrDefault("Mithaq")
     private fun localTag(): String = runCatching { tagProvider() }.getOrDefault("")
+    private fun localKind(): DeviceKind =
+        runCatching { kindProvider() }.getOrDefault(DeviceKind.UNKNOWN)
 
     private fun startAdvertising(psm: Int) {
         if (!canAdvertise()) return

@@ -3,6 +3,8 @@ package com.iamfaizankhalid.mithaq
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings as AndroidSettings
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
@@ -113,6 +115,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.iamfaizankhalid.mithaq.core.AppConnectionView
 import com.iamfaizankhalid.mithaq.core.AppView
@@ -2954,6 +2960,18 @@ private fun SettingsScreen(
 ) {
     var ip by remember { mutableStateOf(engine.localAddress()) }
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var overlaysAllowed by remember { mutableStateOf(AndroidSettings.canDrawOverlays(context)) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                overlaysAllowed = AndroidSettings.canDrawOverlays(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -3047,37 +3065,63 @@ private fun SettingsScreen(
                         onCheckedChange = { engine.setDiscoverable(it) },
                     )
                 }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        AndroidSettings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ),
+                                )
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Connection request pop-ups",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Text(
+                            if (overlaysAllowed) {
+                                "On · requests appear over other apps"
+                            } else {
+                                "Off · tap to allow pop-ups over other apps"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        if (overlaysAllowed) "On" else "›",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
 
         item {
             SectionLabel("Transports")
             SettingsCard {
-                SettingsLinkRow(
+                TransportToggle(
                     title = "Bluetooth",
-                    subtitle = if (state.options.bluetooth) {
-                        "On · nearby devices"
-                    } else {
-                        "Off"
-                    },
-                    onClick = onOpenBluetooth,
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                SettingsLinkRow(
-                    title = "Wi-Fi",
-                    subtitle = if (state.options.wifi) {
-                        "On · same network and direct Wi-Fi"
-                    } else {
-                        "Off"
-                    },
-                    onClick = onOpenWifi,
+                    subtitle = "Nearby devices over Bluetooth",
+                    enabled = state.options.bluetooth,
+                    onEnabled = { engine.setConnectionOptions(state.options.copy(bluetooth = it)) },
+                    onOpen = onOpenBluetooth,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
-                    title = "Wi-Fi Direct",
-                    subtitle = "Fallback only; Android asks the other device",
-                    enabled = state.options.wifiDirect,
-                    onEnabled = { engine.setConnectionOptions(state.options.copy(wifiDirect = it)) },
+                    title = "Wi-Fi",
+                    subtitle = "Same network and direct Wi-Fi",
+                    enabled = state.options.wifi,
+                    onEnabled = { engine.setConnectionOptions(state.options.copy(wifi = it)) },
+                    onOpen = onOpenWifi,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
@@ -4314,6 +4358,59 @@ private fun PersonDialog(
 }
 
 @Composable
+private fun DeviceNameDialog(
+    current: String,
+    advertised: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var name by remember { mutableStateOf(current) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Device name") },
+        text = {
+            Column {
+                Text(
+                    "This name is saved on this device only. It is not sent to the other side.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (advertised.isNotBlank() && advertised != current) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Their advertised name is $advertised.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    label = { Text("Name") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(name.trim()) },
+                enabled = name.isNotBlank() && name.trim() != current,
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            Row {
+                if (current != advertised && advertised.isNotBlank()) {
+                    TextButton(onClick = { onSave("") }) { Text("Reset") }
+                }
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+            }
+        },
+    )
+}
+
+@Composable
 private fun PersonNameDialog(current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
     var name by remember { mutableStateOf(current) }
     AlertDialog(
@@ -4411,6 +4508,7 @@ private fun ContactDialog(
 ) {
     var confirmRemove by remember { mutableStateOf(false) }
     var moving by remember { mutableStateOf(false) }
+    var editingName by remember { mutableStateOf(false) }
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
         properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
@@ -4453,9 +4551,13 @@ private fun ContactDialog(
                                 contact.displayName,
                                 style = MaterialTheme.typography.headlineSmall,
                                 textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { editingName = true }
+                                    .padding(horizontal = 10.dp, vertical = 2.dp),
                             )
                             Text(
-                                contact.deviceKind.label + " device",
+                                contact.deviceKind.label + " device · tap the name to rename",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -4673,6 +4775,18 @@ private fun ContactDialog(
             onPick = {
                 moving = false
                 onMoveToPerson(it.groupId)
+            },
+        )
+    }
+
+    if (editingName) {
+        DeviceNameDialog(
+            current = contact.displayName,
+            advertised = contact.peerDisplayName,
+            onDismiss = { editingName = false },
+            onSave = { name ->
+                engine.setContactAlias(contact.contactId, name)
+                editingName = false
             },
         )
     }
@@ -5005,9 +5119,17 @@ private data class NearbyEntry(
     val name: String,
     val detail: String,
     val kind: DeviceKind,
-    val alreadyAdded: Boolean,
-    val onAdd: () -> Unit,
+    val status: String?,
+    val onAdd: (() -> Unit)?,
 )
+
+private fun nearbyStatus(contact: ContactView?): String? = when {
+    contact == null -> null
+    contact.blocked -> "Blocked"
+    contact.pendingOutgoing -> "Waiting for approval"
+    contact.pendingIncoming -> "Wants to connect"
+    else -> "Already a contact"
+}
 
 @Composable
 private fun NearbySection(
@@ -5032,13 +5154,17 @@ private fun NearbySection(
                     name = peer.displayName,
                     detail = "LAN - ${peer.endpoint.host}",
                     kind = DeviceKind.from(peer.deviceKind, peer.displayName),
-                    alreadyAdded = existing != null,
-                    onAdd = {
-                        when (engine.addNearby(peer.contactId)) {
-                            "ADDED" -> onAdded(peer.contactId, peer.displayName)
-                            "EXISTS" -> onNotify("${peer.displayName} is already a contact")
-                            else -> onNotify("Could not add this device")
+                    status = nearbyStatus(existing),
+                    onAdd = if (existing == null) {
+                        {
+                            when (engine.addNearby(peer.contactId)) {
+                                "ADDED" -> onAdded(peer.contactId, peer.displayName)
+                                "EXISTS" -> onNotify("${peer.displayName} is already a contact")
+                                else -> onNotify("Could not add this device")
+                            }
                         }
+                    } else {
+                        null
                     },
                 ),
             )
@@ -5053,12 +5179,16 @@ private fun NearbySection(
                     key = "bt:${peer.mac}",
                     name = peer.displayName,
                     detail = "Bluetooth - ${peer.mac}",
-                    kind = DeviceKind.from(null, peer.displayName),
-                    alreadyAdded = known != null,
-                    onAdd = {
-                        scope.launch {
-                            onNotify(engine.addBluetoothPeer(peer.tag))
+                    kind = peer.kind,
+                    status = nearbyStatus(known),
+                    onAdd = if (known == null) {
+                        {
+                            scope.launch {
+                                onNotify(engine.addBluetoothPeer(peer.tag))
+                            }
                         }
+                    } else {
+                        null
                     },
                 ),
             )
@@ -5139,7 +5269,7 @@ private fun NearbySection(
                                 name = entry.name,
                                 detail = entry.detail,
                                 kind = entry.kind,
-                                alreadyAdded = entry.alreadyAdded,
+                                status = entry.status,
                                 onAdd = entry.onAdd,
                             )
                         }
@@ -5194,8 +5324,8 @@ private fun PeerAddRow(
     name: String,
     detail: String,
     kind: DeviceKind,
-    alreadyAdded: Boolean,
-    onAdd: () -> Unit,
+    status: String?,
+    onAdd: (() -> Unit)?,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
@@ -5210,15 +5340,15 @@ private fun PeerAddRow(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (alreadyAdded) {
+            if (status != null) {
                 Text(
-                    "Already a contact",
+                    status,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
         }
-        if (!alreadyAdded) {
+        if (onAdd != null) {
             TextButton(onClick = onAdd) { Text("Add") }
         }
     }

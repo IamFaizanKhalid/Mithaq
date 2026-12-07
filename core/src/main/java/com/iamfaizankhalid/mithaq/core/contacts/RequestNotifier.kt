@@ -7,8 +7,10 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.app.KeyguardManager
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 
 /**
  * A local notification for an inbound contact request. No push service or
@@ -33,6 +35,11 @@ class RequestNotifier(private val context: Context) {
     }
 
     fun notifyRequest(contactId: String, displayName: String) {
+        // The app shows a modal overlay when it is allowed to; the
+        // notification is only the fallback for when it is not (or while the
+        // screen is locked, where overlays are hidden).
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        if (Settings.canDrawOverlays(context) && keyguard?.isKeyguardLocked != true) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
