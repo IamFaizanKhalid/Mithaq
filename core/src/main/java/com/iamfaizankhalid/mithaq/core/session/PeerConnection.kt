@@ -236,17 +236,24 @@ class PeerConnection(
         write(FrameType.AVAILABILITY, 0, array.toString().toByteArray(Charsets.UTF_8))
     }
 
-    fun sendContactRequest(displayName: String, counter: Long?, deviceKind: String = "") {
+    fun sendContactRequest(
+        displayName: String,
+        counter: Long?,
+        deviceKind: String = "",
+        attempt: Long = 0L,
+    ) {
         val json = org.json.JSONObject().put("name", displayName.take(64))
         if (counter != null) json.put("counter", counter)
         if (deviceKind.isNotBlank()) json.put("kind", deviceKind)
+        if (attempt > 0L) json.put("attempt", attempt)
         write(FrameType.CONTACT_REQUEST, 0, json.toString().toByteArray(Charsets.UTF_8))
     }
 
-    fun sendContactResponse(approved: Boolean, pending: Boolean) {
+    fun sendContactResponse(approved: Boolean, pending: Boolean, attempt: Long = 0L) {
         val json = org.json.JSONObject()
             .put("approved", approved)
             .put("pending", pending)
+        if (attempt > 0L) json.put("attempt", attempt)
         write(FrameType.CONTACT_RESPONSE, 0, json.toString().toByteArray(Charsets.UTF_8))
     }
 

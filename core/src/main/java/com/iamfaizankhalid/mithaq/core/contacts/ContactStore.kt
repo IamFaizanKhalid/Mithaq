@@ -35,6 +35,12 @@ data class Contact(
     val requestEndpoint: Endpoint? = null,
     val requestTransport: String? = null,
     val requestedAtEpochMs: Long = 0L,
+    /**
+     * Which attempt at an outgoing request this is. A fresh "Request again"
+     * bumps it so the peer can tell the new request apart from retries of the
+     * attempt it already declined.
+     */
+    val requestAttempt: Long = 0L,
     val irohTicket: String? = null,
     val remoteApps: List<String> = emptyList(),
     val alias: String = "",
@@ -70,6 +76,7 @@ data class Contact(
         .put("requestQueued", requestQueued)
         .put("removedByPeer", removedByPeer)
         .put("requestedAt", requestedAtEpochMs)
+        .put("requestAttempt", requestAttempt)
         .put("remoteApps", JSONArray(remoteApps))
         .put("alias", alias)
         .put("phoneContactId", phoneContactId)
@@ -122,6 +129,7 @@ data class Contact(
                 },
                 requestTransport = json.optString("requestTransport").takeIf { it.isNotEmpty() },
                 requestedAtEpochMs = json.optLong("requestedAt", 0L),
+                requestAttempt = json.optLong("requestAttempt", 0L),
                 irohTicket = json.optString("iroh").takeIf { it.isNotEmpty() },
                 remoteApps = runCatching {
                     val array = json.optJSONArray("remoteApps") ?: JSONArray()
@@ -481,8 +489,21 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                 pendingIncoming = false,
                 rejected = false,
                 requestQueued = true,
+                requestAttempt = maxOf(System.currentTimeMillis(), existing.requestAttempt + 1),
                 removedByPeer = false,
             )
+            persist()
+        }
+        onChange()
+    }
+
+    /** Remembers the newest attempt seen for a pending request. */
+    fun noteRequestAttempt(contactId: String, attempt: Long) {
+        if (attempt <= 0L) return
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            if (attempt <= existing.requestAttempt) return
+            contacts[contactId] = existing.copy(requestAttempt = attempt)
             persist()
         }
         onChange()
@@ -534,6 +555,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         endpoint: Endpoint?,
         transport: String,
         deviceKind: String = "",
+        attempt: Long = 0L,
     ): Contact? {
         if (ContactId.fromPublicKey(publicKey) != contactId) return null
         val now = System.currentTimeMillis()
@@ -557,6 +579,11 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     requestEndpoint = endpoint,
                     requestTransport = transport,
                     requestedAtEpochMs = now,
+                    requestAttempt = if (attempt > 0L) {
+                        maxOf(attempt, existing.requestAttempt)
+                    } else {
+                        existing.requestAttempt
+                    },
                     deviceKind = deviceKind.ifBlank { existing.deviceKind },
                 )
                 contacts[contactId] = updated
@@ -578,6 +605,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     requestEndpoint = endpoint,
                     requestTransport = transport,
                     requestedAtEpochMs = now,
+                    requestAttempt = if (attempt > 0L) attempt else now,
                     deviceKind = deviceKind,
                     personId = contactId,
                     personName = displayName.ifBlank { contactId },
@@ -754,6 +782,13 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                         } else {
                             existing.requestQueued || pendingOutgoing
                         },
+                        requestAttempt = if (existing.approved || approved) {
+                            existing.requestAttempt
+                        } else if (existing.requestAttempt == 0L && pendingOutgoing) {
+                            System.currentTimeMillis()
+                        } else {
+                            existing.requestAttempt
+                        },
                         removedByPeer = false,
                         deviceKind = deviceKind.ifBlank { existing.deviceKind },
                     )
@@ -771,6 +806,11 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     approved = approved,
                     pendingOutgoing = pendingOutgoing,
                     requestQueued = !approved && pendingOutgoing,
+                    requestAttempt = if (!approved && pendingOutgoing) {
+                        System.currentTimeMillis()
+                    } else {
+                        0L
+                    },
                     deviceKind = deviceKind,
                     personId = contactId,
                     personName = displayName.ifBlank { contactId },

@@ -1268,7 +1268,6 @@ private fun RequestRow(
                 Avatar(
                     person.displayName,
                     imagePath = person.avatarPath,
-                    fallback = person.avatarDeviceKind(),
                 )
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
@@ -1323,7 +1322,6 @@ private fun ContactGroupRow(
                     Avatar(
                         group.displayName,
                         imagePath = group.avatarPath,
-                        fallback = group.avatarDeviceKind(),
                     )
                 }
                 Spacer(Modifier.width(14.dp))
@@ -4072,7 +4070,6 @@ private fun PersonDialog(
                                     person.displayName,
                                     size = 92,
                                     imagePath = person.avatarPath,
-                                    fallback = person.avatarDeviceKind(),
                                 )
                             }
                             Spacer(Modifier.height(10.dp))
@@ -4243,7 +4240,6 @@ private fun PersonDialog(
                                                     person.displayName,
                                                     size = 24,
                                                     imagePath = person.avatarPath,
-                                                    fallback = person.avatarDeviceKind(),
                                                 )
                                                 Spacer(Modifier.width(8.dp))
                                                 Text(
@@ -4592,11 +4588,6 @@ private fun ContactDialog(
                                     .clickable { editingName = true }
                                     .padding(horizontal = 10.dp, vertical = 2.dp),
                             )
-                            Text(
-                                contact.deviceKind.label + " device · tap the name to rename",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                             Spacer(Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(
@@ -4925,7 +4916,6 @@ private fun ContactPickerDialog(
                                 person.displayName,
                                 size = 36,
                                 imagePath = person.avatarPath,
-                                fallback = person.avatarDeviceKind(),
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
@@ -5621,10 +5611,6 @@ private fun ContactGroupView.isInContactBook(): Boolean =
 /** Also true while the peer is waiting for our answer, so Nearby can say so. */
 private fun ContactView.isKnownOrRequesting(): Boolean =
     isInContactBook() || pendingIncoming
-
-/** Device glyph for a person without a photo, when their devices agree. */
-private fun ContactGroupView.avatarDeviceKind(): DeviceKind? =
-    devices.map { it.deviceKind }.distinct().singleOrNull()
 
 private fun approvalLabel(contact: ContactView): String = when {
     contact.pendingIncoming -> "Waiting for you"

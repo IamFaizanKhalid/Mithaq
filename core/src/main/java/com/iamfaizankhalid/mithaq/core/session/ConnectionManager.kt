@@ -102,10 +102,13 @@ class ConnectionManager(
     private val pendingIroh = ConcurrentHashMap<String, String>()
     /**
      * Contacts the user declined a moment ago. Their request link is about to
-     * close, so a re-request caused by the denial dial itself must not turn
-     * into a fresh pending request and overwrite the "rejected" state.
+     * close, so a retry of the same attempt must not turn into a fresh
+     * pending request and overwrite the "rejected" state. A newer attempt
+     * (the user tapped "Request again") is accepted.
      */
-    private val recentDeclines = ConcurrentHashMap<String, Long>()
+    private val recentDeclines = ConcurrentHashMap<String, Decline>()
+
+    private data class Decline(val attempt: Long, val atEpochMs: Long)
 
     fun start() {
         stopped = false
@@ -209,7 +212,22 @@ class ConnectionManager(
                     if (current.approved || current.blocked || !current.requestQueued) {
                         return@launch
                     }
-                    if (sessions[contactId]?.isAlive() != true) {
+                    val live = sessions[contactId]?.takeIf { it.isAlive() }
+                    if (live != null) {
+                        // A live link may already exist from an earlier
+                        // attempt (or from delivering a decline). A queued
+                        // request is not delivered just by keeping it alive,
+                        // so send it over that link instead of dialling again.
+                        val sent = runCatching {
+                            live.sendContactRequest(
+                                localDisplayName(),
+                                null,
+                                localDeviceKind(),
+                                attempt = current.requestAttempt,
+                            )
+                        }.isSuccess
+                        if (!sent) runCatching { live.close("request send failed") }
+                    } else {
                         setReachability(contactId, Reachability.CONNECTING)
                         val connected = runCatching {
                             ensureConnection(contactId, allowUnapproved = true)
@@ -1033,12 +1051,23 @@ class ConnectionManager(
             localIrohTicket()?.let { session.sendEndpointInfo(it) }
             if (approved) session.sendAvailability(localApps())
             session.start()
-            if (contact != null && !contact.approved && contact.pendingOutgoing) {
-                session.sendContactRequest(localDisplayName(), null, localDeviceKind())
+            if (contact != null && !contact.approved && contact.pendingOutgoing &&
+                contact.requestQueued
+            ) {
+                session.sendContactRequest(
+                    localDisplayName(),
+                    null,
+                    localDeviceKind(),
+                    attempt = contact.requestAttempt,
+                )
             } else if (approved) {
                 // If the peer approved us while we were offline, this lets its
                 // pending request complete on the next connection.
-                session.sendContactResponse(approved = true, pending = false)
+                session.sendContactResponse(
+                    approved = true,
+                    pending = false,
+                    attempt = contact?.requestAttempt ?: 0L,
+                )
             }
             host.onLog(
                 "session: connected to ${session.contactId} over " +
@@ -1389,7 +1418,12 @@ class ConnectionManager(
             connection.close("could not solve challenge")
             return
         }
-        connection.sendContactRequest(localDisplayName(), counter, localDeviceKind())
+        connection.sendContactRequest(
+            localDisplayName(),
+            counter,
+            localDeviceKind(),
+            attempt = contact.requestAttempt,
+        )
         host.onLog("contact: solved proof for ${connection.contactId}")
     }
 
@@ -1405,6 +1439,7 @@ class ConnectionManager(
         }
         val name = json.optString("name").trim().take(64).ifBlank { "Mithaq peer" }
         val deviceKind = json.optString("kind").trim().take(24)
+        val attempt = json.optLong("attempt", 0L)
         val counter = if (json.has("counter")) json.optLong("counter") else null
         // The proof-of-work answer is a second request on the same connection,
         // so the per-connection cooldown applies only to fresh requests.
@@ -1417,28 +1452,43 @@ class ConnectionManager(
         val existing = contacts.get(contactId)
         if (deviceKind.isNotBlank()) contacts.setDeviceKind(contactId, deviceKind)
 
-        val declinedAt = recentDeclines[contactId]
-        if (declinedAt != null &&
-            System.currentTimeMillis() - declinedAt < DECLINE_GRACE_MS
+        val declined = recentDeclines[contactId]
+        if (declined != null &&
+            System.currentTimeMillis() - declined.atEpochMs < DECLINE_GRACE_MS &&
+            attempt <= declined.attempt
         ) {
-            // The user just declined this peer. A connection opened to carry
-            // that denial makes the requester re-send its request; answer it
-            // with the same decision instead of asking the user again.
-            connection.sendContactResponse(approved = false, pending = false)
+            // Retries of the attempt the user just declined must not turn into
+            // a fresh pending request. A newer attempt (Request again) gets a
+            // new popup instead.
+            connection.sendContactResponse(
+                approved = false,
+                pending = false,
+                attempt = attempt,
+            )
             host.onLog("contact: repeated request from $contactId right after a decline")
             scheduleClose(connection, "request declined")
             return
         }
-        if (declinedAt != null) recentDeclines.remove(contactId, declinedAt)
+        declined?.let { recentDeclines.remove(contactId, it) }
 
         if (existing?.pendingIncoming == true) {
-            connection.sendContactResponse(approved = false, pending = true)
+            // The peer may have started a newer attempt while this request was
+            // still pending. Remember it so a later decline matches the
+            // attempt the sender currently holds.
+            if (attempt > existing.requestAttempt) {
+                contacts.noteRequestAttempt(contactId, attempt)
+            }
+            connection.sendContactResponse(
+                approved = false,
+                pending = true,
+                attempt = attempt,
+            )
             host.onLog("contact: ${existing.displayName} is already waiting for approval")
             scheduleClose(connection, "request pending approval")
             return
         }
         if (existing?.blocked == true) {
-            connection.sendContactResponse(approved = false, pending = false)
+            connection.sendContactResponse(approved = false, pending = false, attempt = attempt)
             host.onLog("contact: denied blocked request from $contactId")
             scheduleClose(connection, "request blocked")
             return
@@ -1450,7 +1500,7 @@ class ConnectionManager(
             recentDeclines.remove(contactId)
             contacts.approve(contactId)
             host.onContactDecision(contactId, true)
-            connection.sendContactResponse(approved = true, pending = false)
+            connection.sendContactResponse(approved = true, pending = false, attempt = attempt)
             runCatching { connection.sendAvailability(localApps()) }
             host.onLog(
                 "contact: ${existing.displayName} added us again; " +
@@ -1460,7 +1510,7 @@ class ConnectionManager(
         }
         if (existing?.approved == true) {
             pendingIroh.remove(contactId)?.let { contacts.setIroh(contactId, it) }
-            connection.sendContactResponse(approved = true, pending = false)
+            connection.sendContactResponse(approved = true, pending = false, attempt = attempt)
             host.onLog("contact: ${existing.displayName} is already approved")
             return
         }
@@ -1536,6 +1586,7 @@ class ConnectionManager(
             endpoint = connection.endpoint,
             transport = connection.transport.label,
             deviceKind = deviceKind,
+            attempt = attempt,
         )
         if (added == null) {
             host.onLog("contact: could not store request from $contactId")
@@ -1544,11 +1595,11 @@ class ConnectionManager(
         }
         pendingIroh.remove(contactId)?.let { contacts.setIroh(contactId, it) }
         if (added.approved) {
-            connection.sendContactResponse(approved = true, pending = false)
+            connection.sendContactResponse(approved = true, pending = false, attempt = attempt)
             return
         }
         host.onContactRequested(added.contactId, added.displayName)
-        connection.sendContactResponse(approved = false, pending = true)
+        connection.sendContactResponse(approved = false, pending = true, attempt = attempt)
         host.onLog("contact: request from ${added.displayName} awaiting approval")
         scheduleClose(connection, "request pending approval")
     }
@@ -1562,7 +1613,11 @@ class ConnectionManager(
         val json = runCatching { JSONObject(payload.toString(Charsets.UTF_8)) }.getOrNull() ?: return
         val approved = json.optBoolean("approved", false)
         val pending = json.optBoolean("pending", false)
+        val attempt = json.optLong("attempt", 0L)
         val contact = contacts.get(connection.contactId) ?: return
+        // A response to an attempt we already replaced (the user tapped
+        // "Request again" meanwhile) must not undo the newer state.
+        if (attempt > 0L && attempt < contact.requestAttempt) return
         when {
             pending -> {
                 contacts.markPendingOutgoing(connection.contactId)
@@ -1638,15 +1693,16 @@ class ConnectionManager(
 
     /** Called when the user allows, rejects, or blocks a pending request. */
     fun sendContactDecision(contactId: String, approved: Boolean) {
+        val attempt = contacts.get(contactId)?.requestAttempt ?: 0L
         if (approved) {
             recentDeclines.remove(contactId)
         } else {
-            recentDeclines[contactId] = System.currentTimeMillis()
+            recentDeclines[contactId] = Decline(attempt, System.currentTimeMillis())
         }
         scope.launch(Dispatchers.IO) {
             val session = sessions[contactId]?.takeIf { it.isAlive() }
             if (session != null) {
-                session.sendContactResponse(approved, pending = false)
+                session.sendContactResponse(approved, pending = false, attempt = attempt)
                 if (approved) {
                     contacts.markConnected(contactId)
                     session.sendAvailability(localApps())
@@ -1657,7 +1713,7 @@ class ConnectionManager(
             }
             if (approved) {
                 runCatching { ensureConnection(contactId) }
-                    .onSuccess { it.sendContactResponse(true, pending = false) }
+                    .onSuccess { it.sendContactResponse(true, pending = false, attempt = attempt) }
                     .onFailure {
                         host.onLog("contact: approval stored; $contactId is offline: ${it.message}")
                     }
@@ -1666,7 +1722,7 @@ class ConnectionManager(
                 runCatching {
                     ensureConnection(contactId, allowUnapproved = true, ignoreBlocked = true)
                 }.onSuccess {
-                    it.sendContactResponse(false, pending = false)
+                    it.sendContactResponse(false, pending = false, attempt = attempt)
                     scheduleClose(it, "request denied")
                 }.onFailure {
                     host.onLog("contact: could not deliver denial to $contactId: ${it.message}")
