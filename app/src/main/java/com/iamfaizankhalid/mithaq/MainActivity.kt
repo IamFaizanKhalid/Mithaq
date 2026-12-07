@@ -4567,19 +4567,17 @@ private fun ContactDialog(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                DeviceIcon(contact.deviceKind, size = 22)
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    contact.displayName,
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable { editingName = true }
-                                        .padding(horizontal = 10.dp, vertical = 2.dp),
-                                )
-                            }
+                            DeviceIcon(contact.deviceKind, size = 22)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                contact.displayName,
+                                style = MaterialTheme.typography.headlineSmall,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { editingName = true }
+                                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                            )
                             Spacer(Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(
