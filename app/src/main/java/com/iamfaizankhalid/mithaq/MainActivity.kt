@@ -255,7 +255,8 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showIroh by remember { mutableStateOf(false) }
-    var showAutomation by remember { mutableStateOf(false) }
+    var showBluetoothSettings by remember { mutableStateOf(false) }
+    var showWifiSettings by remember { mutableStateOf(false) }
     var showBackup by remember { mutableStateOf(false) }
     var showRestore by remember { mutableStateOf(false) }
     var syncPersonId by remember { mutableStateOf<String?>(null) }
@@ -771,7 +772,8 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 onNotify = ::notify,
                 onOpenDiagnostics = { showDiagnostics = true },
                 onOpenIroh = { showIroh = true },
-                onOpenAutomation = { showAutomation = true },
+                onOpenBluetooth = { showBluetoothSettings = true },
+                onOpenWifi = { showWifiSettings = true },
                 onOpenBackup = {
                     verifyDeviceThen(
                         "Confirm it's you before showing your identity backup",
@@ -973,11 +975,19 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         )
     }
 
-    if (showAutomation) {
-        AutomaticSettingsScreen(
+    if (showBluetoothSettings) {
+        BluetoothSettingsScreen(
             state = state,
             engine = engine,
-            onDismiss = { showAutomation = false },
+            onDismiss = { showBluetoothSettings = false },
+        )
+    }
+
+    if (showWifiSettings) {
+        WifiSettingsScreen(
+            state = state,
+            engine = engine,
+            onDismiss = { showWifiSettings = false },
         )
     }
 
@@ -2451,30 +2461,36 @@ private fun QrShareScreen(
 }
 
 @Composable
-private fun AutomaticSettingsScreen(
+private fun BluetoothSettingsScreen(
     state: EngineSnapshot,
     engine: MithaqEngine,
     onDismiss: () -> Unit,
 ) {
     ScreenDialog(onDismiss = onDismiss) {
-        ScreenHeader("Turn on automatically", onDismiss)
+        ScreenHeader("Bluetooth", onDismiss)
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                Text(
-                    "Mithaq can switch a radio on only while a connection needs it, then turn it back off.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                SettingsCard {
+                    TransportToggle(
+                        title = "Bluetooth",
+                        subtitle = "Find and connect to nearby devices",
+                        enabled = state.options.bluetooth,
+                        onEnabled = {
+                            engine.setConnectionOptions(state.options.copy(bluetooth = it))
+                        },
+                    )
+                }
             }
             item {
+                SectionLabel("Automation")
                 SettingsCard {
                     AutomationToggle(
-                        title = "Bluetooth",
-                        subtitle = "When a nearby path needs it",
+                        title = "Turn on automatically",
+                        subtitle = "Only while a connection needs it",
                         checked = state.options.autoBluetooth,
                         enabled = state.options.bluetooth,
                         onChange = {
@@ -2483,10 +2499,60 @@ private fun AutomaticSettingsScreen(
                             )
                         },
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    AutomationToggle(
+                }
+            }
+            item {
+                Text(
+                    "Bluetooth discovery works without Wi-Fi or internet and needs no pairing. " +
+                        "Mithaq advertises while it is running so nearby devices can find you.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WifiSettingsScreen(
+    state: EngineSnapshot,
+    engine: MithaqEngine,
+    onDismiss: () -> Unit,
+) {
+    ScreenDialog(onDismiss = onDismiss) {
+        ScreenHeader("Wi-Fi", onDismiss)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                SettingsCard {
+                    TransportToggle(
                         title = "Wi-Fi",
-                        subtitle = "When a local or direct path needs it",
+                        subtitle = "Same network and direct Wi-Fi",
+                        enabled = state.options.wifi,
+                        onEnabled = {
+                            engine.setConnectionOptions(state.options.copy(wifi = it))
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    TransportToggle(
+                        title = "Wi-Fi Direct",
+                        subtitle = "Fallback only; Android asks the other device",
+                        enabled = state.options.wifiDirect,
+                        onEnabled = {
+                            engine.setConnectionOptions(state.options.copy(wifiDirect = it))
+                        },
+                    )
+                }
+            }
+            item {
+                SectionLabel("Automation")
+                SettingsCard {
+                    AutomationToggle(
+                        title = "Turn on automatically",
+                        subtitle = "Only while a local or direct path needs it",
                         checked = state.options.autoWifi,
                         enabled = state.options.wifi,
                         onChange = {
@@ -2497,7 +2563,8 @@ private fun AutomaticSettingsScreen(
             }
             item {
                 Text(
-                    "Transports still need to be enabled in Settings. Turning this off never changes the main Bluetooth or Wi-Fi switches.",
+                    "Devices on the same network find each other without leaving the network. " +
+                        "Turning automation off never changes the main Wi-Fi switch.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -2879,7 +2946,8 @@ private fun SettingsScreen(
     onNotify: (String) -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenIroh: () -> Unit,
-    onOpenAutomation: () -> Unit,
+    onOpenBluetooth: () -> Unit,
+    onOpenWifi: () -> Unit,
     onOpenBackup: () -> Unit,
     onOpenRestore: () -> Unit,
     onImportPhoneContacts: () -> Unit,
@@ -2985,18 +3053,24 @@ private fun SettingsScreen(
         item {
             SectionLabel("Transports")
             SettingsCard {
-                TransportToggle(
+                SettingsLinkRow(
                     title = "Bluetooth",
-                    subtitle = "Nearby devices over Bluetooth",
-                    enabled = state.options.bluetooth,
-                    onEnabled = { engine.setConnectionOptions(state.options.copy(bluetooth = it)) },
+                    subtitle = if (state.options.bluetooth) {
+                        "On · nearby devices"
+                    } else {
+                        "Off"
+                    },
+                    onClick = onOpenBluetooth,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                TransportToggle(
+                SettingsLinkRow(
                     title = "Wi-Fi",
-                    subtitle = "Same network and direct Wi-Fi",
-                    enabled = state.options.wifi,
-                    onEnabled = { engine.setConnectionOptions(state.options.copy(wifi = it)) },
+                    subtitle = if (state.options.wifi) {
+                        "On · same network and direct Wi-Fi"
+                    } else {
+                        "Off"
+                    },
+                    onClick = onOpenWifi,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
@@ -3013,41 +3087,12 @@ private fun SettingsScreen(
                     onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
                     onOpen = onOpenIroh,
                 )
-
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Row(
-                    modifier = Modifier.fillMaxWidth()
-                        .clickable(onClick = onOpenAutomation)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Turn on automatically", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "Bluetooth and Wi-Fi, only when a path needs it",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Text("›", style = MaterialTheme.typography.titleLarge)
-                }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Row(
-                    modifier = Modifier.fillMaxWidth()
-                        .clickable(onClick = onOpenDiagnostics)
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Connection test", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "Check network, discovery and every transport.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Text("›", style = MaterialTheme.typography.titleLarge)
-                }
+                SettingsLinkRow(
+                    title = "Connection test",
+                    subtitle = "Check network, discovery and every transport.",
+                    onClick = onOpenDiagnostics,
+                )
             }
         }
 
@@ -4959,6 +5004,7 @@ private data class NearbyEntry(
     val key: String,
     val name: String,
     val detail: String,
+    val kind: DeviceKind,
     val alreadyAdded: Boolean,
     val onAdd: () -> Unit,
 )
@@ -4985,6 +5031,7 @@ private fun NearbySection(
                     key = "lan:${peer.contactId}",
                     name = peer.displayName,
                     detail = "LAN - ${peer.endpoint.host}",
+                    kind = DeviceKind.from(peer.deviceKind, peer.displayName),
                     alreadyAdded = existing != null,
                     onAdd = {
                         when (engine.addNearby(peer.contactId)) {
@@ -5006,6 +5053,7 @@ private fun NearbySection(
                     key = "bt:${peer.mac}",
                     name = peer.displayName,
                     detail = "Bluetooth - ${peer.mac}",
+                    kind = DeviceKind.from(null, peer.displayName),
                     alreadyAdded = known != null,
                     onAdd = {
                         scope.launch {
@@ -5090,6 +5138,7 @@ private fun NearbySection(
                             PeerAddRow(
                                 name = entry.name,
                                 detail = entry.detail,
+                                kind = entry.kind,
                                 alreadyAdded = entry.alreadyAdded,
                                 onAdd = entry.onAdd,
                             )
@@ -5144,6 +5193,7 @@ private fun AddMethodRow(title: String, subtitle: String, onClick: () -> Unit) {
 private fun PeerAddRow(
     name: String,
     detail: String,
+    kind: DeviceKind,
     alreadyAdded: Boolean,
     onAdd: () -> Unit,
 ) {
@@ -5151,7 +5201,7 @@ private fun PeerAddRow(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(name, size = 38)
+        DeviceIcon(kind, size = 38)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(name, style = MaterialTheme.typography.bodyLarge)
