@@ -23,6 +23,13 @@ data class Contact(
     val approved: Boolean = true,
     val pendingIncoming: Boolean = false,
     val pendingOutgoing: Boolean = false,
+    /** The peer declined our request; ask again later without a block. */
+    val rejected: Boolean = false,
+    /**
+     * The user asked to connect again and the request has not reached the
+     * peer yet. Retried over whichever path becomes available.
+     */
+    val requestQueued: Boolean = false,
     /** True after the peer removed this device from its own contact book. */
     val removedByPeer: Boolean = false,
     val requestEndpoint: Endpoint? = null,
@@ -59,6 +66,8 @@ data class Contact(
         .put("approved", approved)
         .put("pendingIncoming", pendingIncoming)
         .put("pendingOutgoing", pendingOutgoing)
+        .put("rejected", rejected)
+        .put("requestQueued", requestQueued)
         .put("removedByPeer", removedByPeer)
         .put("requestedAt", requestedAtEpochMs)
         .put("remoteApps", JSONArray(remoteApps))
@@ -103,6 +112,8 @@ data class Contact(
                 approved = json.optBoolean("approved", true),
                 pendingIncoming = json.optBoolean("pendingIncoming", false),
                 pendingOutgoing = json.optBoolean("pendingOutgoing", false),
+                rejected = json.optBoolean("rejected", false),
+                requestQueued = json.optBoolean("requestQueued", false),
                 removedByPeer = json.optBoolean("removedByPeer", false),
                 requestEndpoint = if (requestHost != null && requestPort > 0) {
                     Endpoint(requestHost, requestPort)
@@ -448,8 +459,41 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
             if (existing.approved) return
             contacts[contactId] = existing.copy(
                 pendingOutgoing = true,
+                rejected = false,
+                requestQueued = false,
                 removedByPeer = false,
             )
+            persist()
+        }
+        onChange()
+    }
+
+    /**
+     * Queues a fresh outgoing request. The connection manager keeps trying
+     * every path until the request reaches the peer or the user changes state.
+     */
+    fun queueRequest(contactId: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            if (existing.approved || existing.blocked) return
+            contacts[contactId] = existing.copy(
+                pendingOutgoing = true,
+                pendingIncoming = false,
+                rejected = false,
+                requestQueued = true,
+                removedByPeer = false,
+            )
+            persist()
+        }
+        onChange()
+    }
+
+    /** Arrived: stop retrying; the peer has the request now. */
+    fun markRequestDelivered(contactId: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            if (!existing.requestQueued) return
+            contacts[contactId] = existing.copy(requestQueued = false)
             persist()
         }
         onChange()
@@ -466,6 +510,8 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                 blocked = existing.blocked && !existing.pendingIncoming,
                 pendingIncoming = false,
                 pendingOutgoing = false,
+                rejected = false,
+                requestQueued = false,
                 removedByPeer = true,
                 remoteApps = emptyList(),
             )
@@ -504,6 +550,8 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     displayName = displayName.ifBlank { existing.displayName },
                     pendingIncoming = true,
                     pendingOutgoing = false,
+                    rejected = false,
+                    requestQueued = false,
                     blocked = true,
                     removedByPeer = false,
                     requestEndpoint = endpoint,
@@ -524,6 +572,8 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     blocked = true,
                     approved = false,
                     pendingIncoming = true,
+                    rejected = false,
+                    requestQueued = false,
                     removedByPeer = false,
                     requestEndpoint = endpoint,
                     requestTransport = transport,
@@ -550,7 +600,45 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                 blocked = false,
                 pendingIncoming = false,
                 pendingOutgoing = false,
+                rejected = false,
+                requestQueued = false,
                 removedByPeer = false,
+            )
+            persist()
+        }
+        onChange()
+    }
+
+    /**
+     * Declines a request without blocking the peer. The identity stays saved,
+     * so the peer may ask again and the user can still allow it later.
+     */
+    fun reject(contactId: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            contacts[contactId] = existing.copy(
+                approved = false,
+                blocked = false,
+                pendingIncoming = false,
+                pendingOutgoing = false,
+                rejected = false,
+                requestQueued = false,
+            )
+            persist()
+        }
+        onChange()
+    }
+
+    /** The peer declined our request; keep the record and offer a retry. */
+    fun markRejected(contactId: String) {
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            contacts[contactId] = existing.copy(
+                approved = false,
+                pendingIncoming = false,
+                pendingOutgoing = false,
+                rejected = true,
+                requestQueued = false,
             )
             persist()
         }
@@ -566,6 +654,8 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                 blocked = true,
                 pendingIncoming = false,
                 pendingOutgoing = false,
+                rejected = false,
+                requestQueued = false,
             )
             persist()
         }
@@ -654,6 +744,16 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                         } else {
                             existing.pendingOutgoing || pendingOutgoing
                         },
+                        rejected = if (existing.approved || approved) {
+                            false
+                        } else {
+                            existing.rejected
+                        },
+                        requestQueued = if (existing.approved || approved) {
+                            false
+                        } else {
+                            existing.requestQueued || pendingOutgoing
+                        },
                         removedByPeer = false,
                         deviceKind = deviceKind.ifBlank { existing.deviceKind },
                     )
@@ -670,6 +770,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     lastEndpoint = endpoint,
                     approved = approved,
                     pendingOutgoing = pendingOutgoing,
+                    requestQueued = !approved && pendingOutgoing,
                     deviceKind = deviceKind,
                     personId = contactId,
                     personName = displayName.ifBlank { contactId },

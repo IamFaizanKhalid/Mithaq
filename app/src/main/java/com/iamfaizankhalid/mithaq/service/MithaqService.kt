@@ -226,7 +226,7 @@ class MithaqService : Service() {
                         name = person.displayName,
                         callbacks = RequestPopup.Callbacks(
                             onAllow = { engine.approvePerson(it) },
-                            onBlock = { engine.denyPerson(it) },
+                            onReject = { engine.rejectPerson(it) },
                         ),
                     )
                 }

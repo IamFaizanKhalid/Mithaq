@@ -77,6 +77,10 @@ data class ContactView(
     val approved: Boolean = true,
     val pendingIncoming: Boolean = false,
     val pendingOutgoing: Boolean = false,
+    /** A fresh request is being retried until it reaches the peer. */
+    val requestQueued: Boolean = false,
+    /** The peer declined our request; a fresh request is allowed. */
+    val rejected: Boolean = false,
     /** The peer removed this device; it stays visible but is not a contact. */
     val removedByPeer: Boolean = false,
     val requestedAtEpochMs: Long = 0L,
@@ -114,6 +118,8 @@ data class ContactGroupView(
     val blocked: Boolean,
     val pendingIncoming: Boolean,
     val pendingOutgoing: Boolean,
+    val requestQueued: Boolean = false,
+    val rejected: Boolean = false,
     val removedByPeer: Boolean = false,
     val nearby: Boolean,
     val addedAtEpochMs: Long = 0L,
@@ -914,14 +920,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return when (result) {
             is AddContactResult.Added -> {
                 log("contact: added ${result.contact.displayName} from nearby; request pending")
-                // Storing a pending outgoing contact is not enough: dial the
-                // peer now so the approval request actually reaches it.
-                connections.requestReachability(contactId)
+                // Storing a pending outgoing contact is not enough: keep
+                // dialling the peer until the approval request gets through.
+                requestConnection(contactId)
                 "ADDED"
             }
             is AddContactResult.AlreadyExists -> {
                 contacts.updateEndpoint(contactId, peer.endpoint)
-                connections.requestReachability(contactId)
+                requestConnection(contactId)
                 "EXISTS"
             }
             is AddContactResult.Invalid -> "INVALID"
@@ -1390,6 +1396,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
             val (contactId, name) = connections.addBluetooth(peer)
             if (contactId.isNotEmpty()) {
+                requestConnection(contactId)
                 refresh()
                 return if (contactId in alreadyKnown) "$name is already a contact"
                 else "Added $name, connection request sent"
@@ -1508,12 +1515,33 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
+    /**
+     * The user declines a pending request without blocking. The contact stays
+     * saved, the sender sees "Request rejected", and either side can ask again.
+     */
+    fun rejectPerson(personId: String) {
+        devicesOf(personId).forEach { device ->
+            contacts.reject(device.contactId)
+            notifier.cancel(device.contactId)
+            connections.sendContactDecision(device.contactId, approved = false)
+        }
+        // Rejecting a request is not a block; leaving the person blocked would
+        // keep showing "Blocked" after the user only declined this attempt.
+        persons.setBlocked(personId, false)
+        log("contact: rejected $personId")
+        refresh()
+    }
+
     fun approveContact(contactId: String) {
         personIdOf(contactId)?.let { approvePerson(it) }
     }
 
     fun denyContact(contactId: String) {
         personIdOf(contactId)?.let { denyPerson(it) }
+    }
+
+    fun rejectContact(contactId: String) {
+        personIdOf(contactId)?.let { rejectPerson(it) }
     }
 
     fun contactsJson(): String {
@@ -1569,6 +1597,29 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun requestReachability(contactId: String) {
         connections.requestReachability(contactId)
+    }
+
+    /**
+     * Sends a fresh connection request for a contact that is not approved yet.
+     * The request is queued and retried over every path until it reaches the
+     * peer, so it works even if the peer is offline when the user taps.
+     */
+    fun requestConnection(contactId: String) {
+        val contact = contacts.get(contactId) ?: return
+        if (contact.blocked) return
+        if (contact.approved) {
+            connections.requestReachability(contactId)
+            return
+        }
+        log("contact: queued a new request for ${contact.displayName}")
+        contacts.queueRequest(contactId)
+        connections.requestAgain(contactId)
+    }
+
+    /** Queues a fresh request for every device in a contact. */
+    fun requestPerson(personId: String) {
+        devicesOf(personId).forEach { requestConnection(it.contactId) }
+        refresh()
     }
 
     fun reachability(contactId: String): Int = connections.currentReachability(contactId)
@@ -2331,6 +2382,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 approved = contact.approved,
                 pendingIncoming = contact.pendingIncoming,
                 pendingOutgoing = contact.pendingOutgoing,
+                requestQueued = contact.requestQueued,
+                rejected = contact.rejected,
                 removedByPeer = contact.removedByPeer,
                 requestedAtEpochMs = contact.requestedAtEpochMs,
                 paths = pathsFor(contact.contactId),
@@ -2371,6 +2424,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     blocked = person?.blocked ?: devices.all { it.blocked },
                     pendingIncoming = devices.any { it.pendingIncoming },
                     pendingOutgoing = devices.any { it.pendingOutgoing },
+                    requestQueued = devices.any { it.requestQueued },
+                    rejected = devices.all { it.rejected },
                     removedByPeer = devices.all { it.removedByPeer },
                     nearby = devices.any { it.nearby },
                     addedAtEpochMs = devices

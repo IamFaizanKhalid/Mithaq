@@ -85,6 +85,7 @@ class ConnectionManager(
     private val standbys = ConcurrentHashMap<String, MutableMap<PeerTransport, PeerConnection>>()
     private val maintenanceJobs = ConcurrentHashMap<String, Job>()
     private val reconnectJobs = ConcurrentHashMap<String, Job>()
+    private val requestRetryJobs = ConcurrentHashMap<String, Job>()
     private val maintenanceSignals = ConcurrentHashMap<String, Channel<Unit>>()
     @Volatile
     private var stopped = true
@@ -98,6 +99,12 @@ class ConnectionManager(
     private val inboundPermits = Semaphore(MAX_INBOUND_HANDSHAKES)
     private val inboundPerHost = ConcurrentHashMap<String, AtomicInteger>()
     private val pendingIroh = ConcurrentHashMap<String, String>()
+    /**
+     * Contacts the user declined a moment ago. Their request link is about to
+     * close, so a re-request caused by the denial dial itself must not turn
+     * into a fresh pending request and overwrite the "rejected" state.
+     */
+    private val recentDeclines = ConcurrentHashMap<String, Long>()
 
     fun start() {
         stopped = false
@@ -106,6 +113,10 @@ class ConnectionManager(
         ble.start { channel -> handleInboundBle(channel) }
         wifiDirect.start()
         iroh.start { channel -> handleInbound(channel) }
+        // A queued request outlives the process: keep trying after a restart.
+        contacts.all()
+            .filter { it.requestQueued && !it.approved && !it.blocked }
+            .forEach { requestAgain(it.contactId) }
     }
 
     fun restartBluetooth() {
@@ -124,6 +135,8 @@ class ConnectionManager(
         stopped = true
         reconnectJobs.values.forEach { it.cancel() }
         reconnectJobs.clear()
+        requestRetryJobs.values.forEach { it.cancel() }
+        requestRetryJobs.clear()
         discovery.stop()
         transport.stop()
         ble.stop()
@@ -175,6 +188,45 @@ class ConnectionManager(
                 }
                 .onSuccess { setReachability(contactId, Reachability.REACHABLE) }
         }
+    }
+
+    /**
+     * Keeps sending a queued connection request over every available path
+     * until it reaches the peer. The user may tap "Request again" while the
+     * other device is offline, so this cannot be a single dial.
+     */
+    fun requestAgain(contactId: String) {
+        val contact = contacts.get(contactId) ?: return
+        if (contact.approved || contact.blocked) return
+        contacts.queueRequest(contactId)
+        if (requestRetryJobs[contactId]?.isActive == true) return
+        val job = scope.launch(Dispatchers.IO) {
+            var waitMs = 2_000L
+            try {
+                while (!stopped) {
+                    val current = contacts.get(contactId) ?: return@launch
+                    if (current.approved || current.blocked || !current.requestQueued) {
+                        return@launch
+                    }
+                    if (sessions[contactId]?.isAlive() != true) {
+                        setReachability(contactId, Reachability.CONNECTING)
+                        val connected = runCatching {
+                            ensureConnection(contactId, allowUnapproved = true)
+                        }.isSuccess
+                        if (connected) {
+                            setReachability(contactId, Reachability.REACHABLE)
+                        } else {
+                            setReachability(contactId, Reachability.UNREACHABLE)
+                        }
+                    }
+                    delay(waitMs)
+                    waitMs = (waitMs * 2).coerceAtMost(30_000L)
+                }
+            } finally {
+                requestRetryJobs.remove(contactId)
+            }
+        }
+        requestRetryJobs[contactId] = job
     }
 
     fun broadcastAvailability() {
@@ -1355,6 +1407,20 @@ class ConnectionManager(
         val contactId = connection.contactId
         val existing = contacts.get(contactId)
 
+        val declinedAt = recentDeclines[contactId]
+        if (declinedAt != null &&
+            System.currentTimeMillis() - declinedAt < DECLINE_GRACE_MS
+        ) {
+            // The user just declined this peer. A connection opened to carry
+            // that denial makes the requester re-send its request; answer it
+            // with the same decision instead of asking the user again.
+            connection.sendContactResponse(approved = false, pending = false)
+            host.onLog("contact: repeated request from $contactId right after a decline")
+            scheduleClose(connection, "request declined")
+            return
+        }
+        if (declinedAt != null) recentDeclines.remove(contactId, declinedAt)
+
         if (existing?.pendingIncoming == true) {
             connection.sendContactResponse(approved = false, pending = true)
             host.onLog("contact: ${existing.displayName} is already waiting for approval")
@@ -1365,6 +1431,21 @@ class ConnectionManager(
             connection.sendContactResponse(approved = false, pending = false)
             host.onLog("contact: denied blocked request from $contactId")
             scheduleClose(connection, "request blocked")
+            return
+        }
+        // The peer removed us earlier, so this identity is already saved and
+        // was already trusted. Adding us back does not need a second approval.
+        if (existing?.removedByPeer == true) {
+            pendingIroh.remove(contactId)?.let { contacts.setIroh(contactId, it) }
+            recentDeclines.remove(contactId)
+            contacts.approve(contactId)
+            host.onContactDecision(contactId, true)
+            connection.sendContactResponse(approved = true, pending = false)
+            runCatching { connection.sendAvailability(localApps()) }
+            host.onLog(
+                "contact: ${existing.displayName} added us again; " +
+                    "already saved, approved without asking",
+            )
             return
         }
         if (existing?.approved == true) {
@@ -1415,12 +1496,14 @@ class ConnectionManager(
             connection.challengeNonce = null
             connection.challengeIssuedAtEpochMs = 0L
         } else {
-            val ignoreCooldown = existing?.removedByPeer == true
+            // A saved peer may ask again right after a decline. Its identity
+            // is already authenticated, so the identity cooldown would only
+            // silently swallow the retry the user asked for.
             when (val decision = requestGuard.admit(
                 contactId,
                 connection.endpoint.host,
                 pending,
-                ignoreCooldown,
+                ignoreCooldown = true,
             )) {
                 RequestGuard.Decision.ACCEPT -> Unit
                 else -> {
@@ -1488,10 +1571,12 @@ class ConnectionManager(
                 connection.sendAvailability(localApps())
             }
             else -> {
-                contacts.deny(connection.contactId)
+                // A decline is not a block: keep the contact saved and let the
+                // user request again without unblocking anything.
+                contacts.markRejected(connection.contactId)
                 host.onContactDecision(connection.contactId, false)
-                host.onLog("contact: ${contact.displayName} denied the connection")
-                scheduleClose(connection, "request denied")
+                host.onLog("contact: ${contact.displayName} declined the connection")
+                scheduleClose(connection, "request declined")
             }
         }
     }
@@ -1541,8 +1626,13 @@ class ConnectionManager(
         }
     }
 
-    /** Called when the user allows or blocks a pending request. */
+    /** Called when the user allows, rejects, or blocks a pending request. */
     fun sendContactDecision(contactId: String, approved: Boolean) {
+        if (approved) {
+            recentDeclines.remove(contactId)
+        } else {
+            recentDeclines[contactId] = System.currentTimeMillis()
+        }
         scope.launch(Dispatchers.IO) {
             val session = sessions[contactId]?.takeIf { it.isAlive() }
             if (session != null) {
@@ -1562,7 +1652,7 @@ class ConnectionManager(
                         host.onLog("contact: approval stored; $contactId is offline: ${it.message}")
                     }
             } else {
-                // Tell the requester even though the contact is now blocked.
+                // Tell the requester even though the contact may be blocked.
                 runCatching {
                     ensureConnection(contactId, allowUnapproved = true, ignoreBlocked = true)
                 }.onSuccess {
@@ -1634,6 +1724,10 @@ class ConnectionManager(
                 val contact = contacts.get(connection.contactId)
                 if (contact != null && contact.approved && !contact.blocked) {
                     scheduleReconnect(connection.contactId)
+                } else if (contact != null && !contact.approved) {
+                    // A request link closes right after the handshake; it does
+                    // not mean the contact is still connected.
+                    setReachability(connection.contactId, Reachability.UNREACHABLE)
                 }
             }
         }
@@ -1717,6 +1811,7 @@ class ConnectionManager(
         private const val CONTACT_CHALLENGE_TIMEOUT_MS = 10_000L
         private const val CHALLENGE_COOLDOWN_MS = 10_000L
         private const val REQUEST_COOLDOWN_MS = 1_000L
+        private const val DECLINE_GRACE_MS = 20_000L
         private const val MAX_REQUEST_BYTES = 4 * 1024
         private const val BLE_DISCOVERY_WAIT_MS = 9_000L
         private const val IROH_DIAL_ATTEMPTS = 2

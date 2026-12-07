@@ -29,7 +29,7 @@ object RequestPopup {
 
     data class Callbacks(
         val onAllow: (String) -> Unit,
-        val onBlock: (String) -> Unit,
+        val onReject: (String) -> Unit,
     )
 
     private val queue = ArrayDeque<Request>()
@@ -149,10 +149,10 @@ object RequestPopup {
             },
         )
         actions.addView(
-            action("Block", error) {
+            action("Reject", error) {
                 val id = next.personId
                 dismiss(context)
-                callbacks?.onBlock?.invoke(id)
+                callbacks?.onReject?.invoke(id)
             },
         )
         actions.addView(

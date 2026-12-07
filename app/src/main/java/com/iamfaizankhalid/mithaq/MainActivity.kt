@@ -541,11 +541,11 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     fun applyCode(text: String) {
         when (val result = engine.addContact(text.trim())) {
             is AddContactResult.Added -> {
-                engine.requestReachability(result.contact.contactId)
+                engine.requestConnection(result.contact.contactId)
                 notify("Added ${result.contact.displayName}, asking them to allow the connection…")
             }
             is AddContactResult.AlreadyExists -> {
-                engine.requestReachability(result.contact.contactId)
+                engine.requestConnection(result.contact.contactId)
                 notify("${result.contact.displayName} is already a contact")
             }
             is AddContactResult.Invalid -> notify(result.reason)
@@ -760,8 +760,8 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                     notify("Connection allowed")
                 },
                 onDeny = {
-                    engine.denyPerson(it)
-                    notify("Request blocked")
+                    engine.rejectPerson(it)
+                    notify("Request rejected")
                 },
             )
         } else if (tab == Tab.APPS) {
@@ -810,7 +810,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             },
             onAdded = { id, name ->
                 showAdd = false
-                engine.requestReachability(id)
+                engine.requestConnection(id)
                 notify("Added $name, asking them to allow the connection…")
             },
             onNotify = ::notify,
@@ -874,8 +874,12 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                         notify("Connection allowed")
                     },
                     onDeny = {
-                        engine.denyPerson(person.groupId)
-                        notify("Contact blocked")
+                        engine.rejectPerson(person.groupId)
+                        notify("Request rejected")
+                    },
+                    onRequest = {
+                        engine.requestPerson(person.groupId)
+                        notify("Connection request sent")
                     },
                 )
             }
@@ -912,9 +916,13 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                     },
                     onDeny = {
                         person?.let {
-                            engine.denyPerson(it.groupId)
-                            notify("Contact blocked")
+                            engine.rejectPerson(it.groupId)
+                            notify("Request rejected")
                         }
+                    },
+                    onRequest = {
+                        engine.requestConnection(contact.contactId)
+                        notify("Connection request sent")
                     },
                     connectionSpeed = connectionSpeed(contact.contactId, state.appConnections),
                 )
@@ -1277,7 +1285,7 @@ private fun RequestRow(
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = onApprove) { Text("Allow") }
-                OutlinedButton(onClick = onDeny) { Text("Block") }
+                OutlinedButton(onClick = onDeny) { Text("Reject") }
             }
         }
     }
@@ -4005,6 +4013,7 @@ private fun PersonDialog(
     onBlockChange: (Boolean) -> Unit,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
+    onRequest: () -> Unit,
 ) {
     var editingName by remember { mutableStateOf(false) }
     var addingDevice by remember { mutableStateOf(false) }
@@ -4092,6 +4101,20 @@ private fun PersonDialog(
                                     color = MaterialTheme.colorScheme.error,
                                 )
                             }
+                            if (!person.approved && !person.pendingIncoming &&
+                                !person.pendingOutgoing && !person.blocked
+                            ) {
+                                Spacer(Modifier.height(14.dp))
+                                Button(onClick = onRequest) {
+                                    Text(
+                                        if (person.rejected || person.removedByPeer) {
+                                            "Request again"
+                                        } else {
+                                            "Send request"
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -4117,7 +4140,7 @@ private fun PersonDialog(
                                     Spacer(Modifier.height(12.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Button(onClick = onApprove) { Text("Allow") }
-                                        OutlinedButton(onClick = onDeny) { Text("Block") }
+                                        OutlinedButton(onClick = onDeny) { Text("Reject") }
                                     }
                                 }
                             }
@@ -4506,6 +4529,7 @@ private fun ContactDialog(
     onMoveToNewContact: () -> Unit,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
+    onRequest: () -> Unit,
     connectionSpeed: String,
 ) {
     var confirmRemove by remember { mutableStateOf(false) }
@@ -4576,17 +4600,25 @@ private fun ContactDialog(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (!contact.pendingIncoming && !contact.blocked &&
-                                contact.reachability != Reachability.REACHABLE
+                            if (!contact.pendingIncoming && !contact.pendingOutgoing &&
+                                !contact.blocked
                             ) {
-                                Spacer(Modifier.height(14.dp))
-                                Button(
-                                    onClick = { engine.requestReachability(contact.contactId) },
-                                ) {
-                                    Text(
-                                        if (contact.pendingOutgoing) "Send request again"
-                                        else "Connect",
-                                    )
+                                if (!contact.approved) {
+                                    Spacer(Modifier.height(14.dp))
+                                    Button(onClick = onRequest) {
+                                        Text(
+                                            if (contact.rejected || contact.removedByPeer) {
+                                                "Request again"
+                                            } else {
+                                                "Send request"
+                                            },
+                                        )
+                                    }
+                                } else if (contact.paths.isEmpty()) {
+                                    Spacer(Modifier.height(14.dp))
+                                    Button(
+                                        onClick = { engine.requestReachability(contact.contactId) },
+                                    ) { Text("Connect") }
                                 }
                             }
                         }
@@ -4646,7 +4678,7 @@ private fun ContactDialog(
                                     Spacer(Modifier.height(12.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Button(onClick = onApprove) { Text("Allow") }
-                                        OutlinedButton(onClick = onDeny) { Text("Block") }
+                                        OutlinedButton(onClick = onDeny) { Text("Reject") }
                                     }
                                 }
                             }
@@ -5055,11 +5087,13 @@ private fun AddContactDialog(
                     onDismiss()
                     when (val result = engine.addContact(code.trim())) {
                         is AddContactResult.Added -> {
-                            engine.requestReachability(result.contact.contactId)
+                            engine.requestConnection(result.contact.contactId)
                             onNotify("Added ${result.contact.displayName}, asking them to allow the connection…")
                         }
-                        is AddContactResult.AlreadyExists ->
+                        is AddContactResult.AlreadyExists -> {
+                            engine.requestConnection(result.contact.contactId)
                             onNotify("${result.contact.displayName} is already a contact")
+                        }
                         is AddContactResult.Invalid -> onNotify(result.reason)
                     }
                 },
@@ -5127,10 +5161,12 @@ private data class NearbyEntry(
 
 private fun nearbyStatus(contact: ContactView?): String? = when {
     contact == null -> null
+    contact.pendingIncoming -> "Wants to connect"
+    contact.pendingOutgoing && contact.requestQueued -> "Sending request…"
+    contact.pendingOutgoing -> "Waiting for approval"
+    contact.rejected -> "Request rejected"
     contact.removedByPeer -> "Not a contact"
     contact.blocked -> "Blocked"
-    contact.pendingOutgoing -> "Waiting for approval"
-    contact.pendingIncoming -> "Wants to connect"
     else -> "Already a contact"
 }
 
@@ -5166,7 +5202,7 @@ private fun NearbySection(
                     detail = "LAN - ${peer.endpoint.host}",
                     kind = DeviceKind.from(peer.deviceKind, peer.displayName),
                     status = nearbyStatus(existing),
-                    onAdd = if (existing == null || existing.removedByPeer) {
+                    onAdd = if (existing == null || existing.removedByPeer || existing.rejected) {
                         {
                             when (engine.addNearby(peer.contactId)) {
                                 "ADDED" -> onAdded(peer.contactId, peer.displayName)
@@ -5196,7 +5232,7 @@ private fun NearbySection(
                     detail = "Bluetooth - ${peer.mac}",
                     kind = peer.kind,
                     status = nearbyStatus(known),
-                    onAdd = if (known == null || known.removedByPeer) {
+                    onAdd = if (known == null || known.removedByPeer || known.rejected) {
                         {
                             scope.launch {
                                 onNotify(engine.addBluetoothPeer(peer.tag))
@@ -5523,9 +5559,11 @@ private fun contactGroupStatus(group: ContactGroupView): String {
     val deviceCount = group.devices.size
     val prefix = if (deviceCount > 1) "$deviceCount devices · " else ""
     return prefix + when {
-        group.removedByPeer -> "Not a contact"
         group.pendingIncoming -> "Wants to connect"
+        group.pendingOutgoing && group.requestQueued -> "Sending request…"
         group.pendingOutgoing -> "Waiting for approval"
+        group.rejected -> "Request rejected"
+        group.removedByPeer -> "Not a contact"
         group.blocked -> "Blocked"
         group.nearby && group.reachability == Reachability.UNKNOWN -> "Nearby"
         else -> statusLabel(group.reachability)
@@ -5534,26 +5572,30 @@ private fun contactGroupStatus(group: ContactGroupView): String {
 
 @Composable
 private fun contactGroupStatusColor(group: ContactGroupView): Color = when {
-    group.removedByPeer -> MaterialTheme.colorScheme.outline
     group.pendingIncoming -> MaterialTheme.colorScheme.error
     group.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
+    group.rejected -> MaterialTheme.colorScheme.error
+    group.removedByPeer -> MaterialTheme.colorScheme.outline
     group.blocked -> MaterialTheme.colorScheme.outline
     else -> statusColor(group.reachability)
 }
 
 private fun contactStatus(contact: ContactView): String = when {
-    contact.removedByPeer -> "Not a contact"
     contact.pendingIncoming -> "Wants to connect"
+    contact.pendingOutgoing && contact.requestQueued -> "Sending request…"
     contact.pendingOutgoing -> "Waiting for approval"
+    contact.rejected -> "Request rejected"
+    contact.removedByPeer -> "Not a contact"
     contact.blocked -> "Blocked"
     contact.nearby && contact.reachability == Reachability.UNKNOWN -> "Nearby"
     else -> statusLabel(contact.reachability)
 }
 
 private fun approvalLabel(contact: ContactView): String = when {
-    contact.removedByPeer -> "Removed by them"
     contact.pendingIncoming -> "Waiting for you"
     contact.pendingOutgoing -> "Waiting for them"
+    contact.rejected -> "Request rejected"
+    contact.removedByPeer -> "Removed by them"
     contact.blocked -> "Blocked"
     contact.approved -> "Allowed"
     else -> "Not approved"
@@ -5561,9 +5603,10 @@ private fun approvalLabel(contact: ContactView): String = when {
 
 @Composable
 private fun contactStatusColor(contact: ContactView): Color = when {
-    contact.removedByPeer -> MaterialTheme.colorScheme.outline
     contact.pendingIncoming -> MaterialTheme.colorScheme.error
     contact.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
+    contact.rejected -> MaterialTheme.colorScheme.error
+    contact.removedByPeer -> MaterialTheme.colorScheme.outline
     contact.blocked -> MaterialTheme.colorScheme.outline
     else -> statusColor(contact.reachability)
 }
