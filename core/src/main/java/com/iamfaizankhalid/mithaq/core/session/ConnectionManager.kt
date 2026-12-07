@@ -116,11 +116,20 @@ class ConnectionManager(
         discovery.start()
         ble.start { channel -> handleInboundBle(channel) }
         wifiDirect.start()
-        iroh.start { channel -> handleInbound(channel) }
+        if (options().iroh) iroh.start { channel -> handleInbound(channel) }
         // A queued request outlives the process: keep trying after a restart.
         contacts.all()
             .filter { it.requestQueued && !it.approved && !it.blocked }
             .forEach { requestAgain(it.contactId) }
+    }
+
+    /** Starts or stops the iroh endpoint when its transport switch changes. */
+    fun setIrohEnabled(enabled: Boolean) {
+        if (enabled) {
+            if (!stopped) iroh.start { channel -> handleInbound(channel) }
+        } else {
+            iroh.stop()
+        }
     }
 
     fun restartBluetooth() {

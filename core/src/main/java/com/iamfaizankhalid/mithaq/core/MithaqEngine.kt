@@ -160,7 +160,7 @@ data class ConnectionOptions(
     val autoWifi: Boolean = false,
     val wifiDirect: Boolean = true,
     val rendezvous: Boolean = true,
-    val iroh: Boolean = true,
+    val iroh: Boolean = false,
     val relay: Boolean = true,
 )
 
@@ -261,7 +261,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         autoWifi = prefs.getBoolean(KEY_AUTO_WIFI, false),
         wifiDirect = prefs.getBoolean(KEY_USE_WIFI_DIRECT, true),
         rendezvous = prefs.getBoolean(KEY_USE_RENDEZVOUS, true),
-        iroh = prefs.getBoolean(KEY_USE_IROH, true),
+        iroh = prefs.getBoolean(KEY_USE_IROH, false),
         relay = prefs.getBoolean(KEY_USE_RELAY, true),
     )
 
@@ -512,8 +512,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         startTransportMonitor()
         nat.start(transport.port)
         log("engine: identity ${identity.contactId}, tcp ${transport.port}")
-        scope.launch {
-            if (iroh.awaitReady(30_000)) connections.broadcastEndpointInfo()
+        if (options.iroh) {
+            scope.launch {
+                if (iroh.awaitReady(30_000)) connections.broadcastEndpointInfo()
+            }
         }
         refresh()
     }
@@ -647,6 +649,19 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /** This device's current Wi-Fi IPv4 address, if connected. */
     fun localAddress(): String = localIpv4() ?: "Not on Wi-Fi"
+
+    /**
+     * This device's Bluetooth address. Android 12+ hides it from apps, so the
+     * adapter reports a placeholder and the row says so instead.
+     */
+    fun localBluetoothMac(): String {
+        val adapter = runCatching {
+            (appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)
+                ?.adapter?.address
+        }.getOrNull()?.trim()
+        return adapter?.takeIf { it.isNotEmpty() && it != "02:00:00:00:00:00" }
+            ?: "Hidden by Android"
+    }
 
     /** Non-loopback IPv4 addresses this phone can be reached on locally. */
     fun localAddresses(): List<String> = runCatching {
@@ -1305,6 +1320,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * the user is expected to flip it from Quick Settings.
      */
     fun setConnectionOptions(next: ConnectionOptions) {
+        val previous = options
         options = next
         prefs.edit()
             .putBoolean(KEY_USE_BLUETOOTH, next.bluetooth)
@@ -1344,6 +1360,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (!allowed) runCatching { link.close("disabled in connection settings") }
         }
         iroh.syncCustomRelays(next.relay, relayStore.servers())
+        if (next.iroh != previous.iroh) {
+            connections.setIrohEnabled(next.iroh)
+            if (next.iroh) {
+                scope.launch {
+                    if (iroh.awaitReady(30_000)) connections.broadcastEndpointInfo()
+                }
+            }
+        }
         connections.broadcastEndpointInfo()
         log(
             "settings: bluetooth=${next.bluetooth} wifi=${next.wifi} " +
