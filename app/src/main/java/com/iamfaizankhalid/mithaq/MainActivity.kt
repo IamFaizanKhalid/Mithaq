@@ -1385,7 +1385,7 @@ private fun ContactGroupRow(
                                         ),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    DeviceIcon(device.deviceKind, size = 28)
+                                    DeviceIcon(device.deviceKind, size = 20)
                                     Spacer(Modifier.width(10.dp))
                                     Column(Modifier.weight(1f)) {
                                         Text(
@@ -1519,22 +1519,12 @@ private fun CropAvatarDialog(
 
 @Composable
 private fun DeviceIcon(kind: DeviceKind, size: Int = 44) {
-    val container = MaterialTheme.colorScheme.primaryContainer
-    val tint = MaterialTheme.colorScheme.onPrimaryContainer
-    Box(
-        Modifier
-            .size(size.dp)
-            .clip(CircleShape)
-            .background(container),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            painter = painterResource(kind.iconRes()),
-            contentDescription = kind.label,
-            tint = tint,
-            modifier = Modifier.size((size * 0.52f).dp),
-        )
-    }
+    Icon(
+        painter = painterResource(kind.iconRes()),
+        contentDescription = kind.label,
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.size(size.dp),
+    )
 }
 
 private fun DeviceKind.iconRes(): Int = when (this) {
@@ -3009,7 +2999,7 @@ private fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth().padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        DeviceIcon(state.deviceKind, size = 56)
+                        DeviceIcon(state.deviceKind, size = 36)
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -4194,7 +4184,7 @@ private fun PersonDialog(
                                             .padding(horizontal = 16.dp, vertical = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        DeviceIcon(device.deviceKind, size = 40)
+                                        DeviceIcon(device.deviceKind, size = 24)
                                         Spacer(Modifier.width(12.dp))
                                         Column(Modifier.weight(1f)) {
                                             Text(
@@ -4500,7 +4490,7 @@ private fun AddDeviceToPersonDialog(
                             .padding(vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        DeviceIcon(device.deviceKind, size = 38)
+                        DeviceIcon(device.deviceKind, size = 24)
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(device.displayName, style = MaterialTheme.typography.bodyLarge)
@@ -4577,17 +4567,19 @@ private fun ContactDialog(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            DeviceIcon(contact.deviceKind, size = 92)
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                contact.displayName,
-                                style = MaterialTheme.typography.headlineSmall,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { editingName = true }
-                                    .padding(horizontal = 10.dp, vertical = 2.dp),
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                DeviceIcon(contact.deviceKind, size = 22)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    contact.displayName,
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { editingName = true }
+                                        .padding(horizontal = 10.dp, vertical = 2.dp),
+                                )
+                            }
                             Spacer(Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(
@@ -5385,7 +5377,7 @@ private fun PeerAddRow(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        DeviceIcon(kind, size = 38)
+        DeviceIcon(kind, size = 26)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(name, style = MaterialTheme.typography.bodyLarge)
