@@ -2255,6 +2255,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val apps = callbacks.keys.sorted()
         val discoveredIds = discovery.known().mapTo(HashSet()) { it.contactId }
         val allDevices = contacts.all()
+        val nearbyBluetoothIds = ble.peers()
+            .mapNotNull { peer ->
+                allDevices.firstOrNull {
+                    BleTransport.tagFor(it.publicKey) == peer.tag
+                }?.contactId
+            }
+            .toSet()
         // Person creation is silent and idempotent, so it is safe to run while
         // building a snapshot. Migrated device fields are cleared once at
         // startup by migratePersons(), never inside refresh().
@@ -2278,7 +2285,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 blocked = contact.blocked,
                 addedAtEpochMs = contact.addedAtEpochMs,
                 lastConnectedAtEpochMs = contact.lastConnectedAtEpochMs,
-                nearby = contact.contactId in discoveredIds,
+                nearby = contact.contactId in discoveredIds ||
+                    contact.contactId in nearbyBluetoothIds,
                 approved = contact.approved,
                 pendingIncoming = contact.pendingIncoming,
                 pendingOutgoing = contact.pendingOutgoing,

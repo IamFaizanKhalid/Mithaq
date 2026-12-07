@@ -2920,7 +2920,7 @@ private fun SettingsScreen(
             SettingsCard {
                 TransportToggle(
                     title = "Bluetooth",
-                    subtitle = "Nearby devices, no shared network",
+                    subtitle = "Nearby devices over Bluetooth",
                     enabled = state.options.bluetooth,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(bluetooth = it)) },
                 )
@@ -4945,16 +4945,24 @@ private fun NearbySection(
         item {
             Text("Nearby", style = MaterialTheme.typography.titleMedium)
             Text(
-                "Devices on the same Wi-Fi appear here automatically.",
+                "Devices close to you appear here automatically over Wi-Fi or Bluetooth.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(8.dp))
+        }
+
+        item {
+            Text(
+                "Wi-Fi",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(Modifier.height(6.dp))
             SettingsCard {
                 Column(Modifier.fillMaxWidth()) {
                     if (nearby.isEmpty()) {
                         Text(
-                            "Looking for devices…",
+                            "Looking for Wi-Fi devices…",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(16.dp),
@@ -4987,13 +4995,17 @@ private fun NearbySection(
         }
 
         item {
-            Text("Bluetooth", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Bluetooth",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
             Text(
                 "Works with Wi-Fi off. No internet or third-party service is used.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             SettingsCard {
                 Column(Modifier.fillMaxWidth()) {
                     when {
