@@ -255,6 +255,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showIroh by remember { mutableStateOf(false) }
+    var showAutomation by remember { mutableStateOf(false) }
     var showBackup by remember { mutableStateOf(false) }
     var showRestore by remember { mutableStateOf(false) }
     var syncPersonId by remember { mutableStateOf<String?>(null) }
@@ -770,6 +771,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 onNotify = ::notify,
                 onOpenDiagnostics = { showDiagnostics = true },
                 onOpenIroh = { showIroh = true },
+                onOpenAutomation = { showAutomation = true },
                 onOpenBackup = {
                     verifyDeviceThen(
                         "Confirm it's you before showing your identity backup",
@@ -968,6 +970,14 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             engine = engine,
             onDismiss = { showIroh = false },
             onNotify = ::notify,
+        )
+    }
+
+    if (showAutomation) {
+        AutomaticSettingsScreen(
+            state = state,
+            engine = engine,
+            onDismiss = { showAutomation = false },
         )
     }
 
@@ -2441,6 +2451,62 @@ private fun QrShareScreen(
 }
 
 @Composable
+private fun AutomaticSettingsScreen(
+    state: EngineSnapshot,
+    engine: MithaqEngine,
+    onDismiss: () -> Unit,
+) {
+    ScreenDialog(onDismiss = onDismiss) {
+        ScreenHeader("Turn on automatically", onDismiss)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                Text(
+                    "Mithaq can switch a radio on only while a connection needs it, then turn it back off.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            item {
+                SettingsCard {
+                    AutomationToggle(
+                        title = "Bluetooth",
+                        subtitle = "When a nearby path needs it",
+                        checked = state.options.autoBluetooth,
+                        enabled = state.options.bluetooth,
+                        onChange = {
+                            engine.setConnectionOptions(
+                                state.options.copy(autoBluetooth = it),
+                            )
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    AutomationToggle(
+                        title = "Wi-Fi",
+                        subtitle = "When a local or direct path needs it",
+                        checked = state.options.autoWifi,
+                        enabled = state.options.wifi,
+                        onChange = {
+                            engine.setConnectionOptions(state.options.copy(autoWifi = it))
+                        },
+                    )
+                }
+            }
+            item {
+                Text(
+                    "Transports still need to be enabled in Settings. Turning this off never changes the main Bluetooth or Wi-Fi switches.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun IrohSettingsScreen(
     state: EngineSnapshot,
     engine: MithaqEngine,
@@ -2813,6 +2879,7 @@ private fun SettingsScreen(
     onNotify: (String) -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenIroh: () -> Unit,
+    onOpenAutomation: () -> Unit,
     onOpenBackup: () -> Unit,
     onOpenRestore: () -> Unit,
     onImportPhoneContacts: () -> Unit,
@@ -2925,27 +2992,11 @@ private fun SettingsScreen(
                     onEnabled = { engine.setConnectionOptions(state.options.copy(bluetooth = it)) },
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                AutomationToggle(
-                    title = "Turn on automatically",
-                    subtitle = "When a nearby path needs it",
-                    checked = state.options.autoBluetooth,
-                    enabled = state.options.bluetooth,
-                    onChange = { engine.setConnectionOptions(state.options.copy(autoBluetooth = it)) },
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
                     title = "Wi-Fi",
                     subtitle = "Same network and direct Wi-Fi",
                     enabled = state.options.wifi,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(wifi = it)) },
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                AutomationToggle(
-                    title = "Turn on automatically",
-                    subtitle = "When a local or direct path needs it",
-                    checked = state.options.autoWifi,
-                    enabled = state.options.wifi,
-                    onChange = { engine.setConnectionOptions(state.options.copy(autoWifi = it)) },
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
@@ -2963,6 +3014,23 @@ private fun SettingsScreen(
                     onOpen = onOpenIroh,
                 )
 
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable(onClick = onOpenAutomation)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Turn on automatically", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Bluetooth and Wi-Fi, only when a path needs it",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text("›", style = MaterialTheme.typography.titleLarge)
+                }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
                     modifier = Modifier.fillMaxWidth()
@@ -4887,6 +4955,14 @@ private fun DialogSurface(onDismiss: () -> Unit, content: @Composable () -> Unit
     }
 }
 
+private data class NearbyEntry(
+    val key: String,
+    val name: String,
+    val detail: String,
+    val alreadyAdded: Boolean,
+    val onAdd: () -> Unit,
+)
+
 @Composable
 private fun NearbySection(
     state: EngineSnapshot,
@@ -4900,6 +4976,53 @@ private fun NearbySection(
 ) {
     val scope = rememberCoroutineScope()
     val nearby = state.discovered
+    val lanIds = nearby.mapTo(mutableSetOf()) { it.contactId }
+    val entries = buildList {
+        nearby.forEach { peer ->
+            val existing = state.contacts.firstOrNull { it.contactId == peer.contactId }
+            add(
+                NearbyEntry(
+                    key = "lan:${peer.contactId}",
+                    name = peer.displayName,
+                    detail = "LAN - ${peer.endpoint.host}",
+                    alreadyAdded = existing != null,
+                    onAdd = {
+                        when (engine.addNearby(peer.contactId)) {
+                            "ADDED" -> onAdded(peer.contactId, peer.displayName)
+                            "EXISTS" -> onNotify("${peer.displayName} is already a contact")
+                            else -> onNotify("Could not add this device")
+                        }
+                    },
+                ),
+            )
+        }
+        state.bluetoothPeers.forEach { peer ->
+            if (peer.knownContactId != null && peer.knownContactId in lanIds) {
+                return@forEach
+            }
+            val known = state.contacts.firstOrNull { it.contactId == peer.knownContactId }
+            add(
+                NearbyEntry(
+                    key = "bt:${peer.mac}",
+                    name = peer.displayName,
+                    detail = "Bluetooth - ${peer.mac}",
+                    alreadyAdded = known != null,
+                    onAdd = {
+                        scope.launch {
+                            onNotify(engine.addBluetoothPeer(peer.tag))
+                        }
+                    },
+                ),
+            )
+        }
+    }
+    val bluetoothHint = when {
+        !state.bluetoothSupported -> "Bluetooth discovery needs Android 10 or newer."
+        !state.bluetoothEnabled -> "Turn on Bluetooth to find devices without Wi-Fi."
+        !state.bluetoothReady -> "Allow nearby-device access to use Bluetooth."
+        else -> null
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -4949,95 +5072,39 @@ private fun NearbySection(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        }
-
-        item {
-            Text(
-                "Wi-Fi",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-            )
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
             SettingsCard {
                 Column(Modifier.fillMaxWidth()) {
-                    if (nearby.isEmpty()) {
+                    if (entries.isEmpty()) {
                         Text(
-                            "Looking for Wi-Fi devices…",
+                            "Looking for nearby devices…",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(16.dp),
                         )
                     } else {
-                        nearby.forEachIndexed { index, peer ->
+                        entries.forEachIndexed { index, entry ->
                             if (index > 0) {
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             }
-                            val existing = state.contacts.firstOrNull {
-                                it.contactId == peer.contactId
-                            }
                             PeerAddRow(
-                                name = peer.displayName,
-                                alreadyAdded = existing != null,
-                                onAdd = {
-                                    when (engine.addNearby(peer.contactId)) {
-                                        "ADDED" -> onAdded(peer.contactId, peer.displayName)
-                                        "EXISTS" -> onNotify(
-                                            "${peer.displayName} is already a contact",
-                                        )
-                                        else -> onNotify("Could not add this device")
-                                    }
-                                },
+                                name = entry.name,
+                                detail = entry.detail,
+                                alreadyAdded = entry.alreadyAdded,
+                                onAdd = entry.onAdd,
                             )
                         }
                     }
-                }
-            }
-        }
-
-        item {
-            Text(
-                "Bluetooth",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
-            )
-            Text(
-                "Works with Wi-Fi off. No internet or third-party service is used.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(6.dp))
-            SettingsCard {
-                Column(Modifier.fillMaxWidth()) {
-                    when {
-                        !state.bluetoothSupported -> BluetoothHint(
-                            "Bluetooth discovery needs Android 10 or newer.",
-                        )
-                        !state.bluetoothEnabled -> BluetoothHint(
-                            "Turn on Bluetooth to find devices without Wi-Fi.",
-                        )
-                        !state.bluetoothReady -> BluetoothHint(
-                            "Allow nearby-device access in system settings to use Bluetooth.",
-                        )
-                        state.bluetoothPeers.isEmpty() -> BluetoothHint(
-                            "Looking for Bluetooth devices…",
-                        )
-                        else -> state.bluetoothPeers.forEachIndexed { index, peer ->
-                            if (index > 0) {
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            }
-                            val known = state.contacts.firstOrNull {
-                                it.contactId == peer.knownContactId
-                            }
-                            PeerAddRow(
-                                name = peer.displayName,
-                                alreadyAdded = known != null,
-                                onAdd = {
-                                    scope.launch {
-                                        onNotify(engine.addBluetoothPeer(peer.tag))
-                                    }
-                                },
-                            )
+                    if (bluetoothHint != null) {
+                        if (entries.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         }
+                        Text(
+                            bluetoothHint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
                     }
                 }
             }
@@ -5074,7 +5141,12 @@ private fun AddMethodRow(title: String, subtitle: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun PeerAddRow(name: String, alreadyAdded: Boolean, onAdd: () -> Unit) {
+private fun PeerAddRow(
+    name: String,
+    detail: String,
+    alreadyAdded: Boolean,
+    onAdd: () -> Unit,
+) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -5083,6 +5155,11 @@ private fun PeerAddRow(name: String, alreadyAdded: Boolean, onAdd: () -> Unit) {
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(name, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             if (alreadyAdded) {
                 Text(
                     "Already a contact",
