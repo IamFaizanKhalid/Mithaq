@@ -170,9 +170,12 @@ class MainActivity : ComponentActivity() {
         } else {
             Tab.CONTACTS
         }
+        AppLock.refresh(applicationContext)
         setContent {
             MithaqTheme {
-                MithaqApp(engine, initialTab)
+                AppLockGate(this@MainActivity) {
+                    MithaqApp(engine, initialTab)
+                }
             }
         }
     }
@@ -2495,6 +2498,8 @@ private fun BluetoothSettingsScreen(
                             engine.setConnectionOptions(state.options.copy(bluetooth = it))
                         },
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    InfoRow("MAC address", engine.localBluetoothMac())
                 }
             }
             item {
@@ -2557,6 +2562,8 @@ private fun WifiSettingsScreen(
                             engine.setConnectionOptions(state.options.copy(wifiDirect = it))
                         },
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    InfoRow("IP address", engine.localAddress())
                 }
             }
             item {
@@ -2615,19 +2622,24 @@ private fun IrohSettingsScreen(
                         enabled = state.options.iroh,
                         onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+            item {
+                SectionLabel("Rendezvous")
+                SettingsCard {
                     TransportToggle(
                         title = "Rendezvous",
                         subtitle = "Exchange one-time pairing codes",
                         enabled = state.options.rendezvous,
                         onEnabled = { engine.setConnectionOptions(state.options.copy(rendezvous = it)) },
                     )
-                }
-            }
-            item {
-                SectionLabel("Discovery server")
-                SettingsCard {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text(
+                            "Discovery server",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Spacer(Modifier.height(4.dp))
                         Text(
                             "Used only to exchange one-time pairing codes. Messages never pass through this server.",
                             style = MaterialTheme.typography.bodySmall,
@@ -2964,9 +2976,10 @@ private fun SettingsScreen(
     onOpenRestore: () -> Unit,
     onImportPhoneContacts: () -> Unit,
 ) {
-    var ip by remember { mutableStateOf(engine.localAddress()) }
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+    val pinSet = AppLock.pinSet
+    var showAppLock by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
     var overlaysAllowed by remember { mutableStateOf(AndroidSettings.canDrawOverlays(context)) }
     DisposableEffect(lifecycleOwner) {
@@ -2977,13 +2990,6 @@ private fun SettingsScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    LaunchedEffect(Unit) {
-        while (true) {
-            ip = engine.localAddress()
-            delay(3_000)
-        }
     }
 
     LazyColumn(
@@ -3050,10 +3056,6 @@ private fun SettingsScreen(
         item {
             SectionLabel("Connection")
             SettingsCard {
-                InfoRow("IP address", ip)
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                InfoRow("Status", if (state.sessions.isEmpty()) "Ready" else "Connected")
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -3108,6 +3110,21 @@ private fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+            }
+        }
+
+        item {
+            SectionLabel("Security")
+            SettingsCard {
+                SettingsLinkRow(
+                    title = "App lock",
+                    subtitle = if (pinSet) {
+                        "On · PIN required when Mithaq opens"
+                    } else {
+                        "Off · require a PIN to open Mithaq"
+                    },
+                    onClick = { showAppLock = true },
+                )
             }
         }
 
@@ -3177,6 +3194,204 @@ private fun SettingsScreen(
                 )
             }
         }
+    }
+
+    if (showAppLock) {
+        AppLockSettingsScreen(onDismiss = { showAppLock = false })
+    }
+}
+
+@Composable
+private fun AppLockSettingsScreen(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val activity = context as? ComponentActivity
+    val pinSet = AppLock.pinSet
+    var biometricEnabled by remember { mutableStateOf(AppLock.isBiometricEnabled(context)) }
+    val biometricsReady = remember { AppLock.biometricsReady(context) }
+    var setup by remember { mutableStateOf(false) }
+    var warning by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    // Fingerprints changed in system settings invalidate the key; reflect the
+    // auto-disable as soon as the app comes back.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                AppLock.reconcile(context)
+                biometricEnabled = AppLock.isBiometricEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    ScreenDialog(onDismiss = onDismiss) {
+        ScreenHeader("App lock", onDismiss)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                SectionLabel("PIN")
+                SettingsCard {
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text(
+                            if (pinSet) {
+                                "Mithaq asks for your 6-digit PIN every time it comes back to the foreground."
+                            } else {
+                                "Require a 6-digit PIN whenever Mithaq comes back to the foreground."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { setup = true }) {
+                                Text(if (pinSet) "Change PIN" else "Set PIN")
+                            }
+                            if (pinSet) {
+                                TextButton(
+                                    onClick = {
+                                        AppLock.clearAll(context)
+                                        biometricEnabled = false
+                                        error = null
+                                    },
+                                ) {
+                                    Text("Turn off PIN")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (pinSet) {
+                item {
+                    SectionLabel("Fingerprint")
+                    SettingsCard {
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Unlock with fingerprint",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                )
+                                Text(
+                                    if (biometricsReady) {
+                                        "Any fingerprint registered on this phone can open Mithaq."
+                                    } else {
+                                        "Add a fingerprint in system settings first."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = biometricEnabled,
+                                onCheckedChange = { wanted ->
+                                    error = null
+                                    if (!wanted) {
+                                        AppLock.disableBiometric(context)
+                                        biometricEnabled = false
+                                    } else if (!AppLock.biometricsReady(context)) {
+                                        error = "Add a fingerprint in system settings first."
+                                    } else {
+                                        warning = true
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            item {
+                Text(
+                    "The PIN is kept as a salted hash on this phone. Nothing leaves the device.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            error?.let {
+                item {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        }
+    }
+
+    if (setup) {
+        PinSetupDialog(
+            requireCurrent = pinSet,
+            onDismiss = { setup = false },
+            onDone = { pin ->
+                if (AppLock.setPin(context, pin)) {
+                    setup = false
+                    error = null
+                } else {
+                    error = "That PIN could not be saved."
+                }
+            },
+        )
+    }
+
+    if (warning) {
+        AlertDialog(
+            onDismissRequest = { warning = false },
+            title = { Text("Use fingerprint?") },
+            text = {
+                Text(
+                    "Any fingerprint registered on this phone can unlock Mithaq. " +
+                        "If the fingerprints on the phone change, fingerprint unlock " +
+                        "is turned off automatically and the PIN is required.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        warning = false
+                        if (activity == null) {
+                            error = "Fingerprint unlock is unavailable."
+                            return@TextButton
+                        }
+                        if (!AppLock.prepareBiometric(context)) {
+                            error = "Could not set up fingerprint unlock."
+                            return@TextButton
+                        }
+                        // Enable before the prompt so it can use the key; a
+                        // failure or cancel turns the option back off.
+                        AppLock.setBiometricEnabled(context, true)
+                        AppLock.authenticate(
+                            activity = activity,
+                            onSuccess = {
+                                biometricEnabled = true
+                                error = null
+                            },
+                            onFailure = {
+                                AppLock.disableBiometric(context)
+                                biometricEnabled = false
+                                error = it
+                            },
+                            onCancel = {
+                                AppLock.disableBiometric(context)
+                                biometricEnabled = false
+                            },
+                        )
+                    },
+                ) {
+                    Text("Continue")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { warning = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 
