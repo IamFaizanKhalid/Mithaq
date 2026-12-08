@@ -91,6 +91,7 @@ class ConnectionManager(
     private val requestRetryJobs = ConcurrentHashMap<String, Job>()
     private val reachabilityJobs = ConcurrentHashMap<String, Job>()
     private val lastReachabilityFailureAt = ConcurrentHashMap<String, Long>()
+    private val reachabilityFailureCounts = ConcurrentHashMap<String, Int>()
     private val reachabilityLock = Any()
     private val maintenanceSignals = ConcurrentHashMap<String, Channel<Unit>>()
     @Volatile
@@ -160,6 +161,7 @@ class ConnectionManager(
             reachabilityJobs.clear()
         }
         lastReachabilityFailureAt.clear()
+        reachabilityFailureCounts.clear()
         discovery.stop()
         transport.stop()
         ble.stop()
@@ -207,16 +209,14 @@ class ConnectionManager(
         // until the cooldown after the previous failure has elapsed.
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                runCatching { ensureConnection(contactId, allowUnapproved = true) }
+                runCatching {
+                    ensureConnection(contactId, allowUnapproved = true, force = force)
+                }
                     .onFailure {
-                        lastReachabilityFailureAt[contactId] = System.currentTimeMillis()
                         setReachability(contactId, Reachability.UNREACHABLE)
                         host.onLog("reachability: $contactId failed: ${it.message}")
                     }
-                    .onSuccess {
-                        lastReachabilityFailureAt.remove(contactId)
-                        setReachability(contactId, Reachability.REACHABLE)
-                    }
+                    .onSuccess { setReachability(contactId, Reachability.REACHABLE) }
             } finally {
                 val self = coroutineContext[Job]
                 synchronized(reachabilityLock) {
@@ -233,9 +233,13 @@ class ConnectionManager(
                 job.cancel()
                 return
             }
-            val failedAt = lastReachabilityFailureAt[contactId]
-            cooling = !force && failedAt != null &&
-                System.currentTimeMillis() - failedAt < REACHABILITY_RETRY_COOLDOWN_MS
+            if (force) {
+                // An explicit request (user tap, new network) earns a fresh
+                // attempt even if the backoff had grown.
+                lastReachabilityFailureAt.remove(contactId)
+                reachabilityFailureCounts.remove(contactId)
+            }
+            cooling = !force && inReachabilityCooldown(contactId)
             if (cooling) {
                 job.cancel()
             } else {
@@ -256,6 +260,30 @@ class ConnectionManager(
             setReachability(contactId, Reachability.CONNECTING)
             job.start()
         }
+    }
+
+    private fun reachabilityCooldownMs(contactId: String): Long {
+        val failures = reachabilityFailureCounts[contactId] ?: 0
+        var cooldown = REACHABILITY_RETRY_COOLDOWN_MS
+        repeat((failures - 1).coerceIn(0, 6)) {
+            cooldown = (cooldown * 2).coerceAtMost(REACHABILITY_MAX_COOLDOWN_MS)
+        }
+        return cooldown
+    }
+
+    private fun inReachabilityCooldown(contactId: String): Boolean {
+        val failedAt = lastReachabilityFailureAt[contactId] ?: return false
+        return System.currentTimeMillis() - failedAt < reachabilityCooldownMs(contactId)
+    }
+
+    private fun noteReachabilityFailure(contactId: String) {
+        lastReachabilityFailureAt[contactId] = System.currentTimeMillis()
+        reachabilityFailureCounts.merge(contactId, 1) { old, new -> old + new }
+    }
+
+    private fun noteReachabilitySuccess(contactId: String) {
+        lastReachabilityFailureAt.remove(contactId)
+        reachabilityFailureCounts.remove(contactId)
     }
 
     /**
@@ -294,7 +322,7 @@ class ConnectionManager(
                     } else {
                         setReachability(contactId, Reachability.CONNECTING)
                         val connected = runCatching {
-                            ensureConnection(contactId, allowUnapproved = true)
+                            ensureConnection(contactId, allowUnapproved = true, force = true)
                         }.isSuccess
                         if (connected) {
                             setReachability(contactId, Reachability.REACHABLE)
@@ -323,6 +351,7 @@ class ConnectionManager(
         contactId: String,
         allowUnapproved: Boolean = false,
         ignoreBlocked: Boolean = false,
+        force: Boolean = false,
     ): PeerConnection {
         val contact = contacts.get(contactId)
             ?: throw IOException("unknown contact")
@@ -331,6 +360,12 @@ class ConnectionManager(
             throw IOException("contact has not approved the connection")
         }
         sessions[contactId]?.takeIf { it.isAlive() }?.let { return it }
+        val alreadyTrying = synchronized(sessionsLock) { connecting[contactId] }
+        if (alreadyTrying == null && !force && inReachabilityCooldown(contactId)) {
+            // Fail fast instead of starting another dial. Apps may retry as
+            // often as they like; Mithaq owns the pace.
+            throw IOException("contact is not reachable right now")
+        }
         val deferred = synchronized(sessionsLock) {
             connecting[contactId] ?: scope.async { connect(contact) }.also {
                 connecting[contactId] = it
@@ -392,6 +427,7 @@ class ConnectionManager(
     }
 
     private suspend fun connect(contact: Contact): PeerConnection {
+        host.onLog("connect: begin ${contact.displayName}")
         setReachability(contact.contactId, Reachability.CONNECTING)
         val known = LinkedHashMap<String, Endpoint>()
         contact.lastEndpoint?.let { known[it.label()] = it }
@@ -462,24 +498,45 @@ class ConnectionManager(
                 winner = runCatching { dialWifiDirect(contact) }.getOrNull()
             }
             if (winner != null) {
+                noteReachabilitySuccess(contact.contactId)
                 setReachability(contact.contactId, Reachability.REACHABLE)
                 return winner
             }
         } finally {
             all.forEach { it.cancel() }
         }
+        noteReachabilityFailure(contact.contactId)
         setReachability(contact.contactId, Reachability.UNREACHABLE)
         throw IOException("no reachable endpoint for ${contact.contactId}")
     }
 
     private suspend fun awaitFirst(attempts: List<Deferred<PeerConnection?>>): PeerConnection? {
-        while (true) {
-            val active = attempts.filter { it.isActive }
-            if (active.isEmpty()) return null
-            val value = select<PeerConnection?> {
-                active.forEach { attempt -> attempt.onAwait { it } }
+        // A failed branch (for example iroh with no relay) must not abort the
+        // others or escape as an exception: turn each result into a value so
+        // the first real connection still wins and a total failure falls
+        // through to the honest "unreachable" state below.
+        val safe = attempts.map { attempt ->
+            scope.async {
+                try {
+                    attempt.await()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    null
+                }
             }
-            if (value != null) return value
+        }
+        try {
+            while (true) {
+                val active = safe.filter { it.isActive }
+                if (active.isEmpty()) return null
+                val value = select<PeerConnection?> {
+                    active.forEach { attempt -> attempt.onAwait { it } }
+                }
+                if (value != null) return value
+            }
+        } finally {
+            safe.forEach { it.cancel() }
         }
     }
 
@@ -1776,7 +1833,7 @@ class ConnectionManager(
                 return@launch
             }
             if (approved) {
-                runCatching { ensureConnection(contactId) }
+                runCatching { ensureConnection(contactId, force = true) }
                     .onSuccess { it.sendContactResponse(true, pending = false, attempt = attempt) }
                     .onFailure {
                         host.onLog("contact: approval stored; $contactId is offline: ${it.message}")
@@ -1784,7 +1841,12 @@ class ConnectionManager(
             } else {
                 // Tell the requester even though the contact may be blocked.
                 runCatching {
-                    ensureConnection(contactId, allowUnapproved = true, ignoreBlocked = true)
+                    ensureConnection(
+                        contactId,
+                        allowUnapproved = true,
+                        ignoreBlocked = true,
+                        force = true,
+                    )
                 }.onSuccess {
                     it.sendContactResponse(false, pending = false, attempt = attempt)
                     scheduleClose(it, "request denied")
@@ -1881,7 +1943,9 @@ class ConnectionManager(
                     val contact = contacts.get(contactId) ?: return@launch
                     if (!contact.approved || contact.blocked) return@launch
                     if (sessions[contactId]?.isAlive() == true) return@launch
-                    val connected = runCatching { ensureConnection(contactId) }.isSuccess
+                    val connected = runCatching {
+                        ensureConnection(contactId, force = true)
+                    }.isSuccess
                     if (connected) return@launch
                     delay(waitMs)
                     waitMs = (waitMs * 2).coerceAtMost(30_000L)
@@ -1948,6 +2012,7 @@ class ConnectionManager(
         // two iroh dials) before another may start. Apps may poll as fast as
         // they like; this is the floor Mithaq enforces itself.
         private const val REACHABILITY_RETRY_COOLDOWN_MS = 30_000L
+        private const val REACHABILITY_MAX_COOLDOWN_MS = 5 * 60_000L
         private const val IROH_DIAL_ATTEMPTS = 2
         private const val IROH_DIAL_BACKOFF_MS = 1_500L
         private const val LOCAL_PREFERENCE_MS = 1_500L

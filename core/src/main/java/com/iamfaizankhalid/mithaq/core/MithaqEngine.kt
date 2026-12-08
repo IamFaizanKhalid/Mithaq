@@ -1049,7 +1049,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         contacts.setIroh(ticket.contactId, raw)
         log("pairing: claimed code for ${contact.displayName}")
         runCatching {
-            connections.ensureConnection(ticket.contactId, allowUnapproved = true)
+            connections.ensureConnection(
+                ticket.contactId,
+                allowUnapproved = true,
+                force = true,
+            )
         }.onFailure { log("pairing: connect failed: ${it.message}") }
         contact
     }.onFailure { log("pairing: ${it.message}") }
@@ -1621,8 +1625,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
-    fun requestReachability(contactId: String) {
-        connections.requestReachability(contactId)
+    fun requestReachability(contactId: String, force: Boolean = false) {
+        connections.requestReachability(contactId, force)
     }
 
     /**
@@ -1634,7 +1638,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val contact = contacts.get(contactId) ?: return
         if (contact.blocked) return
         if (contact.approved) {
-            connections.requestReachability(contactId)
+            connections.requestReachability(contactId, force = true)
             return
         }
         log("contact: queued a new request for ${contact.displayName}")
@@ -2267,7 +2271,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     val deadline = System.currentTimeMillis() + REBIND_TIMEOUT_MS
                     while (System.currentTimeMillis() < deadline) {
                         val connection = connections.find(contactId)
-                            ?: runCatching { connections.ensureConnection(contactId) }.getOrNull()
+                            ?: runCatching {
+                                connections.ensureConnection(contactId, force = true)
+                            }.getOrNull()
                         if (connection != null && connection.isAlive()) {
                             val unbound = streams.values.filter {
                                 it.contactId == contactId && !it.incoming && it.connection == null

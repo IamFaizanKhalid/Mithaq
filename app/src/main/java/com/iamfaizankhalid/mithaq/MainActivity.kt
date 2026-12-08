@@ -20,6 +20,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -34,11 +35,9 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -55,9 +54,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
@@ -100,6 +101,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -1358,6 +1360,11 @@ private fun ContactGroupRow(
     onOpenDevice: (String) -> Unit,
     onToggle: () -> Unit,
 ) {
+    val chevronTurn by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(220),
+        label = "contact-chevron",
+    )
     Card(
         onClick = onToggle,
         modifier = Modifier.fillMaxWidth(),
@@ -1373,7 +1380,7 @@ private fun ContactGroupRow(
         Column(Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier.fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(start = 16.dp, end = 10.dp, top = 13.dp, bottom = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(Modifier.noRippleClickable { onOpenPerson(group.groupId) }) {
@@ -1393,7 +1400,7 @@ private fun ContactGroupRow(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             Modifier
-                                .size(8.dp)
+                                .size(7.dp)
                                 .background(contactGroupStatusColor(group), CircleShape),
                         )
                         Spacer(Modifier.width(6.dp))
@@ -1404,14 +1411,26 @@ private fun ContactGroupRow(
                         )
                     }
                 }
-                Text(
-                    if (expanded) "⌃" else "⌄",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                Box(
                     modifier = Modifier
-                        .clickable(onClick = onToggle)
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                )
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (expanded) {
+                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.12f)
+                            } else {
+                                Color.Transparent
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Filled.KeyboardArrowDown,
+                        contentDescription = if (expanded) "Collapse" else "Expand",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp).rotate(chevronTurn),
+                    )
+                }
             }
             AnimatedVisibility(
                 visible = expanded,
@@ -1420,55 +1439,73 @@ private fun ContactGroupRow(
             ) {
                 Column {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Row(
-                        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-                    ) {
-                        Box(
-                            Modifier
-                                .padding(start = 39.dp)
-                                .fillMaxHeight()
-                                .width(1.dp)
-                                .background(MaterialTheme.colorScheme.outlineVariant),
-                        )
-                        Column(Modifier.weight(1f)) {
-                            group.devices.forEach { device ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth()
-                                        .clickable { onOpenDevice(device.contactId) }
-                                        .padding(
-                                            start = 20.dp,
-                                            end = 16.dp,
-                                            top = 9.dp,
-                                            bottom = 9.dp,
-                                        ),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    DeviceIcon(device.deviceKind, size = 20)
-                                    Spacer(Modifier.width(10.dp))
-                                    Column(Modifier.weight(1f)) {
-                                        Text(
-                                            device.displayName,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                        Text(
-                                            contactStatus(device),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    Text(
-                                        "›",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
+                    group.devices.forEachIndexed { index, device ->
+                        if (index > 0) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                            )
                         }
+                        DeviceRow(
+                            device = device,
+                            onClick = { onOpenDevice(device.contactId) },
+                        )
                     }
+                    Spacer(Modifier.height(4.dp))
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DeviceRow(device: ContactView, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(start = 18.dp, end = 14.dp, top = 11.dp, bottom = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            contentAlignment = Alignment.Center,
+        ) {
+            DeviceIcon(device.deviceKind, size = 19)
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                device.displayName,
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .size(7.dp)
+                        .background(contactStatusColor(device), CircleShape),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    contactStatus(device),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Icon(
+            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.outline,
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 
@@ -4969,7 +5006,12 @@ private fun ContactDialog(
                                 } else if (contact.paths.isEmpty()) {
                                     Spacer(Modifier.height(14.dp))
                                     Button(
-                                        onClick = { engine.requestReachability(contact.contactId) },
+                                        onClick = {
+                                            engine.requestReachability(
+                                                contact.contactId,
+                                                force = true,
+                                            )
+                                        },
                                     ) { Text("Connect") }
                                 }
                             }
