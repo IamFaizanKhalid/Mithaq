@@ -20,7 +20,12 @@ import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
+import com.iamfaizankhalid.mithaq.core.net.NatConfidence
+import com.iamfaizankhalid.mithaq.core.net.NatDiagnostics
+import com.iamfaizankhalid.mithaq.core.net.NatDiagnosticsService
 import com.iamfaizankhalid.mithaq.core.net.NatTraversal
+import com.iamfaizankhalid.mithaq.core.net.StunServer
+import com.iamfaizankhalid.mithaq.core.net.StunStore
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
 import com.iamfaizankhalid.mithaq.core.session.PeerConnection
 import com.iamfaizankhalid.mithaq.core.session.PeerConnectionHost
@@ -163,6 +168,8 @@ data class ConnectionOptions(
     val rendezvous: Boolean = true,
     val iroh: Boolean = false,
     val relay: Boolean = true,
+    /** STUN is off by default and only ever runs from an explicit user test. */
+    val stun: Boolean = false,
 )
 
 /** One physical route to a contact, for the contact details list. */
@@ -232,6 +239,8 @@ data class EngineSnapshot(
     val appConnections: List<AppConnectionView> = emptyList(),
     val photoSync: PhotoSyncMode = PhotoSyncMode.OFF,
     val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
+    /** Last explicit NAT/STUN diagnostic snapshot, if a test was run. */
+    val nat: NatDiagnostics? = null,
 )
 
 /**
@@ -264,6 +273,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         rendezvous = prefs.getBoolean(KEY_USE_RENDEZVOUS, true),
         iroh = prefs.getBoolean(KEY_USE_IROH, false),
         relay = prefs.getBoolean(KEY_USE_RELAY, true),
+        stun = prefs.getBoolean(KEY_USE_STUN, false),
     )
 
     @Volatile
@@ -285,6 +295,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         ::log,
     )
     private val nat = NatTraversal(appContext, ::log)
+    private val stunStore = StunStore(appContext)
+    private val natDiagnostics = NatDiagnosticsService()
+    private val natRun = AtomicInteger(0)
+    @Volatile
+    private var lastNat: NatDiagnostics? = null
     private val iroh = IrohTransport(appContext, scope, ::log)
     private val relayStore = RelayStore(appContext)
     private val servers = ServerStore(appContext)
@@ -524,6 +539,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun stop() {
         stopTransportMonitor()
+        discardNatResult()
         nat.stop()
         connections.stop()
         started = false
@@ -794,6 +810,84 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             ?.trimEnd('/')
             ?.trimEnd('.')
     }
+
+    // ---- STUN and NAT diagnostics ----------------------------------------------
+
+    fun stunServers(): List<StunServer> = stunStore.servers()
+
+    fun selectedStunServer(): StunServer = stunStore.selected()
+
+    fun selectStunServer(server: StunServer) {
+        stunStore.select(server)
+        discardNatResult()
+        log("stun: selected ${server.label()}")
+        refresh()
+    }
+
+    fun addStunServer(value: String): Boolean {
+        val parsed = StunServer.parse(value) ?: return false
+        val added = stunStore.add(parsed)
+        if (added) {
+            discardNatResult()
+            log("stun: saved ${parsed.label()}")
+            refresh()
+        }
+        return added
+    }
+
+    fun removeStunServer(server: StunServer): Boolean {
+        val removed = stunStore.remove(server)
+        if (removed) {
+            discardNatResult()
+            log("stun: removed ${server.label()}")
+            refresh()
+        }
+        return removed
+    }
+
+    /** Invalidates an in-flight test and any result it may still produce. */
+    private fun discardNatResult() {
+        natRun.incrementAndGet()
+        natDiagnostics.cancel()
+        lastNat = null
+    }
+
+    /**
+     * Runs an explicit STUN/NAT test. It never runs on startup and never runs
+     * while STUN is disabled; the settings toggle is the only switch.
+     *
+     * iroh is not replaced here: its endpoint already owns direct-address
+     * discovery and NAT traversal for real connections. We only read the
+     * addresses it currently advertises so the diagnostic can label their
+     * source. No Iroh setting, relay or discovery service is changed.
+     */
+    suspend fun runNatDiagnostics(): NatDiagnostics {
+        val token = natRun.incrementAndGet()
+        val local = localAddresses()
+        val direct = if (options.iroh) iroh.directAddresses() else emptyList()
+        val relay = if (options.iroh) iroh.relayUrl() else null
+        val upnp = nat.externalEndpoint()?.label()
+        val result = natDiagnostics.run(
+            enabled = options.stun,
+            servers = stunStore.servers(),
+            selected = stunStore.selected(),
+            localAddresses = local,
+            irohDirect = direct,
+            irohRelay = relay,
+            upnp = upnp,
+        )
+        // A settings change or a newer test supersedes this result.
+        if (token != natRun.get()) return result
+        lastNat = result
+        log(
+            "stun: public mapping ${if (result.publicAddress != null) "found" else "unavailable"}, " +
+                "nat=${result.nat} (${result.natConfidence.label})",
+        )
+        refresh()
+        return result
+    }
+
+    fun lastNatDiagnostics(): NatDiagnostics? = lastNat
 
     fun setDisplayName(value: String) {
         profile.displayName = value
@@ -1215,6 +1309,92 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (globalIpv6 != null) DiagStatus.PASS else DiagStatus.SKIP,
             globalIpv6 ?: "No global IPv6 address; direct paths rely on IPv4",
         )
+        val lastNat = lastNat
+        add(
+            "NAT",
+            "STUN",
+            if (options.stun) DiagStatus.PASS else DiagStatus.SKIP,
+            if (options.stun) {
+                "Enabled · ${stunStore.selected().label()}"
+            } else {
+                "Disabled in settings; no STUN request has been sent"
+            },
+        )
+        add(
+            "NAT",
+            "Public address",
+            when {
+                !options.stun -> DiagStatus.SKIP
+                lastNat == null -> DiagStatus.SKIP
+                lastNat.publicAddress != null -> DiagStatus.PASS
+                lastNat.error != null -> DiagStatus.FAIL
+                else -> DiagStatus.WARN
+            },
+            when {
+                !options.stun -> "Not measured"
+                lastNat == null -> "Run the NAT & STUN test to measure it"
+                lastNat.publicAddress != null ->
+                    "${lastNat.publicAddress}:${lastNat.publicPort}"
+                lastNat.error != null -> lastNat.error
+                else -> "No public mapping was observed"
+            },
+        )
+        add(
+            "NAT",
+            "NAT / CGNAT",
+            when {
+                !options.stun || lastNat == null -> DiagStatus.SKIP
+                lastNat.natConfidence == NatConfidence.CONFIRMED -> DiagStatus.PASS
+                lastNat.natConfidence == NatConfidence.ESTIMATED -> DiagStatus.WARN
+                else -> DiagStatus.SKIP
+            },
+            when {
+                !options.stun -> "Not tested"
+                lastNat == null -> "Not tested"
+                else -> "${lastNat.nat} · ${lastNat.natConfidence.label}"
+            },
+        )
+        add(
+            "NAT",
+            "UDP reachability",
+            when {
+                !options.stun || lastNat == null -> DiagStatus.SKIP
+                lastNat.publicAddress != null -> DiagStatus.PASS
+                lastNat.error != null -> DiagStatus.FAIL
+                else -> DiagStatus.WARN
+            },
+            when {
+                !options.stun -> "Not tested"
+                lastNat == null -> "Not tested"
+                else -> lastNat.udp
+            },
+        )
+        add(
+            "NAT",
+            "Mapping / filtering / hairpin",
+            if (!options.stun || lastNat == null) DiagStatus.SKIP else DiagStatus.PASS,
+            when {
+                !options.stun -> "Not tested"
+                lastNat == null -> "Not tested"
+                else -> buildString {
+                    append(lastNat.mappingBehavior)
+                    append(" · ")
+                    append(lastNat.filteringBehavior)
+                    append(" · ")
+                    append(lastNat.hairpinning)
+                }
+            },
+        )
+        add(
+            "NAT",
+            "Sources",
+            DiagStatus.SKIP,
+            if (lastNat == null) {
+                "Local network inspection"
+            } else {
+                lastNat.sources.joinToString(", ")
+            },
+        )
         val btAdapter = runCatching {
             (appContext.getSystemService(Context.BLUETOOTH_SERVICE)
                 as android.bluetooth.BluetoothManager).adapter
@@ -1430,7 +1610,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .putBoolean(KEY_USE_RENDEZVOUS, next.rendezvous)
             .putBoolean(KEY_USE_IROH, next.iroh)
             .putBoolean(KEY_USE_RELAY, next.relay)
+            .putBoolean(KEY_USE_STUN, next.stun)
             .apply()
+        // Switching STUN off must stop any test that is still probing.
+        if (!next.stun) discardNatResult()
         if (next.autoBluetooth && next.bluetooth && !ble.enabled()) {
             runCatching {
                 @Suppress("DEPRECATION")
@@ -1471,7 +1654,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         log(
             "settings: bluetooth=${next.bluetooth} wifi=${next.wifi} " +
                 "wifiDirect=${next.wifiDirect} rendezvous=${next.rendezvous} " +
-                "iroh=${next.iroh} relay=${next.relay}",
+                "iroh=${next.iroh} relay=${next.relay} stun=${next.stun}",
         )
         refresh()
     }
@@ -2607,6 +2790,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             appConnections = appConnectionViews(),
             photoSync = photoSync,
             deviceKind = localDeviceKind,
+            nat = lastNat,
         )
     }
 
@@ -2630,6 +2814,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         appConnections = emptyList(),
         photoSync = photoSync,
         deviceKind = localDeviceKind,
+        nat = lastNat,
     )
 
     companion object {
@@ -2657,6 +2842,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_USE_RENDEZVOUS = "useRendezvous"
         private const val KEY_USE_IROH = "useIroh"
         private const val KEY_USE_RELAY = "useRelay"
+        private const val KEY_USE_STUN = "useStun"
         private val IPV4 = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
         private const val PAIRING_WINDOW_MS = 6 * 60_000L
         private const val KEY_REVOKED_APPS = "revokedApps"

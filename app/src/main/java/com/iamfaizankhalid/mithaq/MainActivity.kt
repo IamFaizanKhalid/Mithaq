@@ -143,6 +143,8 @@ import com.iamfaizankhalid.mithaq.core.DiagStatus
 import com.iamfaizankhalid.mithaq.core.PathView
 import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
+import com.iamfaizankhalid.mithaq.core.net.NatConfidence
+import com.iamfaizankhalid.mithaq.core.net.StunServer
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
@@ -279,6 +281,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var contactNav by remember { mutableStateOf<List<ContactDestination>>(emptyList()) }
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var showNat by remember { mutableStateOf(false) }
     var showIroh by remember { mutableStateOf(false) }
     var showBluetoothSettings by remember { mutableStateOf(false) }
     var showWifiSettings by remember { mutableStateOf(false) }
@@ -804,6 +807,7 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 onChangeName = { showName = true },
                 onNotify = ::notify,
                 onOpenDiagnostics = { showDiagnostics = true },
+                onOpenNat = { showNat = true },
                 onOpenIroh = { showIroh = true },
                 onOpenBluetooth = { showBluetoothSettings = true },
                 onOpenWifi = { showWifiSettings = true },
@@ -844,6 +848,15 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
 
     if (showDiagnostics) {
         DiagnosticsScreen(engine = engine, onDismiss = { showDiagnostics = false })
+    }
+
+    if (showNat) {
+        NatDiagnosticsScreen(
+            state = state,
+            engine = engine,
+            onDismiss = { showNat = false },
+            onNotify = ::notify,
+        )
     }
 
     if (showName) {
@@ -2975,6 +2988,379 @@ private fun IrohSettingsScreen(
 }
 
 @Composable
+private fun NatDiagnosticsScreen(
+    state: EngineSnapshot,
+    engine: MithaqEngine,
+    onDismiss: () -> Unit,
+    onNotify: (String) -> Unit,
+) {
+    var revision by remember { mutableStateOf(0) }
+    var newServer by remember { mutableStateOf("") }
+    var serverMenu by remember { mutableStateOf(false) }
+    var running by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val servers = remember(revision) { engine.stunServers() }
+    val selected = remember(revision) { engine.selectedStunServer() }
+    val result = state.nat
+
+    fun runTest() {
+        if (!state.options.stun || running) return
+        running = true
+        scope.launch {
+            val value = engine.runNatDiagnostics()
+            running = false
+            onNotify(
+                if (value.error == null) "Network test finished"
+                else "Test finished: ${value.error}",
+            )
+        }
+    }
+
+    ScreenDialog(onDismiss = onDismiss) {
+        ScreenHeader("NAT & STUN", onDismiss)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                SettingsCard {
+                    TransportToggle(
+                        title = "STUN",
+                        subtitle = "Discover the public address and NAT behaviour",
+                        enabled = state.options.stun,
+                        onEnabled = {
+                            engine.setConnectionOptions(state.options.copy(stun = it))
+                            onNotify(if (it) "STUN enabled" else "STUN disabled")
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Text(
+                        "Off by default. No STUN request is sent until you enable this " +
+                            "and tap Run. Tests contact only the STUN servers listed here; " +
+                            "no Mithaq server is involved.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            }
+
+            item {
+                SectionLabel("Server")
+                SettingsCard {
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Box {
+                            OutlinedButton(
+                                onClick = { serverMenu = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    selected?.label() ?: "Not selected",
+                                    modifier = Modifier.weight(1f),
+                                    textAlign = TextAlign.Start,
+                                )
+                                Text("▾")
+                            }
+                            DropdownMenu(
+                                expanded = serverMenu,
+                                onDismissRequest = { serverMenu = false },
+                                modifier = Modifier.fillMaxWidth(0.9f),
+                            ) {
+                                servers.forEach { server ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    server.label(),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                )
+                                                if (server.builtIn) {
+                                                    Text(
+                                                        "Built-in public server",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        trailingIcon = {
+                                            if (server.label() == selected?.label()) {
+                                                Text("✓", color = MaterialTheme.colorScheme.primary)
+                                            }
+                                        },
+                                        onClick = {
+                                            engine.selectStunServer(server)
+                                            serverMenu = false
+                                            revision++
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        val removable = servers.filterNot { it.builtIn }
+                        if (removable.isNotEmpty()) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "Saved servers",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            removable.forEach { server ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        server.label(),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(onClick = {
+                                        if (engine.removeStunServer(server)) {
+                                            revision++
+                                            onNotify("STUN server removed")
+                                        }
+                                    }) {
+                                        Icon(
+                                            painterResource(R.drawable.ic_delete),
+                                            contentDescription = "Remove STUN server",
+                                            tint = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = newServer,
+                            onValueChange = { newServer = it },
+                            label = { Text("Add STUN server") },
+                            placeholder = { Text("stun.example.com:3478") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = {
+                            val value = newServer.trim()
+                            val parsed = StunServer.parse(value)
+                            if (parsed != null && engine.addStunServer(value)) {
+                                engine.selectStunServer(parsed)
+                                newServer = ""
+                                revision++
+                                onNotify("STUN server saved")
+                            } else {
+                                onNotify("Enter a host or host:port that is not already listed")
+                            }
+                        }) { Text("Add server") }
+                    }
+                }
+            }
+
+            item {
+                SectionLabel("Network test")
+                SettingsCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Measure this network", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "Sends a few small UDP binding requests to the listed " +
+                                    "servers. Nothing is published.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Button(
+                            onClick = ::runTest,
+                            enabled = state.options.stun && !running,
+                        ) {
+                            Text(if (running) "Testing…" else "Run")
+                        }
+                    }
+                }
+            }
+
+            if (result != null) {
+                item {
+                    SectionLabel("Result")
+                    SettingsCard {
+                        NatValueRow(
+                            "Public address",
+                            result.publicAddress?.let { host ->
+                                "$host:${result.publicPort}"
+                            } ?: "Not available",
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        NatValueRow(
+                            "Local socket",
+                            result.localAddress?.let { host ->
+                                if (result.localPort > 0) "$host:${result.localPort}" else host
+                            } ?: "Not available",
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        NatValueRow(
+                            "Mapping differs from local",
+                            when (result.mappingDiffers) {
+                                true -> "Yes"
+                                false -> "No"
+                                null -> "Not determined"
+                            },
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        NatValueRow(
+                            "NAT / CGNAT",
+                            result.nat,
+                            result.natConfidence,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        NatValueRow("UDP reachability", result.udp)
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        NatValueRow(
+                            "Mapping behaviour",
+                            result.mappingBehavior,
+                            result.mappingConfidence,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        NatValueRow(
+                            "Filtering behaviour",
+                            result.filteringBehavior,
+                            result.filteringConfidence,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        NatValueRow(
+                            "Hairpinning",
+                            result.hairpinning,
+                            result.hairpinConfidence,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        NatValueRow("Sources", result.sources.joinToString(", "))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        NatValueRow(
+                            "Iroh",
+                            when {
+                                result.irohDirect.isNotEmpty() && result.irohRelay != null ->
+                                    "${result.irohDirect.size} direct address(es), relay configured"
+                                result.irohDirect.isNotEmpty() ->
+                                    "${result.irohDirect.size} direct address(es)"
+                                result.irohRelay != null -> "Relay configured"
+                                else -> "Not available"
+                            },
+                        )
+                        val upnp = result.upnp
+                        if (upnp != null) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            NatValueRow("Router mapping", upnp)
+                        }
+                        if (result.servers.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                                Text(
+                                    "STUN servers",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                result.servers.forEach { report ->
+                                    Text(
+                                        "${report.server} · ${report.status}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.padding(top = 6.dp),
+                                    )
+                                    val detail = report.mapped
+                                        ?: report.error
+                                    if (detail != null) {
+                                        Text(
+                                            detail,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (report.mapped != null) {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            } else {
+                                                MaterialTheme.colorScheme.error
+                                            },
+                                            modifier = Modifier.padding(top = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (result.notes.isNotEmpty()) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                                Text(
+                                    "Notes",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                result.notes.forEach { note ->
+                                    Text(
+                                        "· $note",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Text(
+                    "STUN can reveal this device's public address and how the router maps " +
+                        "ports. Results marked Estimated are inferences, not guarantees. " +
+                        "A public-looking IPv4 address may still be shared by a carrier.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun NatValueRow(
+    label: String,
+    value: String,
+    confidence: NatConfidence? = null,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                value,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+        }
+        if (confidence != null) {
+            Text(
+                confidence.label,
+                style = MaterialTheme.typography.labelSmall,
+                color = when (confidence) {
+                    NatConfidence.CONFIRMED -> ActivePathGreen
+                    NatConfidence.ESTIMATED -> StandbyPathAmber
+                    NatConfidence.UNKNOWN -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.padding(start = 10.dp, top = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
 private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
     var checks by remember { mutableStateOf<List<DiagCheck>>(emptyList()) }
     var running by remember { mutableStateOf(true) }
@@ -3099,6 +3485,7 @@ private fun SettingsScreen(
     onChangeName: () -> Unit,
     onNotify: (String) -> Unit,
     onOpenDiagnostics: () -> Unit,
+    onOpenNat: () -> Unit,
     onOpenIroh: () -> Unit,
     onOpenBluetooth: () -> Unit,
     onOpenWifi: () -> Unit,
@@ -3313,6 +3700,12 @@ private fun SettingsScreen(
                     title = "Connection test",
                     subtitle = "Check network, discovery and every transport.",
                     onClick = onOpenDiagnostics,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsLinkRow(
+                    title = "NAT & STUN",
+                    subtitle = "Check the public address and NAT behaviour.",
+                    onClick = onOpenNat,
                 )
             }
         }

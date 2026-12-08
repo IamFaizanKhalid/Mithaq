@@ -29,4 +29,5 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.noise.java)
     implementation(libs.iroh)
+    testImplementation(libs.junit)
 }

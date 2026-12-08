@@ -115,6 +115,14 @@ class IrohTransport(
 
     fun endpointId(): String? = endpoint?.id()?.toString()
 
+    /** Direct addresses iroh currently advertises for this endpoint. */
+    fun directAddresses(): List<String> = runCatching {
+        endpoint?.addr()?.directAddresses().orEmpty()
+    }.getOrDefault(emptyList())
+
+    /** Relay currently selected by iroh, if any. */
+    fun relayUrl(): String? = runCatching { endpoint?.addr()?.relayUrl() }.getOrNull()
+
     /** Adds or removes user-supplied relays without dropping live connections. */
     fun syncCustomRelays(enabled: Boolean, urls: List<String>) {
         val previous = customRelays
