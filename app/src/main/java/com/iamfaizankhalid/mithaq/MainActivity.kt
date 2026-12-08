@@ -148,6 +148,7 @@ import com.iamfaizankhalid.mithaq.service.MithaqService
 import com.iamfaizankhalid.mithaq.service.RequestPopup
 import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.core.transport.BleTransport
+import com.iamfaizankhalid.mithaq.ui.BrandLink
 import com.iamfaizankhalid.mithaq.ui.BrandMark
 import com.iamfaizankhalid.mithaq.ui.MithaqTheme
 import com.iamfaizankhalid.mithaq.ui.QrCodeImage
@@ -1206,7 +1207,7 @@ private fun ContactsScreen(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            BrandMark(size = 60.dp)
+            BrandLink(size = 64.dp)
             Spacer(Modifier.height(20.dp))
             Text("No contacts yet", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(8.dp))

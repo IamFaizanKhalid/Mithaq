@@ -10,7 +10,7 @@
     </item>
     <item
         android:drawable="@drawable/ic_mithaq_brand"
-        android:width="108dp"
-        android:height="108dp"
+        android:width="132dp"
+        android:height="132dp"
         android:gravity="center" />
 </layer-list>

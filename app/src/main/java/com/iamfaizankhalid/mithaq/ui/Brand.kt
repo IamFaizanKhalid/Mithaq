@@ -10,11 +10,22 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.iamfaizankhalid.mithaq.R
 
-/** The Mithaq seal: interlocking geometry in gold on deep emerald. */
+/** The Mithaq seal, drawn on a transparent field so it sits on any surface. */
 @Composable
 fun BrandMark(size: Dp = 30.dp) {
     Image(
         painter = painterResource(R.drawable.ic_mithaq_brand),
+        contentDescription = "Mithaq",
+        contentScale = ContentScale.Fit,
+        modifier = Modifier.size(size),
+    )
+}
+
+/** The interlocking links alone, for quiet brand accents inside the app. */
+@Composable
+fun BrandLink(size: Dp = 30.dp) {
+    Image(
+        painter = painterResource(R.drawable.ic_mithaq_link),
         contentDescription = "Mithaq",
         contentScale = ContentScale.Fit,
         modifier = Modifier.size(size),
