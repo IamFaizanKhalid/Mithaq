@@ -71,6 +71,7 @@ object MithaqNotifier {
         )
         return NotificationCompat.Builder(context, CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_mithaq_notification)
+            .setColor(ContextCompat.getColor(context, R.color.ic_launcher_background))
             .setContentTitle("Mithaq is running")
             .setContentText("Your contacts and connections stay available.")
             .setContentIntent(pending)

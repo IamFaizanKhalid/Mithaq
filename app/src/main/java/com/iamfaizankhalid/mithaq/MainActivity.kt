@@ -700,13 +700,9 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (tab == Tab.CONTACTS) {
-                            BrandMark(size = 28.dp)
-                            Spacer(Modifier.width(10.dp))
-                        }
-                        Text(
-                            if (tab == Tab.CONTACTS) "Mithaq" else tab.label,
-                        )
+                        BrandMark(size = 28.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text("Mithaq")
                     }
                 },
                 actions = {
