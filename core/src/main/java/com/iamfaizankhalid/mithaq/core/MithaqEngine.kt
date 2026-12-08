@@ -627,6 +627,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val waiting = streams.values
             .filter { it.connection == null }
             .mapTo(HashSet()) { it.contactId }
+        log("reachability: network available, waiting=$waiting")
         waiting.forEach { contactId ->
             // A network really did appear, so bypass the cooldown — but still
             // go through the single-flight gate so this cannot stack another
@@ -1053,6 +1054,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 ticket.contactId,
                 allowUnapproved = true,
                 force = true,
+                announce = true,
             )
         }.onFailure { log("pairing: connect failed: ${it.message}") }
         contact
@@ -1625,8 +1627,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
-    fun requestReachability(contactId: String, force: Boolean = false) {
-        connections.requestReachability(contactId, force)
+    fun requestReachability(
+        contactId: String,
+        force: Boolean = false,
+        announce: Boolean = false,
+    ) {
+        log("reachability: request $contactId force=$force announce=$announce")
+        connections.requestReachability(contactId, force, announce)
     }
 
     /**
@@ -1638,7 +1645,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val contact = contacts.get(contactId) ?: return
         if (contact.blocked) return
         if (contact.approved) {
-            connections.requestReachability(contactId, force = true)
+            connections.requestReachability(contactId, force = true, announce = true)
             return
         }
         log("contact: queued a new request for ${contact.displayName}")
@@ -1833,6 +1840,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         streams.values.any { it.contactId == contactId }
 
     suspend fun openStream(appId: String, contactId: String, streamName: String): Int {
+        log("stream: open request app=$appId contact=$contactId")
         if (!isApplicationApproved(appId)) throw IOException("app access is not approved")
         val contact = contacts.get(contactId) ?: throw IOException("unknown contact")
         if (contact.blocked) throw IOException("contact is blocked")

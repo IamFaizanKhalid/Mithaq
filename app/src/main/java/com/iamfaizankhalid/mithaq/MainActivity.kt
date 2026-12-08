@@ -1442,7 +1442,7 @@ private fun ContactGroupRow(
                     group.devices.forEachIndexed { index, device ->
                         if (index > 0) {
                             HorizontalDivider(
-                                modifier = Modifier.padding(start = 66.dp, end = 16.dp),
+                                modifier = Modifier.padding(start = 74.dp, end = 16.dp),
                                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
                             )
                         }
@@ -1464,19 +1464,16 @@ private fun DeviceRow(device: ContactView, onClick: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(start = 18.dp, end = 14.dp, top = 11.dp, bottom = 11.dp),
+            .padding(start = 16.dp, end = 14.dp, top = 11.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(RoundedCornerShape(11.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+            modifier = Modifier.size(34.dp),
             contentAlignment = Alignment.Center,
         ) {
             DeviceIcon(device.deviceKind, size = 19)
         }
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(24.dp))
         Column(Modifier.weight(1f)) {
             Text(
                 device.displayName,
@@ -5010,6 +5007,7 @@ private fun ContactDialog(
                                             engine.requestReachability(
                                                 contact.contactId,
                                                 force = true,
+                                                announce = true,
                                             )
                                         },
                                     ) { Text("Connect") }

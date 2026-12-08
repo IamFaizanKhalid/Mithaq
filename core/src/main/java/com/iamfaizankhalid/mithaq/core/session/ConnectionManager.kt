@@ -36,9 +36,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.coroutineContext
 import java.io.IOException
@@ -198,7 +200,11 @@ class ConnectionManager(
         host.onReachability(contactId, code)
     }
 
-    fun requestReachability(contactId: String, force: Boolean = false) {
+    fun requestReachability(
+        contactId: String,
+        force: Boolean = false,
+        announce: Boolean = false,
+    ) {
         if (contacts.get(contactId) == null) return
         if (sessions[contactId]?.isAlive() == true) {
             setReachability(contactId, Reachability.REACHABLE)
@@ -210,7 +216,12 @@ class ConnectionManager(
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 runCatching {
-                    ensureConnection(contactId, allowUnapproved = true, force = force)
+                    ensureConnection(
+                        contactId,
+                        allowUnapproved = true,
+                        force = force,
+                        announce = announce,
+                    )
                 }
                     .onFailure {
                         setReachability(contactId, Reachability.UNREACHABLE)
@@ -257,7 +268,10 @@ class ConnectionManager(
             return
         }
         if (start) {
-            setReachability(contactId, Reachability.CONNECTING)
+            // A background probe (an app asking for availability, a rebind)
+            // must not push the contact list back into "Connecting…". Only an
+            // attempt the user asked for is announced in the UI.
+            if (announce) setReachability(contactId, Reachability.CONNECTING)
             job.start()
         }
     }
@@ -278,7 +292,11 @@ class ConnectionManager(
 
     private fun noteReachabilityFailure(contactId: String) {
         lastReachabilityFailureAt[contactId] = System.currentTimeMillis()
-        reachabilityFailureCounts.merge(contactId, 1) { old, new -> old + new }
+        val count = reachabilityFailureCounts.merge(contactId, 1) { old, new -> old + new } ?: 1
+        host.onLog(
+            "reachability: $contactId failure #$count, next try in " +
+                "${reachabilityCooldownMs(contactId)}ms",
+        )
     }
 
     private fun noteReachabilitySuccess(contactId: String) {
@@ -352,6 +370,7 @@ class ConnectionManager(
         allowUnapproved: Boolean = false,
         ignoreBlocked: Boolean = false,
         force: Boolean = false,
+        announce: Boolean = false,
     ): PeerConnection {
         val contact = contacts.get(contactId)
             ?: throw IOException("unknown contact")
@@ -364,20 +383,53 @@ class ConnectionManager(
         if (alreadyTrying == null && !force && inReachabilityCooldown(contactId)) {
             // Fail fast instead of starting another dial. Apps may retry as
             // often as they like; Mithaq owns the pace.
+            host.onLog("reachability: $contactId cooling, refusing dial")
             throw IOException("contact is not reachable right now")
         }
         val deferred = synchronized(sessionsLock) {
-            connecting[contactId] ?: scope.async { connect(contact) }.also {
-                connecting[contactId] = it
+            connecting[contactId] ?: scope.async {
+                try {
+                    // A dial has many independent paths (LAN, Bluetooth, iroh,
+                    // Wi-Fi Direct) and each may wait for its own timeout. Cap
+                    // the whole attempt so a silent background probe can never
+                    // leave the contact pinned in a transient state.
+                    withTimeout(CONNECT_ATTEMPT_TIMEOUT_MS) {
+                        connect(contact, announce = announce)
+                    }
+                } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+                    host.onLog("connect: ${contact.displayName} attempt timed out")
+                    if (sessions[contactId]?.isAlive() != true) {
+                        noteReachabilityFailure(contactId)
+                        setReachability(contactId, Reachability.UNREACHABLE)
+                    }
+                    throw IOException("connect attempt timed out", timeout)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    host.onLog("connect: ${contact.displayName} cancelled")
+                    if (sessions[contactId]?.isAlive() != true) {
+                        setReachability(contactId, Reachability.UNREACHABLE)
+                    }
+                    throw cancelled
+                } catch (error: Exception) {
+                    // connect() sets the state itself on a normal failure; this
+                    // is the safety net for anything that escapes it.
+                    if (sessions[contactId]?.isAlive() != true) {
+                        setReachability(contactId, Reachability.UNREACHABLE)
+                    }
+                    throw error
+                }
+            }.also { created ->
+                connecting[contactId] = created
+                // Keep the slot until the dial itself finishes, not until the
+                // caller stops waiting. A timed-out app request must not open
+                // the door to a second dial on top of a live one.
+                created.invokeOnCompletion {
+                    synchronized(sessionsLock) {
+                        if (connecting[contactId] === created) connecting.remove(contactId)
+                    }
+                }
             }
         }
-        try {
-            return deferred.await()
-        } finally {
-            synchronized(sessionsLock) {
-                if (connecting[contactId] === deferred) connecting.remove(contactId)
-            }
-        }
+        return deferred.await()
     }
 
     fun find(contactId: String): PeerConnection? =
@@ -426,9 +478,9 @@ class ConnectionManager(
         }
     }
 
-    private suspend fun connect(contact: Contact): PeerConnection {
+    private suspend fun connect(contact: Contact, announce: Boolean = false): PeerConnection {
         host.onLog("connect: begin ${contact.displayName}")
-        setReachability(contact.contactId, Reachability.CONNECTING)
+        if (announce) setReachability(contact.contactId, Reachability.CONNECTING)
         val known = LinkedHashMap<String, Endpoint>()
         contact.lastEndpoint?.let { known[it.label()] = it }
         discovery.returnEndpoint(contact.contactId)?.let { known[it.label()] = it }
@@ -473,6 +525,12 @@ class ConnectionManager(
                     for (attempt in 0 until IROH_DIAL_ATTEMPTS) {
                         try {
                             return@async dialIroh(contact, ticket)
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
+                                throw cancelled
+                            }
+                            last = cancelled
+                            if (attempt + 1 < IROH_DIAL_ATTEMPTS) delay(IROH_DIAL_BACKOFF_MS)
                         } catch (error: Exception) {
                             last = error
                             if (attempt + 1 < IROH_DIAL_ATTEMPTS) delay(IROH_DIAL_BACKOFF_MS)
@@ -485,6 +543,7 @@ class ConnectionManager(
         val all = localAttempts + internetAttempts
         try {
             var winner = awaitFirst(all)
+            host.onLog("connect: ${contact.displayName} branches done, winner=${winner?.transport?.label}")
             if (winner != null && winner.transport.internet) {
                 val nearby = withTimeoutOrNull(LOCAL_PREFERENCE_MS) {
                     awaitFirst(localAttempts)
@@ -520,7 +579,12 @@ class ConnectionManager(
                 try {
                     attempt.await()
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
+                    // A dial timeout is also a CancellationException. Only a
+                    // real cancellation of this job should stop the others.
+                    if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
+                        throw cancelled
+                    }
+                    null
                 } catch (error: Exception) {
                     null
                 }
@@ -594,6 +658,11 @@ class ConnectionManager(
     private suspend fun dialIroh(contact: Contact, ticket: String): PeerConnection {
         val channel = try {
             iroh.dial(ticket, timeoutMs = 12_000)
+        } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+            // withTimeout reports a timeout as cancellation; this is a normal
+            // failed path, not a reason to cancel the whole connect attempt.
+            host.onLog("iroh: ${contact.displayName} dial failed: ${timeout.message}")
+            throw IOException(timeout.message ?: "iroh dial timed out", timeout)
         } catch (error: Exception) {
             host.onLog("iroh: ${contact.displayName} dial failed: ${error.message}")
             throw error
@@ -2013,6 +2082,9 @@ class ConnectionManager(
         // they like; this is the floor Mithaq enforces itself.
         private const val REACHABILITY_RETRY_COOLDOWN_MS = 30_000L
         private const val REACHABILITY_MAX_COOLDOWN_MS = 5 * 60_000L
+        // Hard cap for one full dial. Without it a stalled transport can hold
+        // the contact in "Connecting…" far longer than a caller waits.
+        private const val CONNECT_ATTEMPT_TIMEOUT_MS = 45_000L
         private const val IROH_DIAL_ATTEMPTS = 2
         private const val IROH_DIAL_BACKOFF_MS = 1_500L
         private const val LOCAL_PREFERENCE_MS = 1_500L
