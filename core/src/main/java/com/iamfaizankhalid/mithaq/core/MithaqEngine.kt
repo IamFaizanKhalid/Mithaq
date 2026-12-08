@@ -628,8 +628,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .filter { it.connection == null }
             .mapTo(HashSet()) { it.contactId }
         waiting.forEach { contactId ->
-            connections.setReachability(contactId, Reachability.CONNECTING)
-            scope.launch { runCatching { connections.ensureConnection(contactId) } }
+            // A network really did appear, so bypass the cooldown — but still
+            // go through the single-flight gate so this cannot stack another
+            // dial on top of one that is already running.
+            connections.requestReachability(contactId, force = true)
         }
     }
 

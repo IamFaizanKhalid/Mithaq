@@ -29,6 +29,7 @@ import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
 import com.iamfaizankhalid.mithaq.core.util.Base32
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.coroutineContext
 import java.io.IOException
 import java.io.InputStream
 import java.net.SocketTimeoutException
@@ -87,6 +89,9 @@ class ConnectionManager(
     private val maintenanceJobs = ConcurrentHashMap<String, Job>()
     private val reconnectJobs = ConcurrentHashMap<String, Job>()
     private val requestRetryJobs = ConcurrentHashMap<String, Job>()
+    private val reachabilityJobs = ConcurrentHashMap<String, Job>()
+    private val lastReachabilityFailureAt = ConcurrentHashMap<String, Long>()
+    private val reachabilityLock = Any()
     private val maintenanceSignals = ConcurrentHashMap<String, Channel<Unit>>()
     @Volatile
     private var stopped = true
@@ -150,6 +155,11 @@ class ConnectionManager(
         reconnectJobs.clear()
         requestRetryJobs.values.forEach { it.cancel() }
         requestRetryJobs.clear()
+        synchronized(reachabilityLock) {
+            reachabilityJobs.values.forEach { it.cancel() }
+            reachabilityJobs.clear()
+        }
+        lastReachabilityFailureAt.clear()
         discovery.stop()
         transport.stop()
         ble.stop()
@@ -186,20 +196,65 @@ class ConnectionManager(
         host.onReachability(contactId, code)
     }
 
-    fun requestReachability(contactId: String) {
+    fun requestReachability(contactId: String, force: Boolean = false) {
         if (contacts.get(contactId) == null) return
         if (sessions[contactId]?.isAlive() == true) {
             setReachability(contactId, Reachability.REACHABLE)
             return
         }
-        setReachability(contactId, Reachability.CONNECTING)
-        scope.launch {
-            runCatching { ensureConnection(contactId, allowUnapproved = true) }
-                .onFailure {
-                    setReachability(contactId, Reachability.UNREACHABLE)
-                    host.onLog("reachability: $contactId failed: ${it.message}")
+        // Callers (apps, UI polls) are not trusted to pace themselves. One
+        // attempt per contact may run at a time, and a fresh one may not start
+        // until the cooldown after the previous failure has elapsed.
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                runCatching { ensureConnection(contactId, allowUnapproved = true) }
+                    .onFailure {
+                        lastReachabilityFailureAt[contactId] = System.currentTimeMillis()
+                        setReachability(contactId, Reachability.UNREACHABLE)
+                        host.onLog("reachability: $contactId failed: ${it.message}")
+                    }
+                    .onSuccess {
+                        lastReachabilityFailureAt.remove(contactId)
+                        setReachability(contactId, Reachability.REACHABLE)
+                    }
+            } finally {
+                val self = coroutineContext[Job]
+                synchronized(reachabilityLock) {
+                    if (reachabilityJobs[contactId] === self) {
+                        reachabilityJobs.remove(contactId)
+                    }
                 }
-                .onSuccess { setReachability(contactId, Reachability.REACHABLE) }
+            }
+        }
+        var cooling = false
+        var start = false
+        synchronized(reachabilityLock) {
+            if (reachabilityJobs[contactId]?.isActive == true) {
+                job.cancel()
+                return
+            }
+            val failedAt = lastReachabilityFailureAt[contactId]
+            cooling = !force && failedAt != null &&
+                System.currentTimeMillis() - failedAt < REACHABILITY_RETRY_COOLDOWN_MS
+            if (cooling) {
+                job.cancel()
+            } else {
+                reachabilityJobs[contactId] = job
+                start = true
+            }
+        }
+        if (cooling) {
+            // The last attempt just failed. Hold that honest state for the
+            // cooldown instead of flapping back to "Connecting…" on every
+            // poll from an app.
+            if (currentReachability(contactId) != Reachability.UNREACHABLE) {
+                setReachability(contactId, Reachability.UNREACHABLE)
+            }
+            return
+        }
+        if (start) {
+            setReachability(contactId, Reachability.CONNECTING)
+            job.start()
         }
     }
 
@@ -1889,6 +1944,10 @@ class ConnectionManager(
         private const val DECLINE_GRACE_MS = 20_000L
         private const val MAX_REQUEST_BYTES = 4 * 1024
         private const val BLE_DISCOVERY_WAIT_MS = 9_000L
+        // Long enough for one full multi-path attempt to finish (LAN + BLE +
+        // two iroh dials) before another may start. Apps may poll as fast as
+        // they like; this is the floor Mithaq enforces itself.
+        private const val REACHABILITY_RETRY_COOLDOWN_MS = 30_000L
         private const val IROH_DIAL_ATTEMPTS = 2
         private const val IROH_DIAL_BACKOFF_MS = 1_500L
         private const val LOCAL_PREFERENCE_MS = 1_500L
