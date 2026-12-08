@@ -11,7 +11,6 @@ import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,6 +48,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.iamfaizankhalid.mithaq.ui.BrandMark
+import com.iamfaizankhalid.mithaq.ui.noRippleClickable
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -523,6 +523,75 @@ fun PinSetupDialog(
         }
     }
 
+    PinEntryDialog(
+        title = when (stage) {
+            Stage.CURRENT -> "Enter your current PIN"
+            Stage.NEW -> "Choose a 6-digit PIN"
+            Stage.CONFIRM -> "Confirm your PIN"
+        },
+        subtitle = when (stage) {
+            Stage.CURRENT -> "Confirm it's you before changing the PIN."
+            Stage.NEW -> "You will enter it whenever Mithaq is opened."
+            Stage.CONFIRM -> "Enter the same six digits again."
+        },
+        digits = digits,
+        error = error,
+        onDigit = { digit ->
+            digits += digit
+            error = null
+        },
+        onBackspace = { digits = digits.dropLast(1) },
+        onDismiss = onDismiss,
+    )
+}
+
+/** Asks for the current PIN before a sensitive change such as turning it off. */
+@Composable
+fun PinVerifyDialog(
+    title: String,
+    subtitle: String,
+    onDismiss: () -> Unit,
+    onVerified: () -> Unit,
+) {
+    val context = LocalContext.current
+    var digits by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(digits) {
+        if (digits.length != 6) return@LaunchedEffect
+        val entered = digits
+        digits = ""
+        if (AppLock.verifyPin(context, entered)) {
+            onVerified()
+        } else {
+            error = "That PIN is not correct."
+        }
+    }
+
+    PinEntryDialog(
+        title = title,
+        subtitle = subtitle,
+        digits = digits,
+        error = error,
+        onDigit = { digit ->
+            digits += digit
+            error = null
+        },
+        onBackspace = { digits = digits.dropLast(1) },
+        onDismiss = onDismiss,
+    )
+}
+
+@Composable
+private fun PinEntryDialog(
+    title: String,
+    subtitle: String,
+    digits: String,
+    error: String?,
+    onDigit: (Char) -> Unit,
+    onBackspace: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -537,22 +606,14 @@ fun PinSetupDialog(
             ) {
                 Spacer(Modifier.weight(1f))
                 Text(
-                    when (stage) {
-                        Stage.CURRENT -> "Enter your current PIN"
-                        Stage.NEW -> "Choose a 6-digit PIN"
-                        Stage.CONFIRM -> "Confirm your PIN"
-                    },
+                    title,
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    when (stage) {
-                        Stage.CURRENT -> "Confirm it's you before changing the PIN."
-                        Stage.NEW -> "You will enter it whenever Mithaq is opened."
-                        Stage.CONFIRM -> "Enter the same six digits again."
-                    },
+                    subtitle,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -569,12 +630,9 @@ fun PinSetupDialog(
                 Spacer(Modifier.weight(1f))
                 PinKeypad(
                     onDigit = { digit ->
-                        if (digits.length < 6) {
-                            digits += digit
-                            error = null
-                        }
+                        if (digits.length < 6) onDigit(digit)
                     },
-                    onBackspace = { digits = digits.dropLast(1) },
+                    onBackspace = onBackspace,
                 )
                 TextButton(onClick = onDismiss) { Text("Cancel") }
             }
@@ -640,7 +698,7 @@ private fun KeypadKey(
                 MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                 CircleShape,
             )
-            .clickable(enabled = enabled, onClick = onClick),
+            .noRippleClickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(

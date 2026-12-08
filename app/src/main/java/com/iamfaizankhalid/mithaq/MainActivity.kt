@@ -144,6 +144,7 @@ import com.iamfaizankhalid.mithaq.ui.BrandMark
 import com.iamfaizankhalid.mithaq.ui.MithaqTheme
 import com.iamfaizankhalid.mithaq.ui.QrCodeImage
 import com.iamfaizankhalid.mithaq.ui.QrScannerDialog
+import com.iamfaizankhalid.mithaq.ui.noRippleClickable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -1321,7 +1322,7 @@ private fun ContactGroupRow(
                     .padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.clickable { onOpenPerson(group.groupId) }) {
+                Box(Modifier.noRippleClickable { onOpenPerson(group.groupId) }) {
                     Avatar(
                         group.displayName,
                         imagePath = group.avatarPath,
@@ -3209,6 +3210,7 @@ private fun AppLockSettingsScreen(onDismiss: () -> Unit) {
     var biometricEnabled by remember { mutableStateOf(AppLock.isBiometricEnabled(context)) }
     val biometricsReady = remember { AppLock.biometricsReady(context) }
     var setup by remember { mutableStateOf(false) }
+    var confirmOff by remember { mutableStateOf(false) }
     var warning by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -3252,11 +3254,7 @@ private fun AppLockSettingsScreen(onDismiss: () -> Unit) {
                             }
                             if (pinSet) {
                                 TextButton(
-                                    onClick = {
-                                        AppLock.clearAll(context)
-                                        biometricEnabled = false
-                                        error = null
-                                    },
+                                    onClick = { confirmOff = true },
                                 ) {
                                     Text("Turn off PIN")
                                 }
@@ -3337,6 +3335,20 @@ private fun AppLockSettingsScreen(onDismiss: () -> Unit) {
                 } else {
                     error = "That PIN could not be saved."
                 }
+            },
+        )
+    }
+
+    if (confirmOff) {
+        PinVerifyDialog(
+            title = "Turn off app lock?",
+            subtitle = "Enter your current PIN to remove it.",
+            onDismiss = { confirmOff = false },
+            onVerified = {
+                AppLock.clearAll(context)
+                biometricEnabled = false
+                error = null
+                confirmOff = false
             },
         )
     }
@@ -4267,7 +4279,7 @@ private fun PersonDialog(
                                     .size(96.dp)
                                     .then(
                                         if (phoneToMithaqSync) Modifier
-                                        else Modifier.clickable(onClick = onPhotoOptions),
+                                        else Modifier.noRippleClickable(onClick = onPhotoOptions),
                                     ),
                                 contentAlignment = Alignment.Center,
                             ) {
