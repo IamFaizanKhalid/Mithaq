@@ -2367,6 +2367,7 @@ private fun QrShareScreen(
     // its own; only addresses that are portable belong on the share screen.
     val localAddresses = engine.localAddresses()
         .filterNot { it.startsWith("fe80", ignoreCase = true) }
+    val internetAddresses = engine.internetAddresses()
     val statusText: String
     val statusColor: Color
     when {
@@ -2539,32 +2540,7 @@ private fun QrShareScreen(
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         localAddresses.forEach { address ->
-                            SettingsCard {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_lan),
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    Spacer(Modifier.width(12.dp))
-                                    Text(
-                                        address,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        fontFamily = FontFamily.Monospace,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    IconButton(onClick = { copy(address, "Address copied") }) {
-                                        Icon(
-                                            painterResource(R.drawable.ic_copy),
-                                            contentDescription = "Copy address",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                            }
+                            ShareAddressCard(address) { copy(address, "Address copied") }
                         }
                     }
                 }
@@ -2576,8 +2552,55 @@ private fun QrShareScreen(
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                 )
+                if (internetAddresses.isNotEmpty()) {
+                    Spacer(Modifier.height(16.dp))
+                    SectionLabel("Over the internet")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        internetAddresses.forEach { address ->
+                            ShareAddressCard(address) { copy(address, "Address copied") }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Use these when the other device is on a different network.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    )
+                }
             }
             item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun ShareAddressCard(address: String, onCopy: () -> Unit) {
+    SettingsCard {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_lan),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(12.dp))
+            Text(
+                address,
+                style = MaterialTheme.typography.bodyLarge,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = onCopy) {
+                Icon(
+                    painterResource(R.drawable.ic_copy),
+                    contentDescription = "Copy address",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

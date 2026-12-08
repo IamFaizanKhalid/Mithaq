@@ -703,6 +703,65 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         (ipv4 + ipv6 + ipv6LinkLocal).distinct()
     }.getOrDefault(emptyList())
 
+    /**
+     * Addresses a peer on another network can try. iroh reports the public
+     * mappings it discovered for this device (IPv4 through NAT and any global
+     * IPv6), and the UPnP mapping covers the ordinary TCP transport. Private
+     * and link-local addresses stay out; they belong to the local list.
+     */
+    fun internetAddresses(): List<String> {
+        val result = LinkedHashSet<String>()
+        nat.externalEndpoint()?.takeIf { isPublicHost(it.host) }?.let {
+            result += it.label()
+        }
+        runCatching {
+            val ticket = JSONObject(iroh.ticket() ?: return@runCatching)
+            val addrs = ticket.optJSONArray("addrs") ?: JSONArray()
+            for (index in 0 until addrs.length()) {
+                val label = addrs.optString(index)
+                if (isPublicHost(hostOfLabel(label))) result += label
+            }
+            val relay = ticket.optString("relay")
+            if (relay.isNotBlank()) {
+                val host = runCatching { java.net.URI(relay).host }.getOrNull()
+                    ?.trimEnd('.')
+                result += "Relay · ${host ?: relay}"
+            }
+        }
+        return result.toList()
+    }
+
+    private fun hostOfLabel(label: String): String =
+        if (label.startsWith("[")) {
+            label.substringAfter('[').substringBefore(']')
+        } else {
+            label.substringBeforeLast(':').ifEmpty { label }
+        }
+
+    private fun isPublicHost(host: String): Boolean {
+        val value = host.substringBefore('%').trim()
+        if (value.isEmpty()) return false
+        if (value.contains(':')) {
+            val first = value.substringBefore(':').take(2).lowercase()
+            // Global unicast IPv6 lives in 2000::/3.
+            return first.length == 2 && first[0] in "23" && first[1] in "0123456789abcdef"
+        }
+        val parts = value.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 }) return false
+        val a = octets[0]
+        val b = octets[1]
+        return when {
+            a == 0 || a == 10 || a == 127 || a >= 224 -> false
+            a == 169 && b == 254 -> false
+            a == 172 && b in 16..31 -> false
+            a == 192 && b == 168 -> false
+            a == 100 && b in 64..127 -> false
+            else -> true
+        }
+    }
+
     fun relayServers(): List<String> = relayStore.servers()
 
     fun addRelayServer(url: String): Boolean {
