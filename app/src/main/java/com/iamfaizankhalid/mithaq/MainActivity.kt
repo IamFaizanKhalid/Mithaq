@@ -70,6 +70,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -4043,9 +4044,8 @@ private fun SettingsCard(content: @Composable () -> Unit) {
 }
 
 /**
- * Compact, copyable public-key chip, modelled on Wisp's `CopyablePubkeyBadge`:
- * a short "ABCD…WXYZ" pill at 11sp with a leading copy icon that turns into a
- * check for a moment after tapping.
+ * Compact, copyable public-key chip: a short "ABCD…WXYZ" pill at 11sp with a
+ * leading copy icon that turns into a check for a moment after tapping.
  */
 @Composable
 private fun PublicKeyPill(key: String, onCopy: () -> Unit) {
@@ -5406,8 +5406,6 @@ private fun connectionSpeed(contactId: String, connections: List<AppConnectionVi
     }
 }
 
-private enum class AddMode { NEARBY, IP, INVITE, CODE }
-
 @Composable
 private fun AddContactDialog(
     state: EngineSnapshot,
@@ -5417,91 +5415,160 @@ private fun AddContactDialog(
     onAdded: (String, String) -> Unit,
     onNotify: (String) -> Unit,
 ) {
-    var mode by remember { mutableStateOf(AddMode.NEARBY) }
     var ip by remember { mutableStateOf(engine.localSubnetPrefix()) }
     var code by remember { mutableStateOf("") }
+    var invite by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    DialogSurface(onDismiss = {
-        if (mode == AddMode.NEARBY) onDismiss() else mode = AddMode.NEARBY
-    }) {
+    fun addByIp() {
+        val host = ip.trim()
+        if (host.isEmpty()) return
+        scope.launch {
+            val result = engine.addByHost(host)
+            onNotify(result)
+            if (result.startsWith("Added") || result.contains("already")) onDismiss()
+        }
+    }
+
+    fun joinByCode() {
+        busy = true
+        scope.launch {
+            engine.joinWithCode(code)
+                .onSuccess { contact ->
+                    onAdded(contact.contactId, contact.displayName)
+                    onNotify("Connecting to ${contact.displayName}…")
+                }
+                .onFailure { onNotify(it.message ?: "Could not use that code") }
+            busy = false
+        }
+    }
+
+    fun addByInvite() {
+        onDismiss()
+        when (val result = engine.addContact(invite.trim())) {
+            is AddContactResult.Added -> {
+                engine.requestConnection(result.contact.contactId)
+                onNotify("Added ${result.contact.displayName}, asking them to allow the connection…")
+            }
+            is AddContactResult.AlreadyExists -> {
+                engine.requestConnection(result.contact.contactId)
+                onNotify("${result.contact.displayName} is already a contact")
+            }
+            is AddContactResult.Invalid -> onNotify(result.reason)
+        }
+    }
+
+    DialogSurface(onDismiss = onDismiss) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (mode != AddMode.NEARBY) {
-                IconButton(onClick = { mode = AddMode.NEARBY }) {
-                    Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Back")
-                }
-            }
             Text(
-                when (mode) {
-                    AddMode.NEARBY -> "Add a contact"
-                    AddMode.IP -> "Enter IP address"
-                    AddMode.CODE -> "6-character code"
-                    AddMode.INVITE -> "Invite code"
-                },
+                "Add a contact",
                 style = MaterialTheme.typography.headlineSmall,
                 modifier = Modifier.weight(1f),
             )
             TextButton(onClick = onDismiss) { Text("Close") }
         }
         Spacer(Modifier.height(16.dp))
-        when (mode) {
-            AddMode.NEARBY -> NearbySection(
-                state = state,
-                engine = engine,
-                onScanQr = onScanQr,
-                onAdded = onAdded,
-                onNotify = onNotify,
-                onEnterIp = { mode = AddMode.IP },
-                onEnterInvite = { mode = AddMode.INVITE },
-                onEnterCode = { mode = AddMode.CODE },
-            )
-            AddMode.IP -> IpSection(
-                ip = ip,
-                onIpChange = { ip = it },
-                onAdd = {
-                    val host = ip.trim()
-                    if (host.isEmpty()) {
-                        onNotify("Enter the other device's local IP")
-                    } else {
-                        scope.launch {
-                            val result = engine.addByHost(host)
-                            onNotify(result)
-                            if (result.startsWith("Added") || result.contains("already")) onDismiss()
-                        }
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+            contentPadding = PaddingValues(bottom = 24.dp),
+        ) {
+            item {
+                NearbySection(
+                    state = state,
+                    engine = engine,
+                    onScanQr = onScanQr,
+                    onAdded = onAdded,
+                    onNotify = onNotify,
+                )
+            }
+            item {
+                Text("Other ways to add", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                SettingsCard {
+                    Column(Modifier.fillMaxWidth()) {
+                        AddFieldRow(
+                            label = "IP address",
+                            value = ip,
+                            placeholder = engine.localSubnetPrefix(),
+                            action = "Add",
+                            enabled = ip.isNotBlank(),
+                            onValueChange = { ip = it },
+                            onSubmit = ::addByIp,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        AddFieldRow(
+                            label = "6-character code",
+                            value = code,
+                            placeholder = "AB12CD",
+                            action = if (busy) "Connecting…" else "Connect",
+                            enabled = code.length == 6 && !busy,
+                            center = true,
+                            onValueChange = {
+                                code = it.uppercase()
+                                    .filter { c -> c.isLetterOrDigit() }
+                                    .take(6)
+                            },
+                            onSubmit = ::joinByCode,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        AddFieldRow(
+                            label = "Invite code",
+                            value = invite,
+                            placeholder = "Paste invite code",
+                            action = "Add",
+                            enabled = invite.isNotBlank(),
+                            onValueChange = { invite = it },
+                            onSubmit = ::addByInvite,
+                        )
                     }
-                },
-            )
-            AddMode.CODE -> PairingSection(
-                engine = engine,
-                onAdded = onAdded,
-                onNotify = onNotify,
-            )
-            AddMode.INVITE -> InviteSection(
-                code = code,
-                onCodeChange = { code = it },
-                onAdd = {
-                    onDismiss()
-                    when (val result = engine.addContact(code.trim())) {
-                        is AddContactResult.Added -> {
-                            engine.requestConnection(result.contact.contactId)
-                            onNotify("Added ${result.contact.displayName}, asking them to allow the connection…")
-                        }
-                        is AddContactResult.AlreadyExists -> {
-                            engine.requestConnection(result.contact.contactId)
-                            onNotify("${result.contact.displayName} is already a contact")
-                        }
-                        is AddContactResult.Invalid -> onNotify(result.reason)
-                    }
-                },
-            )
+                }
+            }
         }
     }
 }
 
-/** Mirrors Wisp's path wording: "P2P direct via …" or "Via relay: …". */
+@Composable
+private fun AddFieldRow(
+    label: String,
+    value: String,
+    placeholder: String,
+    action: String,
+    enabled: Boolean,
+    onValueChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    center: Boolean = false,
+) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Medium,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = value,
+                onValueChange = onValueChange,
+                placeholder = { Text(placeholder) },
+                singleLine = true,
+                textStyle = LocalTextStyle.current.copy(
+                    textAlign = if (center) TextAlign.Center else TextAlign.Start,
+                    letterSpacing = if (center) 4.sp else 0.sp,
+                ),
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(10.dp))
+            Button(onClick = onSubmit, enabled = enabled) { Text(action) }
+        }
+    }
+}
+
+/** Describes the live path: "P2P direct via …" or "Via relay: …". */
 private fun connectionLabel(contact: ContactView): String {
     if (contact.reachability == Reachability.REACHABLE) {
         return when (contact.pathKind) {
@@ -5577,9 +5644,6 @@ private fun NearbySection(
     onScanQr: () -> Unit,
     onAdded: (String, String) -> Unit,
     onNotify: (String) -> Unit,
-    onEnterIp: () -> Unit,
-    onEnterInvite: () -> Unit,
-    onEnterCode: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val nearby = state.discovered
@@ -5654,121 +5718,59 @@ private fun NearbySection(
         else -> null
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        contentPadding = PaddingValues(bottom = 24.dp),
-    ) {
-        item {
-            Button(
-                onClick = onScanQr,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Icon(painterResource(R.drawable.ic_qr_code), contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Scan QR code")
-            }
-        }
-
-        item {
-            Text("Other ways to add", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(8.dp))
-            SettingsCard {
-                Column(Modifier.fillMaxWidth()) {
-                    AddMethodRow(
-                        title = "Enter IP address",
-                        subtitle = "For a device on the same Wi-Fi",
-                        onClick = onEnterIp,
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    AddMethodRow(
-                        title = "6-character code",
-                        subtitle = "Works over the internet",
-                        onClick = onEnterCode,
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    AddMethodRow(
-                        title = "Invite code",
-                        subtitle = "Paste a code shared with you",
-                        onClick = onEnterInvite,
-                    )
-                }
-            }
-        }
-
-        item {
-            Text("Nearby", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "Devices close to you appear here automatically over Wi-Fi or Bluetooth.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(8.dp))
-            SettingsCard {
-                Column(Modifier.fillMaxWidth()) {
-                    if (entries.isEmpty()) {
-                        Text(
-                            "Looking for nearby devices…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(16.dp),
-                        )
-                    } else {
-                        entries.forEachIndexed { index, entry ->
-                            if (index > 0) {
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            }
-                            PeerAddRow(
-                                name = entry.name,
-                                detail = entry.detail,
-                                kind = entry.kind,
-                                status = entry.status,
-                                onAdd = entry.onAdd,
-                            )
-                        }
-                    }
-                    if (bluetoothHint != null) {
-                        if (entries.isNotEmpty()) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        }
-                        Text(
-                            bluetoothHint,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(16.dp),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AddMethodRow(title: String, subtitle: String, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium,
-            )
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+    Column(Modifier.fillMaxWidth()) {
+        Text("Nearby", style = MaterialTheme.typography.titleMedium)
         Text(
-            "›",
-            style = MaterialTheme.typography.titleMedium,
+            "Devices on your Wi-Fi or Bluetooth appear here.",
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Spacer(Modifier.height(8.dp))
+        SettingsCard {
+            Column(Modifier.fillMaxWidth()) {
+                if (entries.isEmpty()) {
+                    Text(
+                        "Looking for nearby devices…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                } else {
+                    entries.forEachIndexed { index, entry ->
+                        if (index > 0) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                        PeerAddRow(
+                            name = entry.name,
+                            detail = entry.detail,
+                            kind = entry.kind,
+                            status = entry.status,
+                            onAdd = entry.onAdd,
+                        )
+                    }
+                }
+                if (bluetoothHint != null) {
+                    if (entries.isNotEmpty()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    }
+                    Text(
+                        bluetoothHint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        OutlinedButton(
+            onClick = onScanQr,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(painterResource(R.drawable.ic_qr_code), contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("Scan QR code")
+        }
     }
 }
 
@@ -5807,150 +5809,6 @@ private fun PeerAddRow(
     }
 }
 
-@Composable
-private fun BluetoothHint(text: String) {
-    Text(
-        text,
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(16.dp),
-    )
-}
-
-@Composable
-private fun PairingSection(
-    engine: MithaqEngine,
-    onAdded: (String, String) -> Unit,
-    onNotify: (String) -> Unit,
-) {
-    val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
-    var offer by remember { mutableStateOf<String?>(null) }
-    var code by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-
-    Text("6-character code", style = MaterialTheme.typography.titleMedium)
-    Text(
-        "Works over the internet when the other device is not nearby. You can also create a code and read it to them.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    Spacer(Modifier.height(16.dp))
-
-    if (offer == null) {
-        Button(
-            onClick = {
-                busy = true
-                scope.launch {
-                    engine.createPairingCode()
-                        .onSuccess { offer = it.code }
-                        .onFailure { onNotify(it.message ?: "Could not create a code") }
-                    busy = false
-                }
-            },
-            enabled = !busy,
-        ) { Text(if (busy) "Preparing…" else "Create a code") }
-    } else {
-        Text(
-            offer!!,
-            style = MaterialTheme.typography.headlineMedium,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Text(
-            "Share this code. It works once and expires in about 5 minutes.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                clipboard.setText(AnnotatedString(offer!!))
-                onNotify("Code copied")
-            }) { Text("Copy") }
-            TextButton(onClick = { offer = null }) { Text("New code") }
-        }
-    }
-
-    Spacer(Modifier.height(20.dp))
-    HorizontalDivider()
-    Spacer(Modifier.height(20.dp))
-    Text("Have a code?", style = MaterialTheme.typography.titleSmall)
-    Spacer(Modifier.height(8.dp))
-    OutlinedTextField(
-        value = code,
-        onValueChange = { code = it.uppercase().filter { c -> c.isLetterOrDigit() }.take(6) },
-        label = { Text("Code from the other device") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    Spacer(Modifier.height(12.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(
-            onClick = {
-                busy = true
-                scope.launch {
-                    engine.joinWithCode(code)
-                        .onSuccess { contact ->
-                            onAdded(contact.contactId, contact.displayName)
-                            onNotify("Connecting to ${contact.displayName}…")
-                        }
-                        .onFailure { onNotify(it.message ?: "Could not use that code") }
-                    busy = false
-                }
-            },
-            enabled = !busy && code.length == 6,
-        ) { Text(if (busy) "Connecting…" else "Connect") }
-    }
-}
-
-@Composable
-private fun IpSection(
-    ip: String,
-    onIpChange: (String) -> Unit,
-    onAdd: () -> Unit,
-) {
-    Text("Other device's IP", style = MaterialTheme.typography.titleMedium)
-    Text(
-        "Ask them to open Settings; the address is shown there.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    Spacer(Modifier.height(12.dp))
-    OutlinedTextField(
-        value = ip,
-        onValueChange = onIpChange,
-        label = { Text("IP address") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    Spacer(Modifier.height(16.dp))
-    Button(onClick = onAdd) { Text("Add") }
-}
-
-@Composable
-private fun InviteSection(
-    code: String,
-    onCodeChange: (String) -> Unit,
-    onAdd: () -> Unit,
-) {
-    Text("Invite code", style = MaterialTheme.typography.titleMedium)
-    Text(
-        "For devices that are not on the same Wi-Fi.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    Spacer(Modifier.height(12.dp))
-    OutlinedTextField(
-        value = code,
-        onValueChange = onCodeChange,
-        label = { Text("Paste code") },
-        minLines = 3,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    Spacer(Modifier.height(16.dp))
-    Button(onClick = onAdd, enabled = code.isNotBlank()) { Text("Add") }
-}
 
 private val bluetoothAddress = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 

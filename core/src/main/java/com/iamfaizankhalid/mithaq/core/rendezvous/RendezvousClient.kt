@@ -8,7 +8,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Client for the small Wisp-compatible rendezvous API. The server only swaps
+ * Client for the small rendezvous API. The server only swaps
  * opaque tickets between two devices; it never carries Mithaq traffic.
  *
  *   POST /v1/pairs                 {"ticket": "..."} -> {"code", "expires_at"}

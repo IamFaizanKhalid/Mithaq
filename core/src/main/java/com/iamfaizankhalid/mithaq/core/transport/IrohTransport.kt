@@ -226,7 +226,7 @@ class IrohTransport(
     }
 }
 
-/** The active path of a session, in the same terms Wisp reports it. */
+/** The active path of a session, described by transport and address. */
 data class ConnectionPathInfo(val kind: String, val address: String)
 
 /**

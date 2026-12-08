@@ -3,7 +3,7 @@ package com.iamfaizankhalid.mithaq.core.rendezvous
 import android.content.Context
 import org.json.JSONArray
 
-/** Saved rendezvous servers, with the Wisp-hosted one always available. */
+/** Saved rendezvous servers, with the public one always available. */
 class ServerStore(context: Context) {
     private val prefs = context.getSharedPreferences("mithaq_servers", Context.MODE_PRIVATE)
 

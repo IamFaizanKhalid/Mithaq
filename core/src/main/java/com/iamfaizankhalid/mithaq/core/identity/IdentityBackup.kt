@@ -14,7 +14,7 @@ import javax.crypto.spec.SecretKeySpec
  * protected format wraps the same data in AES-GCM using a PBKDF2 password.
  *
  * The version stays `v1` while the app is in development. Password protection
- * is signalled by the `v1e` prefix, matching Wisp: the encrypted key is a
+ * is signalled by the `v1e` prefix: the encrypted key is a
  * `salt | iv | tag | cipher` blob rather than the plain JSON payload, so it
  * always reads as a password-protected key.
  */

@@ -1088,7 +1088,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun isDiscoverable(): Boolean = discoverable
 
     /**
-     * Runs the Wisp-style connection test: network, rendezvous, local
+     * Runs the connection test: network, rendezvous, local
      * discovery, P2P transports, permissions and local identity.
      */
     suspend fun runDiagnostics(): List<DiagCheck> = withContext(Dispatchers.IO) {
