@@ -144,6 +144,7 @@ import com.iamfaizankhalid.mithaq.core.PathView
 import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
 import com.iamfaizankhalid.mithaq.service.MithaqNotifier
@@ -5496,7 +5497,7 @@ private fun AddContactDialog(
                             value = ip,
                             placeholder = engine.localSubnetPrefix(),
                             action = "Add",
-                            enabled = ip.isNotBlank(),
+                            enabled = isCompleteIpAddress(ip),
                             onValueChange = { ip = it },
                             onSubmit = ::addByIp,
                         )
@@ -5521,7 +5522,8 @@ private fun AddContactDialog(
                             value = invite,
                             placeholder = "Paste invite code",
                             action = "Add",
-                            enabled = invite.isNotBlank(),
+                            enabled = runCatching { InviteCode.parse(invite) }.isSuccess,
+                            multiline = true,
                             onValueChange = { invite = it },
                             onSubmit = ::addByInvite,
                         )
@@ -5542,6 +5544,7 @@ private fun AddFieldRow(
     onValueChange: (String) -> Unit,
     onSubmit: () -> Unit,
     center: Boolean = false,
+    multiline: Boolean = false,
 ) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
         Text(
@@ -5554,8 +5557,15 @@ private fun AddFieldRow(
             OutlinedTextField(
                 value = value,
                 onValueChange = onValueChange,
-                placeholder = { Text(placeholder) },
-                singleLine = true,
+                placeholder = {
+                    Text(
+                        placeholder,
+                        modifier = Modifier.fillMaxWidth(),
+                        textAlign = if (center) TextAlign.Center else TextAlign.Start,
+                    )
+                },
+                singleLine = !multiline,
+                minLines = if (multiline) 3 else 1,
                 textStyle = LocalTextStyle.current.copy(
                     textAlign = if (center) TextAlign.Center else TextAlign.Start,
                     letterSpacing = if (center) 4.sp else 0.sp,
@@ -5565,6 +5575,24 @@ private fun AddFieldRow(
             Spacer(Modifier.width(10.dp))
             Button(onClick = onSubmit, enabled = enabled) { Text(action) }
         }
+    }
+}
+
+/** A full IPv4 or IPv6 literal, not the partial prefix the field starts with. */
+private fun isCompleteIpAddress(value: String): Boolean {
+    val host = value.trim()
+    if (host.isEmpty()) return false
+    if (host.contains(':')) {
+        return (
+            runCatching { java.net.InetAddress.getByName(host) }.getOrNull()
+                is java.net.Inet6Address
+            )
+    }
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    return parts.all { part ->
+        part.isNotEmpty() && part.length <= 3 && part.all(Char::isDigit) &&
+            (part.toIntOrNull() ?: -1) in 0..255
     }
 }
 
