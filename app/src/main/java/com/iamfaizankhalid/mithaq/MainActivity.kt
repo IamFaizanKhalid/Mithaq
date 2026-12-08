@@ -90,6 +90,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -104,10 +105,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -119,6 +122,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.compose.runtime.DisposableEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -1094,6 +1098,30 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     }
 }
 
+/**
+ * Full-screen dialogs draw their own surface, so let them extend behind the
+ * system bars; content still pads itself for the bars.
+ */
+private val FullScreenDialogProps = androidx.compose.ui.window.DialogProperties(
+    usePlatformDefaultWidth = false,
+    decorFitsSystemWindows = false,
+)
+
+/** Match the dialog window's bar icons to the surface it draws. */
+@Composable
+private fun DialogSystemBars() {
+    val view = LocalView.current
+    val lightSurface = MaterialTheme.colorScheme.background.luminance() > 0.5f
+    SideEffect {
+        val window = (view.parent as? androidx.compose.ui.window.DialogWindowProvider)
+            ?.window ?: return@SideEffect
+        WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = lightSurface
+            isAppearanceLightNavigationBars = lightSurface
+        }
+    }
+}
+
 @Composable
 private fun navColors() = NavigationBarItemDefaults.colors(
     selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -1721,7 +1749,7 @@ private fun PhotoViewerDialog(imagePath: String, onDismiss: () -> Unit) {
     }
     Dialog(
         onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        properties = FullScreenDialogProps,
     ) {
         Box(
             Modifier
@@ -2904,7 +2932,7 @@ private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
 
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        properties = FullScreenDialogProps,
     ) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -3638,9 +3666,10 @@ private fun AppDetailsDialog(
     val connections = state.appConnections.filter { it.appId == app.appId }
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        properties = FullScreenDialogProps,
     ) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            DialogSystemBars()
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
@@ -3930,9 +3959,10 @@ private fun AutomationToggle(
 private fun ScreenDialog(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        properties = FullScreenDialogProps,
     ) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            DialogSystemBars()
             Column(Modifier.fillMaxSize().safeDrawingPadding()) { content() }
         }
     }
@@ -4341,9 +4371,10 @@ private fun PersonDialog(
 
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        properties = FullScreenDialogProps,
     ) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            DialogSystemBars()
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
@@ -4862,9 +4893,10 @@ private fun ContactDialog(
     var editingName by remember { mutableStateOf(false) }
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        properties = FullScreenDialogProps,
     ) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            DialogSystemBars()
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
@@ -5172,9 +5204,10 @@ private fun ContactPickerDialog(
 
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        properties = FullScreenDialogProps,
     ) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            DialogSystemBars()
             Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
@@ -5470,9 +5503,10 @@ private fun cleanRelayUrl(url: String): String {
 private fun DialogSurface(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        properties = FullScreenDialogProps,
     ) {
         Surface(Modifier.fillMaxSize().safeDrawingPadding(), color = MaterialTheme.colorScheme.background) {
+            DialogSystemBars()
             Column(Modifier.fillMaxSize().padding(20.dp)) { content() }
         }
     }
