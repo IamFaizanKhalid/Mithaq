@@ -3306,18 +3306,19 @@ private fun SettingsScreen(
 
         item {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 8.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 28.dp, bottom = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                BrandMark(size = 42.dp)
-                Spacer(Modifier.height(10.dp))
-                Text("Mithaq", style = MaterialTheme.typography.titleSmall)
+                BrandMark(size = 56.dp)
+                Spacer(Modifier.height(16.dp))
+                Text("Mithaq", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(4.dp))
                 Text(
                     "Covenant · Trust · Connection",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.secondary,
                 )
-                Spacer(Modifier.height(2.dp))
+                Spacer(Modifier.height(8.dp))
                 Text(
                     "Version ${BuildConfig.VERSION_NAME}",
                     style = MaterialTheme.typography.labelSmall,
@@ -4963,7 +4964,7 @@ private fun ContactDialog(
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             DeviceIcon(contact.deviceKind, size = 22)
-                            Spacer(Modifier.height(4.dp))
+                            Spacer(Modifier.height(10.dp))
                             Text(
                                 contact.displayName,
                                 style = MaterialTheme.typography.headlineSmall,
