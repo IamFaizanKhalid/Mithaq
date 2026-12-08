@@ -25,8 +25,10 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -72,6 +74,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -698,7 +701,6 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                         }
                         Text(
                             if (tab == Tab.CONTACTS) "Mithaq" else tab.label,
-                            fontWeight = FontWeight.SemiBold,
                         )
                     }
                 },
@@ -716,29 +718,42 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
+                    titleContentColor = MaterialTheme.colorScheme.onBackground,
+                    actionIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 ),
             )
         },
         bottomBar = {
-            NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
-                NavigationBarItem(
-                    selected = tab == Tab.CONTACTS,
-                    onClick = { tab = Tab.CONTACTS },
-                    icon = { Icon(Icons.Filled.Person, contentDescription = null) },
-                    label = { Text("Contacts") },
+            Column {
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
                 )
-                NavigationBarItem(
-                    selected = tab == Tab.APPS,
-                    onClick = { tab = Tab.APPS },
-                    icon = { Icon(Icons.Filled.List, contentDescription = null) },
-                    label = { Text("Apps") },
-                )
-                NavigationBarItem(
-                    selected = tab == Tab.SETTINGS,
-                    onClick = { tab = Tab.SETTINGS },
-                    icon = { Icon(Icons.Filled.Settings, contentDescription = null) },
-                    label = { Text("Settings") },
-                )
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    tonalElevation = 0.dp,
+                ) {
+                    NavigationBarItem(
+                        selected = tab == Tab.CONTACTS,
+                        onClick = { tab = Tab.CONTACTS },
+                        icon = { Icon(Icons.Filled.Person, contentDescription = null) },
+                        label = { Text("Contacts") },
+                        colors = navColors(),
+                    )
+                    NavigationBarItem(
+                        selected = tab == Tab.APPS,
+                        onClick = { tab = Tab.APPS },
+                        icon = { Icon(Icons.Filled.List, contentDescription = null) },
+                        label = { Text("Apps") },
+                        colors = navColors(),
+                    )
+                    NavigationBarItem(
+                        selected = tab == Tab.SETTINGS,
+                        onClick = { tab = Tab.SETTINGS },
+                        icon = { Icon(Icons.Filled.Settings, contentDescription = null) },
+                        label = { Text("Settings") },
+                        colors = navColors(),
+                    )
+                }
             }
         },
         floatingActionButton = {
@@ -1080,53 +1095,68 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
 }
 
 @Composable
+private fun navColors() = NavigationBarItemDefaults.colors(
+    selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    selectedTextColor = MaterialTheme.colorScheme.primary,
+    indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+)
+
+@Composable
 private fun SearchField(
     value: String,
     onValueChange: (String) -> Unit,
     placeholder: String,
 ) {
-    Column(Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                Icons.Filled.Search,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                RoundedCornerShape(16.dp),
             )
-            Spacer(Modifier.width(10.dp))
-            Box(Modifier.weight(1f)) {
-                if (value.isEmpty()) {
-                    Text(
-                        placeholder,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                BasicTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    modifier = Modifier.fillMaxWidth(),
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            Icons.Filled.Search,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(10.dp))
+        Box(Modifier.weight(1f)) {
+            if (value.isEmpty()) {
+                Text(
+                    placeholder,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (value.isNotEmpty()) {
-                IconButton(onClick = { onValueChange("") }, modifier = Modifier.size(28.dp)) {
-                    Icon(
-                        Icons.Filled.Close,
-                        contentDescription = "Clear search",
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                ),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (value.isNotEmpty()) {
+            IconButton(onClick = { onValueChange("") }, modifier = Modifier.size(28.dp)) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "Clear search",
+                    modifier = Modifier.size(16.dp),
+                )
             }
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     }
 }
 
@@ -1148,19 +1178,7 @@ private fun ContactsScreen(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(
-                Modifier
-                    .size(72.dp)
-                    .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    Icons.Filled.Person,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(36.dp),
-                )
-            }
+            BrandMark(size = 60.dp)
             Spacer(Modifier.height(20.dp))
             Text("No contacts yet", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(8.dp))
@@ -1263,6 +1281,11 @@ private fun RequestRow(
     onDeny: () -> Unit,
 ) {
     Card(
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f),
+        ),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.secondaryContainer,
         ),
@@ -1313,6 +1336,11 @@ private fun ContactGroupRow(
     Card(
         onClick = onToggle,
         modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+        ),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ),
@@ -1568,12 +1596,12 @@ private fun Avatar(
         return
     }
     val palette = listOf(
-        Color(0xFF14665B),
-        Color(0xFF3D5A80),
-        Color(0xFF7A5C3E),
-        Color(0xFF5B4B8A),
-        Color(0xFF8A4B5C),
-        Color(0xFF4B6B3C),
+        Color(0xFF0F4D3A),
+        Color(0xFF3F5E52),
+        Color(0xFF8B6A2E),
+        Color(0xFF5E6B62),
+        Color(0xFF6B5540),
+        Color(0xFF2E4A3F),
     )
     val color = palette[(name.hashCode() and 0x7fffffff) % palette.size]
     Box(
@@ -1783,6 +1811,11 @@ private fun BackupIdentityScreen(
             }
             item {
                 Card(
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.3f),
+                    ),
                     colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.tertiaryContainer,
                     ),
@@ -1888,7 +1921,14 @@ private fun BackupIdentityScreen(
             if (code.isNotBlank()) {
                 item {
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                        ),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        ),
                     ) {
                         Column(
                             Modifier.fillMaxWidth().padding(20.dp),
@@ -3210,11 +3250,17 @@ private fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                BrandMark(size = 40.dp)
-                Spacer(Modifier.height(8.dp))
+                BrandMark(size = 42.dp)
+                Spacer(Modifier.height(10.dp))
                 Text("Mithaq", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "Private connections · ${BuildConfig.VERSION_NAME}",
+                    "Covenant · Trust · Connection",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "Version ${BuildConfig.VERSION_NAME}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -3479,6 +3525,11 @@ private fun AppsScreen(
         if (state.apps.isEmpty()) {
             item {
                 Card(
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                    ),
                     colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     ),
@@ -3508,6 +3559,11 @@ private fun AppsScreen(
         items(apps, key = { it.appId }) { app ->
             Card(
                 modifier = Modifier.fillMaxWidth().clickable { selected = app },
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(
+                    1.dp,
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                ),
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                 ),
@@ -3599,6 +3655,9 @@ private fun AppDetailsDialog(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                )
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
@@ -3806,10 +3865,10 @@ private fun relativeTime(epochMs: Long): String {
 @Composable
 private fun SectionLabel(text: String) {
     Text(
-        text,
+        text.uppercase(),
         style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
+        color = MaterialTheme.colorScheme.secondary,
+        modifier = Modifier.padding(start = 6.dp, bottom = 8.dp),
     )
 }
 
@@ -3881,28 +3940,38 @@ private fun ScreenDialog(onDismiss: () -> Unit, content: @Composable () -> Unit)
 
 @Composable
 private fun ScreenHeader(title: String, onBack: () -> Unit, trailing: @Composable () -> Unit = {}) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton(onClick = onBack) {
-            Icon(
-                painterResource(R.drawable.ic_arrow_back),
-                contentDescription = "Back",
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    painterResource(R.drawable.ic_arrow_back),
+                    contentDescription = "Back",
+                )
+            }
+            Text(
+                title,
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.weight(1f),
             )
+            trailing()
         }
-        Text(
-            title,
-            style = MaterialTheme.typography.titleLarge,
-            modifier = Modifier.weight(1f),
+        HorizontalDivider(
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
         )
-        trailing()
     }
 }
 
 @Composable
 private fun SettingsCard(content: @Composable () -> Unit) {
     Card(
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+        ),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         ),
@@ -4075,8 +4144,8 @@ private fun SettingsLinkRow(title: String, subtitle: String, onClick: () -> Unit
     }
 }
 
-private val ActivePathGreen = Color(0xFF2E7D32)
-private val StandbyPathAmber = Color(0xFFB26A00)
+private val ActivePathGreen = Color(0xFF2F6B4F)
+private val StandbyPathAmber = Color(0xFFA47A2E)
 
 @Composable
 private fun PathRow(path: PathView) {
@@ -4289,6 +4358,9 @@ private fun PersonDialog(
                         modifier = Modifier.weight(1f),
                     )
                 }
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                )
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
@@ -4369,6 +4441,11 @@ private fun PersonDialog(
                     if (person.pendingIncoming) {
                         item {
                             Card(
+                                shape = RoundedCornerShape(20.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f),
+                                ),
                                 colors = CardDefaults.cardColors(
                                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                 ),
@@ -4809,6 +4886,9 @@ private fun ContactDialog(
                         )
                     }
                 }
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                )
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
@@ -4902,6 +4982,11 @@ private fun ContactDialog(
                     if (contact.pendingIncoming) {
                         item {
                             Card(
+                                shape = RoundedCornerShape(20.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f),
+                                ),
                                 colors = CardDefaults.cardColors(
                                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                 ),
@@ -5883,7 +5968,7 @@ private fun statusLabel(code: Int): String = when (code) {
 
 @Composable
 private fun statusColor(code: Int): Color = when (code) {
-    Reachability.REACHABLE -> Color(0xFF2E7D32)
+    Reachability.REACHABLE -> Color(0xFF2F6B4F)
     Reachability.CONNECTING -> MaterialTheme.colorScheme.tertiary
     else -> MaterialTheme.colorScheme.outlineVariant
 }

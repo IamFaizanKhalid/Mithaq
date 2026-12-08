@@ -99,12 +99,12 @@ object RequestPopup {
             context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dark = (context.resources.configuration.uiMode and
             Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        val surface = Color.parseColor(if (dark) "#1A211F" else "#FFFFFF")
-        val onSurface = Color.parseColor(if (dark) "#DEE4E1" else "#191C1B")
-        val secondary = Color.parseColor(if (dark) "#BEC9C6" else "#3F4947")
-        val primary = Color.parseColor(if (dark) "#9CD0C7" else "#14665B")
-        val onPrimary = Color.parseColor(if (dark) "#003731" else "#FFFFFF")
-        val error = Color.parseColor(if (dark) "#FFB4AB" else "#BA1A1A")
+        val surface = Color.parseColor(if (dark) "#10211A" else "#FCF9F2")
+        val onSurface = Color.parseColor(if (dark) "#E2E8E3" else "#17201C")
+        val secondary = Color.parseColor(if (dark) "#B8C5BD" else "#5A655F")
+        val primary = Color.parseColor(if (dark) "#A8D2BD" else "#0F4D3A")
+        val onPrimary = Color.parseColor(if (dark) "#0A2A1E" else "#FBF8F1")
+        val error = Color.parseColor(if (dark) "#FFB4AB" else "#A23B32")
         val density = context.resources.displayMetrics.density
         fun dp(value: Int): Int = (value * density).roundToInt()
 
@@ -114,6 +114,10 @@ object RequestPopup {
             background = GradientDrawable().apply {
                 cornerRadius = dp(24).toFloat()
                 setColor(surface)
+                setStroke(
+                    dp(1),
+                    Color.parseColor(if (dark) "#2E4037" else "#D8D1C3"),
+                )
             }
             elevation = dp(16).toFloat()
         }
@@ -123,7 +127,7 @@ object RequestPopup {
                 text = "Connection request"
                 textSize = 20f
                 setTextColor(onSurface)
-                typeface = Typeface.DEFAULT_BOLD
+                typeface = Typeface.create(Typeface.SERIF, Typeface.NORMAL)
             },
         )
         card.addView(
