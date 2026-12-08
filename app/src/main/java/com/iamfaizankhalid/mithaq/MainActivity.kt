@@ -3002,6 +3002,9 @@ private fun NatDiagnosticsScreen(
     val servers = remember(revision) { engine.stunServers() }
     val selected = remember(revision) { engine.selectedStunServer() }
     val result = state.nat
+    val preview = remember(revision, state.options.iroh, result?.ranAtEpochMs) {
+        engine.networkPreview()
+    }
 
     fun runTest() {
         if (!state.options.stun || running) return
@@ -3017,7 +3020,7 @@ private fun NatDiagnosticsScreen(
     }
 
     ScreenDialog(onDismiss = onDismiss) {
-        ScreenHeader("NAT & STUN", onDismiss)
+        ScreenHeader("STUN & NAT test", onDismiss)
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
@@ -3026,8 +3029,8 @@ private fun NatDiagnosticsScreen(
             item {
                 SettingsCard {
                     TransportToggle(
-                        title = "STUN",
-                        subtitle = "Discover the public address and NAT behaviour",
+                        title = "STUN tests",
+                        subtitle = "Measure the public address and NAT behaviour",
                         enabled = state.options.stun,
                         onEnabled = {
                             engine.setConnectionOptions(state.options.copy(stun = it))
@@ -3035,10 +3038,32 @@ private fun NatDiagnosticsScreen(
                         },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    AutomationToggle(
+                        title = "Update automatically",
+                        subtitle = "Refresh when the network changes",
+                        checked = state.options.stunAuto,
+                        enabled = state.options.stun,
+                        onChange = {
+                            engine.setConnectionOptions(state.options.copy(stunAuto = it))
+                            onNotify(if (it) "Automatic updates on" else "Automatic updates off")
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Text(
-                        "Off by default. No STUN request is sent until you enable this " +
-                            "and tap Run. Tests contact only the STUN servers listed here; " +
-                            "no Mithaq server is involved.",
+                        when {
+                            !state.options.stun ->
+                                "Off. No STUN request is sent until you enable this and " +
+                                    "tap Run. Tests contact only the STUN servers listed " +
+                                    "here; no Mithaq server is involved."
+                            state.options.stunAuto ->
+                                "On. STUN runs when you tap Run and automatically after " +
+                                    "the network changes. Tests contact only the STUN " +
+                                    "servers listed here; no Mithaq server is involved."
+                            else ->
+                                "On. STUN runs only when you tap Run; it does not probe " +
+                                    "in the background. Tests contact only the STUN " +
+                                    "servers listed here; no Mithaq server is involved."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(16.dp),
@@ -3047,7 +3072,47 @@ private fun NatDiagnosticsScreen(
             }
 
             item {
-                SectionLabel("Server")
+                Text(
+                    "STUN is the measuring tool. NAT is the result: it shows whether " +
+                        "this network gives the device a public address or shares one. " +
+                        "Local addresses, router mappings and Iroh also contribute.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            item {
+                SectionLabel("This network")
+                SettingsCard {
+                    LongInfoRow(
+                        "Local addresses",
+                        preview.localAddresses
+                            .map { it.substringBefore('%') }
+                            .joinToString("\n")
+                            .ifEmpty { "None found" },
+                    )
+                    val upnp = preview.upnp
+                    if (upnp != null) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        NatValueRow("Router mapping", upnp)
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    NatValueRow(
+                        "Iroh",
+                        when {
+                            preview.irohDirect.isNotEmpty() && preview.irohRelay != null ->
+                                "${preview.irohDirect.size} direct address(es), relay configured"
+                            preview.irohDirect.isNotEmpty() ->
+                                "${preview.irohDirect.size} direct address(es)"
+                            preview.irohRelay != null -> "Relay configured"
+                            else -> "Not available"
+                        },
+                    )
+                }
+            }
+
+            item {
+                SectionLabel("STUN server")
                 SettingsCard {
                     Column(Modifier.fillMaxWidth().padding(16.dp)) {
                         Box {
@@ -3159,7 +3224,7 @@ private fun NatDiagnosticsScreen(
             }
 
             item {
-                SectionLabel("Network test")
+                SectionLabel("NAT test")
                 SettingsCard {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -3284,24 +3349,6 @@ private fun NatDiagnosticsScreen(
                                             modifier = Modifier.padding(top = 2.dp),
                                         )
                                     }
-                                }
-                            }
-                        }
-                        if (result.notes.isNotEmpty()) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                                Text(
-                                    "Notes",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                result.notes.forEach { note ->
-                                    Text(
-                                        "· $note",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(top = 4.dp),
-                                    )
                                 }
                             }
                         }
@@ -3703,8 +3750,8 @@ private fun SettingsScreen(
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingsLinkRow(
-                    title = "NAT & STUN",
-                    subtitle = "Check the public address and NAT behaviour.",
+                    title = "STUN & NAT test",
+                    subtitle = "Measure the public address and NAT behaviour.",
                     onClick = onOpenNat,
                 )
             }
@@ -6037,10 +6084,13 @@ private fun connectionLabel(contact: ContactView): String {
 }
 
 private fun hostOnly(address: String): String {
-    if (address.startsWith("[")) {
-        return address.substringAfter("[").substringBefore("]").ifEmpty { address }
+    val host = if (address.startsWith("[")) {
+        address.substringAfter("[").substringBefore("]").ifEmpty { address }
+    } else {
+        address.substringBeforeLast(":").ifEmpty { address }
     }
-    return address.substringBeforeLast(":").ifEmpty { address }
+    // The `%wlan0` scope is local to this phone and meaningless on screen.
+    return host.substringBefore('%')
 }
 
 private fun relayHost(url: String): String = runCatching {

@@ -26,7 +26,7 @@ data class StunServer(
          * and explicitly runs a diagnostic.
          */
         val BUILT_IN: List<StunServer> = listOf(
-            StunServer("stun.l.google.com", 19302, true),
+            StunServer("stunserver2025.stunprotocol.org", 3478, true),
             StunServer("stun.cloudflare.com", 3478, true),
             StunServer("stun.nextcloud.com", 3478, true),
         )

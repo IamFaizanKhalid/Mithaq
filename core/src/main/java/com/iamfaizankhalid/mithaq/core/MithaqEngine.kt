@@ -24,6 +24,7 @@ import com.iamfaizankhalid.mithaq.core.net.NatConfidence
 import com.iamfaizankhalid.mithaq.core.net.NatDiagnostics
 import com.iamfaizankhalid.mithaq.core.net.NatDiagnosticsService
 import com.iamfaizankhalid.mithaq.core.net.NatTraversal
+import com.iamfaizankhalid.mithaq.core.net.NetworkPreview
 import com.iamfaizankhalid.mithaq.core.net.StunServer
 import com.iamfaizankhalid.mithaq.core.net.StunStore
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
@@ -168,8 +169,10 @@ data class ConnectionOptions(
     val rendezvous: Boolean = true,
     val iroh: Boolean = false,
     val relay: Boolean = true,
-    /** STUN is off by default and only ever runs from an explicit user test. */
+    /** STUN is off by default and never probes without explicit consent. */
     val stun: Boolean = false,
+    /** Optional: refresh the NAT result when the default network changes. */
+    val stunAuto: Boolean = false,
 )
 
 /** One physical route to a contact, for the contact details list. */
@@ -274,6 +277,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         iroh = prefs.getBoolean(KEY_USE_IROH, false),
         relay = prefs.getBoolean(KEY_USE_RELAY, true),
         stun = prefs.getBoolean(KEY_USE_STUN, false),
+        stunAuto = prefs.getBoolean(KEY_USE_STUN_AUTO, false),
     )
 
     @Volatile
@@ -298,6 +302,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val stunStore = StunStore(appContext)
     private val natDiagnostics = NatDiagnosticsService()
     private val natRun = AtomicInteger(0)
+    private var natAutoJob: kotlinx.coroutines.Job? = null
     @Volatile
     private var lastNat: NatDiagnostics? = null
     private val iroh = IrohTransport(appContext, scope, ::log)
@@ -535,10 +540,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
         }
         refresh()
+        scheduleNatAuto("start")
     }
 
     fun stop() {
         stopTransportMonitor()
+        cancelNatAuto()
         discardNatResult()
         nat.stop()
         connections.stop()
@@ -555,6 +562,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             as? android.net.ConnectivityManager ?: return
         val callback = object : android.net.ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: android.net.Network) {
+                scheduleNatAuto("network")
                 scope.launch {
                     connections.onNetworkAvailable()
                     // A new interface means new direct addresses. Give it a
@@ -850,6 +858,60 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         natRun.incrementAndGet()
         natDiagnostics.cancel()
         lastNat = null
+    }
+
+    /** Local facts available without contacting a STUN server. */
+    fun networkPreview(): NetworkPreview = NetworkPreview(
+        localAddresses = previewAddresses(),
+        upnp = nat.externalEndpoint()?.label(),
+        irohDirect = if (options.iroh) iroh.directAddresses() else emptyList(),
+        irohRelay = if (options.iroh) iroh.relayUrl() else null,
+    )
+
+    /** LAN addresses first; fall back to the cellular interface when there is no LAN. */
+    private fun previewAddresses(): List<String> {
+        val lan = localAddresses()
+        if (lan.isNotEmpty()) return lan
+        return runCatching {
+            java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { network ->
+                    network.inetAddresses.toList().mapNotNull { address ->
+                        if (address.isLoopbackAddress ||
+                            address.isMulticastAddress ||
+                            address.isLinkLocalAddress
+                        ) {
+                            null
+                        } else {
+                            address.hostAddress?.substringBefore('%')
+                        }
+                    }
+                }
+                .distinct()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun cancelNatAuto() {
+        natAutoJob?.cancel()
+        natAutoJob = null
+    }
+
+    /**
+     * Optional background refresh. It only runs when the user has enabled both
+     * STUN and automatic updates, so no probe happens from a default install.
+     */
+    private fun scheduleNatAuto(reason: String) {
+        if (!started || !options.stun || !options.stunAuto) return
+        cancelNatAuto()
+        natAutoJob = scope.launch {
+            // Network callbacks arrive in bursts (Wi-Fi, mobile, VPN); wait for
+            // the default route to settle before probing.
+            delay(2_000)
+            if (!started || !options.stun || !options.stunAuto) return@launch
+            log("stun: automatic test ($reason)")
+            runCatching { runNatDiagnostics() }
+                .onFailure { log("stun: automatic test failed: ${it.message}") }
+        }
     }
 
     /**
@@ -1309,6 +1371,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (globalIpv6 != null) DiagStatus.PASS else DiagStatus.SKIP,
             globalIpv6 ?: "No global IPv6 address; direct paths rely on IPv4",
         )
+        // The connection test is itself an explicit user action. When STUN is
+        // enabled it should actually test the path instead of only reporting
+        // that the setting is on.
+        if (options.stun) {
+            runCatching { runNatDiagnostics() }
+        }
         val lastNat = lastNat
         add(
             "NAT",
@@ -1611,9 +1679,17 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .putBoolean(KEY_USE_IROH, next.iroh)
             .putBoolean(KEY_USE_RELAY, next.relay)
             .putBoolean(KEY_USE_STUN, next.stun)
+            .putBoolean(KEY_USE_STUN_AUTO, next.stunAuto)
             .apply()
         // Switching STUN off must stop any test that is still probing.
-        if (!next.stun) discardNatResult()
+        if (!next.stun) {
+            cancelNatAuto()
+            discardNatResult()
+        } else if (next.stunAuto) {
+            scheduleNatAuto("settings")
+        } else {
+            cancelNatAuto()
+        }
         if (next.autoBluetooth && next.bluetooth && !ble.enabled()) {
             runCatching {
                 @Suppress("DEPRECATION")
@@ -1654,7 +1730,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         log(
             "settings: bluetooth=${next.bluetooth} wifi=${next.wifi} " +
                 "wifiDirect=${next.wifiDirect} rendezvous=${next.rendezvous} " +
-                "iroh=${next.iroh} relay=${next.relay} stun=${next.stun}",
+                "iroh=${next.iroh} relay=${next.relay} stun=${next.stun} " +
+                "stunAuto=${next.stunAuto}",
         )
         refresh()
     }
@@ -2843,6 +2920,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_USE_IROH = "useIroh"
         private const val KEY_USE_RELAY = "useRelay"
         private const val KEY_USE_STUN = "useStun"
+        private const val KEY_USE_STUN_AUTO = "useStunAuto"
         private val IPV4 = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
         private const val PAIRING_WINDOW_MS = 6 * 60_000L
         private const val KEY_REVOKED_APPS = "revokedApps"

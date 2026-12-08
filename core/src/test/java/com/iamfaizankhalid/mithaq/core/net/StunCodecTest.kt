@@ -170,7 +170,9 @@ class StunCodecTest {
     @Test
     fun builtInServersAreNotMithaqInfrastructure() {
         assertTrue(StunServer.BUILT_IN.isNotEmpty())
+        assertEquals("stunserver2025.stunprotocol.org", StunServer.BUILT_IN.first().host)
         assertTrue(StunServer.BUILT_IN.all { !it.host.contains("mithaq", ignoreCase = true) })
+        assertTrue(StunServer.BUILT_IN.none { it.host.contains("google", ignoreCase = true) })
     }
 
     private companion object {

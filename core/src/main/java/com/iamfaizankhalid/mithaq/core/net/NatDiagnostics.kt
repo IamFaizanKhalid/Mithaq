@@ -16,6 +16,17 @@ data class NatServerReport(
 )
 
 /**
+ * Local facts that exist without contacting a STUN server. They make the NAT
+ * screen useful before a test and show where the rest of the picture comes from.
+ */
+data class NetworkPreview(
+    val localAddresses: List<String>,
+    val upnp: String?,
+    val irohDirect: List<String>,
+    val irohRelay: String?,
+)
+
+/**
  * A diagnostic snapshot. Every field with a confidence also carries how it was
  * reached, so the UI can distinguish a measurement from an inference.
  * Absent information is represented by null or "Not determined", never by a
@@ -213,13 +224,6 @@ class NatDiagnosticsService(
             behavior?.notes?.let(::addAll)
             if (successful.size > 1 && consistent == false) {
                 add("Different STUN servers reported different public addresses.")
-            }
-            val mappedPorts = successful.mapNotNull { it.mapped }
-                .filter(::isIpv4Endpoint)
-                .map { it.substringAfterLast(':') }
-                .distinct()
-            if (mappedPorts.size > 1) {
-                add("Servers reported different mapped ports; the router may allocate a mapping per destination.")
             }
             if (public?.host?.contains(':') == true) {
                 add("The public mapping was IPv6; IPv4 NAT was not assessed.")
