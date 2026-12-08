@@ -138,6 +138,7 @@ import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
 import com.iamfaizankhalid.mithaq.service.MithaqNotifier
 import com.iamfaizankhalid.mithaq.service.MithaqService
+import com.iamfaizankhalid.mithaq.service.RequestPopup
 import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.core.transport.BleTransport
 import com.iamfaizankhalid.mithaq.ui.BrandMark
@@ -2983,14 +2984,45 @@ private fun SettingsScreen(
     var showAppLock by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
     var overlaysAllowed by remember { mutableStateOf(AndroidSettings.canDrawOverlays(context)) }
+    var popupsEnabled by remember { mutableStateOf(RequestPopup.isEnabled(context)) }
+    var requestingOverlay by rememberSaveable { mutableStateOf(false) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 overlaysAllowed = AndroidSettings.canDrawOverlays(context)
+                if (requestingOverlay && overlaysAllowed) {
+                    requestingOverlay = false
+                    RequestPopup.setEnabled(context, true)
+                    popupsEnabled = true
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun requestOverlayPermission() {
+        requestingOverlay = true
+        runCatching {
+            context.startActivity(
+                Intent(
+                    AndroidSettings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${context.packageName}"),
+                ),
+            )
+        }.onFailure { requestingOverlay = false }
+    }
+
+    fun setPopups(wanted: Boolean) {
+        if (!wanted) {
+            RequestPopup.setEnabled(context, false)
+            popupsEnabled = false
+        } else if (AndroidSettings.canDrawOverlays(context)) {
+            RequestPopup.setEnabled(context, true)
+            popupsEnabled = true
+        } else {
+            requestOverlayPermission()
+        }
     }
 
     LazyColumn(
@@ -3077,16 +3109,7 @@ private fun SettingsScreen(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
                     modifier = Modifier.fillMaxWidth()
-                        .clickable {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(
-                                        AndroidSettings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                        Uri.parse("package:${context.packageName}"),
-                                    ),
-                                )
-                            }
-                        }
+                        .clickable { setPopups(!(overlaysAllowed && popupsEnabled)) }
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -3096,19 +3119,21 @@ private fun SettingsScreen(
                             style = MaterialTheme.typography.bodyLarge,
                         )
                         Text(
-                            if (overlaysAllowed) {
-                                "On · requests appear over other apps"
-                            } else {
-                                "Off · tap to allow pop-ups over other apps"
+                            when {
+                                !overlaysAllowed ->
+                                    "Off · allow pop-ups over other apps"
+                                popupsEnabled ->
+                                    "On · requests appear over other apps"
+                                else ->
+                                    "Off · requests stay in notifications"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Text(
-                        if (overlaysAllowed) "On" else "›",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Switch(
+                        checked = overlaysAllowed && popupsEnabled,
+                        onCheckedChange = { setPopups(it) },
                     )
                 }
             }

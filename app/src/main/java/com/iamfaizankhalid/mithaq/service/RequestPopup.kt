@@ -25,6 +25,9 @@ import kotlin.math.roundToInt
  */
 object RequestPopup {
 
+    private const val PREFS = "mithaq_request_popup"
+    private const val KEY_ENABLED = "enabled"
+
     private data class Request(val personId: String, val name: String)
 
     data class Callbacks(
@@ -37,8 +40,27 @@ object RequestPopup {
     private var root: FrameLayout? = null
     private var callbacks: Callbacks? = null
 
+    private fun prefs(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /**
+     * Pop-ups are managed inside the app once the overlay permission exists.
+     * With no saved choice, keep the old behaviour: on whenever the permission
+     * has already been granted.
+     */
+    fun isEnabled(context: Context): Boolean {
+        val prefs = prefs(context)
+        if (prefs.contains(KEY_ENABLED)) return prefs.getBoolean(KEY_ENABLED, false)
+        return Settings.canDrawOverlays(context)
+    }
+
+    fun setEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
+        if (!enabled) dismissAll(context)
+    }
+
     fun show(context: Context, personId: String, name: String, callbacks: Callbacks) {
-        if (!Settings.canDrawOverlays(context)) return
+        if (!isEnabled(context) || !Settings.canDrawOverlays(context)) return
         this.callbacks = callbacks
         if (current?.personId == personId || queue.any { it.personId == personId }) return
         queue.addLast(Request(personId, name))
