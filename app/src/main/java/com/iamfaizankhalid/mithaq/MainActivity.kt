@@ -1464,7 +1464,7 @@ private fun DeviceRow(device: ContactView, onClick: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(start = 16.dp, end = 14.dp, top = 11.dp, bottom = 11.dp),
+            .padding(start = 28.dp, end = 14.dp, top = 11.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -1473,7 +1473,7 @@ private fun DeviceRow(device: ContactView, onClick: () -> Unit) {
         ) {
             DeviceIcon(device.deviceKind, size = 19)
         }
-        Spacer(Modifier.width(24.dp))
+        Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
                 device.displayName,
