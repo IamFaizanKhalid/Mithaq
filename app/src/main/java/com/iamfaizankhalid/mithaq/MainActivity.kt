@@ -5566,6 +5566,7 @@ private fun AddFieldRow(
                 },
                 singleLine = !multiline,
                 minLines = if (multiline) 3 else 1,
+                maxLines = if (multiline) 3 else 1,
                 textStyle = LocalTextStyle.current.copy(
                     textAlign = if (center) TextAlign.Center else TextAlign.Start,
                     letterSpacing = if (center) 4.sp else 0.sp,
