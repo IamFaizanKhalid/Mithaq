@@ -9,7 +9,15 @@ import org.json.JSONObject
 import java.io.File
 
 data class Endpoint(val host: String, val port: Int) {
-    fun label(): String = "$host:$port"
+    fun label(): String = if (host.contains(':')) "[$host]:$port" else "$host:$port"
+}
+
+/** True for a globally routable IPv6 unicast address (2000::/3). */
+private fun Endpoint.isGlobalIpv6(): Boolean {
+    if (!host.contains(':')) return false
+    val first = host.substringBefore(':')
+    val value = first.toIntOrNull(16) ?: return false
+    return value in 0x2000..0x3fff
 }
 
 data class Contact(
@@ -723,11 +731,16 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
 
     /** Adds a contact only if the key matches its claimed ContactID. */
     fun addFromInvite(invite: InviteCode.Parsed): AddContactResult {
+        // Prefer a globally routable IPv6 endpoint: an invite usually travels
+        // over the internet, where that is the only address without NAT. A
+        // ULA or link-local address is not portable, so it stays a fallback.
+        val endpoint = invite.endpoints.firstOrNull { it.isGlobalIpv6() }
+            ?: invite.endpoints.firstOrNull()
         val result = add(
             invite.contactId,
             invite.displayName,
             invite.publicKey,
-            invite.endpoints.firstOrNull(),
+            endpoint,
             approved = false,
             pendingOutgoing = true,
             deviceKind = invite.deviceKind,

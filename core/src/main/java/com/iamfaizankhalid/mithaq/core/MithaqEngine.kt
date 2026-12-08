@@ -47,6 +47,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.NetworkInterface
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
@@ -292,6 +293,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     @Volatile
     private var activePairing: PairingOffer? = null
     private val discovery = LanDiscovery(
+        context = appContext,
         identity = identity,
         localDisplayName = { displayName() },
         localDeviceKind = { localDeviceKind.id },
@@ -666,24 +668,39 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             ?: "Hidden by Android"
     }
 
-    /** Non-loopback IPv4 addresses this phone can be reached on locally. */
+    /** Non-loopback IPv4 and IPv6 addresses this phone can be reached on locally. */
     fun localAddresses(): List<String> = runCatching {
         val virtualPrefixes = listOf(
             "tun", "ppp", "rmnet", "r_rmnet", "dummy", "ipsec", "clat", "sit", "v4-", "v6-",
         )
-        val result = mutableListOf<String>()
+        val ipv4 = mutableListOf<String>()
+        val ipv6 = mutableListOf<String>()
+        val ipv6LinkLocal = mutableListOf<String>()
         java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .sortedBy { network ->
+                if (network.name.startsWith("wlan") || network.name.startsWith("swlan")) 0 else 1
+            }
             .filter { it.isUp && !it.isLoopback }
             .filter { network -> virtualPrefixes.none { network.name.startsWith(it) } }
             .forEach { network ->
                 network.inetAddresses.toList().forEach { address ->
-                    if (address.isLoopbackAddress || address.isLinkLocalAddress) return@forEach
-                    if (address !is java.net.Inet4Address) return@forEach
-                    val host = address.hostAddress?.substringBefore('%') ?: return@forEach
-                    result += host
+                    if (address.isLoopbackAddress || address.isMulticastAddress) return@forEach
+                    val host = address.hostAddress ?: return@forEach
+                    when {
+                        address is java.net.Inet4Address && !address.isLinkLocalAddress ->
+                            ipv4 += host
+                        // A link-local IPv6 address only routes with its
+                        // interface, so keep the scope id the socket needs.
+                        address is java.net.Inet6Address && address.isLinkLocalAddress ->
+                            ipv6LinkLocal += "${host.substringBefore('%')}%${network.name}"
+                        address is java.net.Inet6Address ->
+                            ipv6 += host.substringBefore('%')
+                    }
                 }
             }
-        result.distinct()
+        // IPv4 first: it is the most reliable on mixed networks. Global IPv6
+        // then link-local IPv6, which still works without a router.
+        (ipv4 + ipv6 + ipv6LinkLocal).distinct()
     }.getOrDefault(emptyList())
 
     fun relayServers(): List<String> = relayStore.servers()
@@ -893,8 +910,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun inviteCode(): String {
         val endpoints = buildList {
-            val host = localIpv4()
-            if (host != null && transport.port > 0) add(Endpoint(host, transport.port))
+            if (transport.port > 0) {
+                // Advertise every routable address, including global IPv6: a
+                // native IPv6 path needs no NAT and is the best chance of a
+                // direct connection across the internet.
+                localAddresses()
+                    .filterNot { it.startsWith("fe80", ignoreCase = true) }
+                    .forEach { add(Endpoint(it, transport.port)) }
+            }
         }
         return InviteCode.create(
             contactId = identity.contactId,
@@ -1123,6 +1146,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             "Wi-Fi radio",
             if (wifiDirect.enabled()) DiagStatus.PASS else DiagStatus.SKIP,
             if (wifiDirect.enabled()) "Enabled" else "Off",
+        )
+        val globalIpv6 = localAddresses().firstOrNull {
+            it.contains(':') && !it.startsWith("fe80", ignoreCase = true)
+        }
+        add(
+            "Network",
+            "IPv6",
+            if (globalIpv6 != null) DiagStatus.PASS else DiagStatus.SKIP,
+            globalIpv6 ?: "No global IPv6 address; direct paths rely on IPv4",
         )
         val btAdapter = runCatching {
             (appContext.getSystemService(Context.BLUETOOTH_SERVICE)

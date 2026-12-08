@@ -2362,7 +2362,11 @@ private fun QrShareScreen(
             ),
         )
     }
+    // Link-local IPv6 is scoped to this phone's interface, so its `%wlan0`
+    // suffix means nothing on the other device. Discovery finds those paths on
+    // its own; only addresses that are portable belong on the share screen.
     val localAddresses = engine.localAddresses()
+        .filterNot { it.startsWith("fe80", ignoreCase = true) }
     val statusText: String
     val statusColor: Color
     when {

@@ -12,6 +12,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.MulticastSocket
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
@@ -39,6 +41,7 @@ data class DiscoveredPeer(
  * known contacts are answered.
  */
 class LanDiscovery(
+    private val context: Context,
     private val identity: Identity,
     private val localDisplayName: () -> String,
     private val localDeviceKind: () -> String = { "" },
@@ -51,7 +54,12 @@ class LanDiscovery(
     private val log: (String) -> Unit,
 ) {
     @Volatile
-    private var socket: DatagramSocket? = null
+    private var socket: MulticastSocket? = null
+
+    @Volatile
+    private var joinedGroups: List<Pair<InetAddress, NetworkInterface>> = emptyList()
+
+    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
 
     @Volatile
     private var running = false
@@ -94,9 +102,11 @@ class LanDiscovery(
     fun start() {
         if (running) return
         val datagram = runCatching {
-            DatagramSocket(null).apply {
+            MulticastSocket(null).apply {
                 reuseAddress = true
                 broadcast = true
+                // Link-local discovery: one hop, never routed.
+                timeToLive = 1
                 bind(InetSocketAddress(DISCOVERY_PORT))
             }
         }.getOrElse {
@@ -105,6 +115,8 @@ class LanDiscovery(
         }
         socket = datagram
         running = true
+        acquireMulticastLock()
+        joinIpv6Multicast(datagram)
         Thread({ receiveLoop(datagram) }, "mithaq-discovery").apply {
             isDaemon = true
             start()
@@ -114,6 +126,14 @@ class LanDiscovery(
 
     fun stop() {
         running = false
+        joinedGroups.forEach { (group, network) ->
+            runCatching {
+                socket?.leaveGroup(InetSocketAddress(group, DISCOVERY_PORT), network)
+            }
+        }
+        joinedGroups = emptyList()
+        runCatching { multicastLock?.release() }
+        multicastLock = null
         runCatching { socket?.close() }
         socket = null
         returnEndpoints.clear()
@@ -141,7 +161,8 @@ class LanDiscovery(
                 delay(50)
                 synchronized(discovered) {
                     discovered.values.firstOrNull {
-                        it.lastSeenEpochMs >= started && it.endpoint.host == address.hostAddress
+                        it.lastSeenEpochMs >= started &&
+                            sameHost(it.endpoint.host, address.hostAddress)
                     }?.let { return@withContext it }
                 }
             }
@@ -211,12 +232,13 @@ class LanDiscovery(
     }
 
     private fun sendProbe(
-        socket: DatagramSocket,
+        socket: MulticastSocket,
         packet: ByteArray,
         known: List<Endpoint>,
     ) {
         val destinations = LinkedHashMap<String, InetAddress>()
         broadcastAddresses().forEach { destinations[it.hostAddress ?: ""] = it }
+        ipv6MulticastAddresses().forEach { destinations[it.hostAddress ?: ""] = it }
         known.forEach { endpoint ->
             runCatching { InetAddress.getByName(endpoint.host) }
                 .getOrNull()
@@ -229,7 +251,7 @@ class LanDiscovery(
         }
     }
 
-    private fun receiveLoop(socket: DatagramSocket) {
+    private fun receiveLoop(socket: MulticastSocket) {
         val buffer = ByteArray(2048)
         while (running && !socket.isClosed) {
             val packet = DatagramPacket(buffer, buffer.size)
@@ -247,7 +269,7 @@ class LanDiscovery(
         }
     }
 
-    private fun handleProbe(socket: DatagramSocket, packet: DatagramPacket, body: String) {
+    private fun handleProbe(socket: MulticastSocket, packet: DatagramPacket, body: String) {
         val (contactId, mappedPort) = parseProbe(body)
         if (contactId.isEmpty() || contactId == identity.contactId) return
         // Known contacts always get an answer. Unknown peers only learn about a
@@ -285,7 +307,9 @@ class LanDiscovery(
 
     private fun rememberReturn(contactId: String, address: InetAddress, port: Int) {
         val host = address.hostAddress ?: return
-        if (host == "0.0.0.0" || host.startsWith("127.") || host.startsWith("0:")) return
+        if (host == "0.0.0.0" || host == "::" || host == "::1" ||
+            host.startsWith("127.") || host.startsWith("0:")
+        ) return
         returnEndpoints[contactId] = TimedEndpoint(
             Endpoint(host, port),
             System.currentTimeMillis(),
@@ -356,8 +380,75 @@ class LanDiscovery(
         return addresses.toList()
     }
 
+    /**
+     * Sends the probe to a link-local IPv6 multicast group on every interface
+     * that has an IPv6 address. Each address is scoped to its interface, which
+     * is what the kernel needs to pick the outgoing link.
+     */
+    private fun ipv6MulticastAddresses(): List<InetAddress> {
+        val group = runCatching { InetAddress.getByName(IPV6_GROUP) }.getOrNull()
+            as? Inet6Address ?: return emptyList()
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback && it.supportsMulticast() }
+                .filter { network ->
+                    network.inetAddresses.toList().any { it is Inet6Address }
+                }
+                .mapNotNull { network ->
+                    runCatching {
+                        Inet6Address.getByAddress(null, group.address, network)
+                    }.getOrNull()
+                }
+        }.getOrDefault(emptyList())
+    }
+
+    /** Joins the probe group so answers and probes over IPv6 are received. */
+    private fun joinIpv6Multicast(socket: MulticastSocket) {
+        val group = runCatching { InetAddress.getByName(IPV6_GROUP) }.getOrNull() ?: return
+        val joined = mutableListOf<Pair<InetAddress, NetworkInterface>>()
+        runCatching {
+            NetworkInterface.getNetworkInterfaces().toList().forEach { network ->
+                if (!network.isUp || network.isLoopback || !network.supportsMulticast()) {
+                    return@forEach
+                }
+                if (network.inetAddresses.toList().none { it is Inet6Address }) return@forEach
+                runCatching {
+                    socket.joinGroup(InetSocketAddress(group, DISCOVERY_PORT), network)
+                    joined += group to network
+                }
+            }
+        }
+        joinedGroups = joined
+        if (joined.isNotEmpty()) {
+            log("discovery: IPv6 multicast on ${joined.size} interface(s)")
+        }
+    }
+
+    private fun sameHost(a: String?, b: String?): Boolean {
+        if (a == null || b == null) return false
+        return a.substringBefore('%').equals(b.substringBefore('%'), ignoreCase = true)
+    }
+
+    /**
+     * Android drops multicast packets unless the app holds a Wi-Fi multicast
+     * lock, which would also silence the IPv6 link-local probe group.
+     */
+    private fun acquireMulticastLock() {
+        val wifi = runCatching {
+            context.applicationContext.getSystemService(Context.WIFI_SERVICE)
+                as? android.net.wifi.WifiManager
+        }.getOrNull() ?: return
+        multicastLock = runCatching {
+            wifi.createMulticastLock("mithaq-discovery").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+    }
+
     companion object {
         const val DISCOVERY_PORT = 47820
+        private const val IPV6_GROUP = "ff02::4d54:4851"
         private const val PROBE_PREFIX_V1 = "MTHQ-DISC-1:"
         private const val PROBE_PREFIX_V2 = "MTHQ-DISC-2:"
         private const val RESPONSE_PREFIX = "MTHQ-RESP-1:"
