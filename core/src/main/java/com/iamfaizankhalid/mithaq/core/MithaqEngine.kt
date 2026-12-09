@@ -48,6 +48,7 @@ import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -1464,14 +1465,24 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     suspend fun runDiagnostics(
         onProgress: ((List<DiagCheck>) -> Unit)? = null,
     ): List<DiagCheck> = withContext(Dispatchers.IO) {
-        val checks = LinkedHashMap<String, DiagCheck>()
+        val checks = java.util.concurrent.ConcurrentHashMap<String, DiagCheck>()
+        val lock = Any()
         fun snapshot(): List<DiagCheck> = DIAGNOSTIC_PLAN.map { (group, label) ->
             checks["$group\u0000$label"]
                 ?: DiagCheck(group, label, DiagStatus.RUNNING, "Checking…")
         }
         fun add(group: String, label: String, status: Int, detail: String) {
-            checks["$group\u0000$label"] = DiagCheck(group, label, status, detail)
-            onProgress?.invoke(snapshot())
+            // Slow checks run alongside this one, so publish under a lock to
+            // keep snapshots in order.
+            synchronized(lock) {
+                checks["$group\u0000$label"] = DiagCheck(group, label, status, detail)
+                onProgress?.invoke(snapshot())
+            }
+        }
+        // Probe the network in the background; each row reports as soon as its
+        // own work returns instead of waiting for the slowest check.
+        val rendezvousProbe = async {
+            if (options.rendezvous) probe(servers.selected()) else null
         }
         val cm = appContext.getSystemService(android.net.ConnectivityManager::class.java)
         val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
@@ -1510,98 +1521,100 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (globalIpv6 != null) DiagStatus.PASS else DiagStatus.SKIP,
             globalIpv6 ?: "No global IPv6 address; direct paths rely on IPv4",
         )
-        // The connection test is itself an explicit user action. When STUN is
-        // enabled it should actually test the path instead of only reporting
-        // that the setting is on.
-        if (options.stun) {
-            runCatching { runNatDiagnostics() }
-        }
-        val lastNat = lastNat
-        add(
-            "NAT",
-            "STUN",
-            if (options.stun) DiagStatus.PASS else DiagStatus.SKIP,
+        // The test is itself an explicit user action, so an enabled STUN is
+        // measured here. It runs in its own coroutine: the network, DHT and
+        // transport rows finish and appear while STUN is still probing.
+        val natJob = launch {
             if (options.stun) {
-                "Enabled · ${stunStore.selected().label()}"
-            } else {
-                "Disabled in settings; no STUN request has been sent"
-            },
-        )
-        add(
-            "NAT",
-            "Public address",
-            when {
-                !options.stun -> DiagStatus.SKIP
-                lastNat == null -> DiagStatus.SKIP
-                lastNat.publicAddress != null -> DiagStatus.PASS
-                lastNat.error != null -> DiagStatus.FAIL
-                else -> DiagStatus.WARN
-            },
-            when {
-                !options.stun -> "Not measured"
-                lastNat == null -> "Run the NAT & STUN test to measure it"
-                lastNat.publicAddress != null ->
-                    "${lastNat.publicAddress}:${lastNat.publicPort}"
-                lastNat.error != null -> lastNat.error
-                else -> "No public mapping was observed"
-            },
-        )
-        add(
-            "NAT",
-            "NAT / CGNAT",
-            when {
-                !options.stun || lastNat == null -> DiagStatus.SKIP
-                lastNat.natConfidence == NatConfidence.CONFIRMED -> DiagStatus.PASS
-                lastNat.natConfidence == NatConfidence.ESTIMATED -> DiagStatus.WARN
-                else -> DiagStatus.SKIP
-            },
-            when {
-                !options.stun -> "Not tested"
-                lastNat == null -> "Not tested"
-                else -> "${lastNat.nat} · ${lastNat.natConfidence.label}"
-            },
-        )
-        add(
-            "NAT",
-            "UDP reachability",
-            when {
-                !options.stun || lastNat == null -> DiagStatus.SKIP
-                lastNat.publicAddress != null -> DiagStatus.PASS
-                lastNat.error != null -> DiagStatus.FAIL
-                else -> DiagStatus.WARN
-            },
-            when {
-                !options.stun -> "Not tested"
-                lastNat == null -> "Not tested"
-                else -> lastNat.udp
-            },
-        )
-        add(
-            "NAT",
-            "Mapping / filtering / hairpin",
-            if (!options.stun || lastNat == null) DiagStatus.SKIP else DiagStatus.PASS,
-            when {
-                !options.stun -> "Not tested"
-                lastNat == null -> "Not tested"
-                else -> buildString {
-                    append(lastNat.mappingBehavior)
-                    append(" · ")
-                    append(lastNat.filteringBehavior)
-                    append(" · ")
-                    append(lastNat.hairpinning)
-                }
-            },
-        )
-        add(
-            "NAT",
-            "Sources",
-            DiagStatus.SKIP,
-            if (lastNat == null) {
-                "Local network inspection"
-            } else {
-                lastNat.sources.joinToString(", ")
-            },
-        )
+                runCatching { runNatDiagnostics() }
+            }
+            val lastNat = lastNat
+            add(
+                "NAT",
+                "STUN",
+                if (options.stun) DiagStatus.PASS else DiagStatus.SKIP,
+                if (options.stun) {
+                    "Enabled · ${stunStore.selected().label()}"
+                } else {
+                    "Disabled in settings; no STUN request has been sent"
+                },
+            )
+            add(
+                "NAT",
+                "Public address",
+                when {
+                    !options.stun -> DiagStatus.SKIP
+                    lastNat == null -> DiagStatus.SKIP
+                    lastNat.publicAddress != null -> DiagStatus.PASS
+                    lastNat.error != null -> DiagStatus.FAIL
+                    else -> DiagStatus.WARN
+                },
+                when {
+                    !options.stun -> "Not measured"
+                    lastNat == null -> "Run the NAT & STUN test to measure it"
+                    lastNat.publicAddress != null ->
+                        "${lastNat.publicAddress}:${lastNat.publicPort}"
+                    lastNat.error != null -> lastNat.error
+                    else -> "No public mapping was observed"
+                },
+            )
+            add(
+                "NAT",
+                "NAT / CGNAT",
+                when {
+                    !options.stun || lastNat == null -> DiagStatus.SKIP
+                    lastNat.natConfidence == NatConfidence.CONFIRMED -> DiagStatus.PASS
+                    lastNat.natConfidence == NatConfidence.ESTIMATED -> DiagStatus.WARN
+                    else -> DiagStatus.SKIP
+                },
+                when {
+                    !options.stun -> "Not tested"
+                    lastNat == null -> "Not tested"
+                    else -> "${lastNat.nat} · ${lastNat.natConfidence.label}"
+                },
+            )
+            add(
+                "NAT",
+                "UDP reachability",
+                when {
+                    !options.stun || lastNat == null -> DiagStatus.SKIP
+                    lastNat.publicAddress != null -> DiagStatus.PASS
+                    lastNat.error != null -> DiagStatus.FAIL
+                    else -> DiagStatus.WARN
+                },
+                when {
+                    !options.stun -> "Not tested"
+                    lastNat == null -> "Not tested"
+                    else -> lastNat.udp
+                },
+            )
+            add(
+                "NAT",
+                "Mapping / filtering / hairpin",
+                if (!options.stun || lastNat == null) DiagStatus.SKIP else DiagStatus.PASS,
+                when {
+                    !options.stun -> "Not tested"
+                    lastNat == null -> "Not tested"
+                    else -> buildString {
+                        append(lastNat.mappingBehavior)
+                        append(" · ")
+                        append(lastNat.filteringBehavior)
+                        append(" · ")
+                        append(lastNat.hairpinning)
+                    }
+                },
+            )
+            add(
+                "NAT",
+                "Sources",
+                DiagStatus.SKIP,
+                if (lastNat == null) {
+                    "Local network inspection"
+                } else {
+                    lastNat.sources.joinToString(", ")
+                },
+            )
+        }
         val dhtStatus = dht.status()
         add(
             "DHT",
@@ -1640,20 +1653,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (btAdapter?.isEnabled == true) DiagStatus.PASS else DiagStatus.SKIP,
             if (btAdapter == null) "Not supported" else if (btAdapter.isEnabled) "Enabled" else "Off",
         )
-        if (!options.rendezvous) {
-            add("Rendezvous", "Pairing server", DiagStatus.SKIP, "Disabled in settings")
-        } else {
-            val url = servers.selected()
-            val reachable = probe(url)
-            add(
-                "Rendezvous",
-                "Pairing server",
-                if (reachable) DiagStatus.PASS else DiagStatus.FAIL,
-                if (reachable) url else "No response from $url",
-            )
-        }
         add(
-            "Rendezvous",
+            "Iroh",
             "Iroh endpoint",
             when {
                 !options.iroh -> DiagStatus.SKIP
@@ -1667,7 +1668,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             },
         )
         add(
-            "Rendezvous",
+            "Iroh",
             "Relay paths",
             if (!options.iroh) DiagStatus.SKIP else if (options.relay) DiagStatus.PASS else DiagStatus.WARN,
             when {
@@ -1756,6 +1757,21 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             DiagStatus.PASS,
             "${contacts.all().count { it.approved }} approved · ${contacts.all().size} total",
         )
+        // The pairing probe is the slowest local check; await it last so every
+        // other row has already reported.
+        if (!options.rendezvous) {
+            add("Pairing", "Pairing server", DiagStatus.SKIP, "Disabled in settings")
+        } else {
+            val url = servers.selected()
+            val reachable = rendezvousProbe.await() == true
+            add(
+                "Pairing",
+                "Pairing server",
+                if (reachable) DiagStatus.PASS else DiagStatus.FAIL,
+                if (reachable) url else "No response from $url",
+            )
+        }
+        natJob.join()
         snapshot()
     }
 
@@ -3097,29 +3113,32 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
          * slower checks (STUN, HTTP probe) finish.
          */
         private val DIAGNOSTIC_PLAN: List<Pair<String, String>> = listOf(
+            // Local and direct paths first: they are what a user can act on,
+            // and they answer without touching the network.
             "Network" to "Internet access",
             "Network" to "Wi-Fi radio",
             "Network" to "IPv6",
+            "Network" to "Bluetooth radio",
+            "Local" to "Discovery listener",
+            "Local" to "TCP listener",
+            "Local" to "Nearby visibility",
+            "Local" to "Identity",
+            "Local" to "Contacts",
+            "P2P" to "Wi-Fi Direct",
+            "P2P" to "Bluetooth",
+            "P2P" to "Active links",
+            "Iroh" to "Iroh endpoint",
+            "Iroh" to "Relay paths",
+            "DHT" to "Peer discovery",
+            "DHT" to "Bootstrap nodes",
+            // Slow or network-dependent checks come last.
             "NAT" to "STUN",
             "NAT" to "Public address",
             "NAT" to "NAT / CGNAT",
             "NAT" to "UDP reachability",
             "NAT" to "Mapping / filtering / hairpin",
             "NAT" to "Sources",
-            "DHT" to "Peer discovery",
-            "DHT" to "Bootstrap nodes",
-            "Network" to "Bluetooth radio",
-            "Rendezvous" to "Pairing server",
-            "Rendezvous" to "Iroh endpoint",
-            "Rendezvous" to "Relay paths",
-            "Local" to "Discovery listener",
-            "Local" to "TCP listener",
-            "Local" to "Nearby visibility",
-            "P2P" to "Wi-Fi Direct",
-            "P2P" to "Bluetooth",
-            "P2P" to "Active links",
-            "Local" to "Identity",
-            "Local" to "Contacts",
+            "Pairing" to "Pairing server",
         )
         // A STUN result is reused only briefly; a stale public address must
         // never be advertised as if it were current.
