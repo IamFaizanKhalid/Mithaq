@@ -96,13 +96,29 @@ process-wide singleton shared by the UI and the bound service.
 
 ### Iroh and STUN network exposure
 
-- Iroh is bound with the minimal preset plus the default relays. Mithaq does not
-  enable Iroh's n0 DNS/pkarr address discovery: tickets are exchanged over
-  Mithaq itself, so that discovery is redundant and its background DNS traffic
-  would leave the device without a user action.
+- Iroh is bound with the minimal preset. Relays are off by default, so the
+  endpoint only uses direct paths (LAN, global IPv6 or a mapped port) until the
+  user enables a relay. Mithaq does not enable Iroh's n0 DNS/pkarr address
+  discovery: tickets are exchanged over Mithaq itself, so that discovery is
+  redundant and its background DNS traffic would leave the device without a
+  user action.
 - STUN requests carry no key or contact ID. Each binding uses a random
   transaction ID from an ephemeral UDP port; the server learns only the NAT
   mapping.
+
+### Pairing codes and rendezvous
+
+- Rendezvous is off by default and only shortens an introduction to a code.
+  It requires Iroh, carries no traffic after pairing, and never sees plaintext.
+- The sender seals the ticket with AES-GCM using a key derived (PBKDF2) from a
+  12-character secret. The server assigns the six-character half of the code
+  and stores only the ciphertext; the secret half stays with the two devices.
+- A six-character code from an older client is treated as unsealed, so the
+  claim path stays backward compatible.
+- Invite codes include the Iroh ticket when Iroh is on, and the router-mapped
+  public IPv4 endpoint when UPnP/NAT-PMP opened one. STUN alone is not enough:
+  a public address with a closed port cannot be dialed. This gives server-free
+  internet pairing.
 
 ### Bluetooth transport (no Wi-Fi)
 

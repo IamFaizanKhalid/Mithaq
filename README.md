@@ -57,8 +57,17 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   current public endpoint or Iroh ticket through a user-configured Kademlia
   DHT. It carries no messages, does not traverse NAT, and Mithaq does not run
   or ship a public bootstrap node.
-- Iroh relays are used only when Iroh is enabled; Iroh's own DNS/pkarr address
-  discovery is disabled. STUN is opt-in and sends no key or contact ID.
+- Iroh relays are off by default: when Iroh is on, Mithaq uses direct paths
+  (LAN, global IPv6 or a mapped port) unless the user enables a relay. Iroh's
+  own DNS/pkarr address discovery is disabled. STUN is opt-in and sends no key
+  or contact ID.
+- Invite codes carry the Iroh ticket when Iroh is on, plus any router-mapped
+  public IPv4 endpoint (the port mapping is required; a STUN address alone does
+  not open the NAT). This lets a contact be added across the internet without
+  any rendezvous server.
+- Short pairing codes are optional and off by default. The ticket is sealed
+  with a secret that stays between the two devices, so the rendezvous server
+  only stores ciphertext and cannot read either endpoint.
 
 ## Documentation
 

@@ -2480,7 +2480,11 @@ private fun QrShareScreen(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     readyPairing.code.chunked(3).joinToString(" "),
-                                    style = MaterialTheme.typography.displaySmall,
+                                    style = if (readyPairing.code.length > 6) {
+                                        MaterialTheme.typography.headlineMedium
+                                    } else {
+                                        MaterialTheme.typography.displaySmall
+                                    },
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier.weight(1f),
@@ -2712,7 +2716,7 @@ private fun WifiSettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     TransportToggle(
                         title = "Wi-Fi Direct",
-                        subtitle = "Fallback only; Android asks the other device",
+                        subtitle = "Used automatically when you are both nearby",
                         enabled = state.options.wifiDirect,
                         onEnabled = {
                             engine.setConnectionOptions(state.options.copy(wifiDirect = it))
@@ -2785,8 +2789,13 @@ private fun IrohSettingsScreen(
                 SettingsCard {
                     TransportToggle(
                         title = "Rendezvous",
-                        subtitle = "Exchange one-time pairing codes",
+                        subtitle = if (state.options.iroh) {
+                            "Short code introduction; the server only sees ciphertext"
+                        } else {
+                            "Needs Iroh"
+                        },
                         enabled = state.options.rendezvous,
+                        available = state.options.iroh,
                         onEnabled = { engine.setConnectionOptions(state.options.copy(rendezvous = it)) },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -2797,7 +2806,8 @@ private fun IrohSettingsScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Used only to exchange one-time pairing codes. Messages never pass through this server.",
+                            "Only sealed pairing codes are exchanged here. The server " +
+                                "cannot read the ticket or any messages.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -2920,7 +2930,10 @@ private fun IrohSettingsScreen(
                     LongInfoRow("Active relay", engine.relayServer() ?: "None")
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Text(
-                        "n0 relays are included by default. Custom relays are added alongside them.",
+                        "Relays are off by default, so Iroh uses direct paths only. " +
+                            "Enabling this lets n0 relays coordinate a path and carry " +
+                            "traffic as a last resort. Custom relays are added alongside them. " +
+                            "Either way, Mithaq traffic stays end-to-end encrypted.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(16.dp),
@@ -2939,7 +2952,7 @@ private fun IrohSettingsScreen(
                         Column {
                             Text("n0 relays", style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                "Built in, automatic",
+                                "Built in, used only when Relay is on",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -3041,25 +3054,16 @@ private fun NatDiagnosticsScreen(
         ) {
             item {
                 SettingsCard {
-                    TransportToggle(
-                        title = "Enable STUN",
-                        subtitle = "Let Mithaq find this network's public address",
-                        enabled = state.options.stun,
-                        onEnabled = {
-                            engine.setConnectionOptions(state.options.copy(stun = it))
-                            onNotify(if (it) "STUN enabled" else "STUN disabled")
-                        },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Text(
                         if (state.options.stun) {
-                            "On. Mithaq uses STUN automatically when it needs your " +
-                                "public address, including after network changes. " +
+                            "STUN is on. Mithaq uses it automatically when it needs " +
+                                "your public address, including after network changes. " +
                                 "Requests go only to the servers listed here; no Mithaq " +
                                 "server is involved."
                         } else {
-                            "Off. Mithaq will not contact a STUN server. Enable this " +
-                                "to let it measure the public address automatically."
+                            "STUN is off. Mithaq will not contact a STUN server. " +
+                                "Turn it on from Settings → Connectivity to let it " +
+                                "measure the public address automatically."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3999,7 +4003,7 @@ private fun SettingsScreen(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
                     title = "Iroh",
-                    subtitle = "Direct and relayed connections across networks",
+                    subtitle = "Direct connections across networks; relay optional",
                     enabled = state.options.iroh,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
                     onOpen = onOpenIroh,
@@ -4681,6 +4685,7 @@ private fun TransportToggle(
     enabled: Boolean,
     onEnabled: (Boolean) -> Unit,
     onOpen: (() -> Unit)? = null,
+    available: Boolean = true,
 ) {
     Column(
         Modifier.fillMaxWidth()
@@ -4699,7 +4704,7 @@ private fun TransportToggle(
             if (onOpen != null) {
                 Text("›", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(end = 6.dp))
             }
-            Switch(checked = enabled, onCheckedChange = onEnabled)
+            Switch(checked = enabled, onCheckedChange = onEnabled, enabled = available)
         }
     }
 }
@@ -6242,16 +6247,16 @@ private fun AddContactDialog(
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         AddFieldRow(
-                            label = "6-character code",
+                            label = "Pairing code",
                             value = code,
-                            placeholder = "AB12CD",
+                            placeholder = "AB23CD",
                             action = if (busy) "Connecting…" else "Connect",
-                            enabled = code.length == 6 && !busy,
+                            enabled = (code.length == 6 || code.length == 18) && !busy,
                             center = true,
                             onValueChange = {
                                 code = it.uppercase()
                                     .filter { c -> c.isLetterOrDigit() }
-                                    .take(6)
+                                    .take(18)
                             },
                             onSubmit = ::joinByCode,
                         )

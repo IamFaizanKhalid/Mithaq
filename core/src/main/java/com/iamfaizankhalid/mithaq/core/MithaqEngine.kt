@@ -172,9 +172,15 @@ data class ConnectionOptions(
     val wifi: Boolean = true,
     val autoWifi: Boolean = false,
     val wifiDirect: Boolean = true,
-    val rendezvous: Boolean = true,
+    /** Optional short-code introduction. Off until the user asks for it. */
+    val rendezvous: Boolean = false,
     val iroh: Boolean = false,
-    val relay: Boolean = true,
+    /**
+     * Public relays are off by default. With relays off Iroh only uses direct
+     * paths (LAN, global IPv6 or a mapped port), so no third party is chosen
+     * on the user's behalf.
+     */
+    val relay: Boolean = false,
     /** STUN is off by default and never probes without explicit consent. */
     val stun: Boolean = false,
     /**
@@ -288,9 +294,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         wifi = prefs.getBoolean(KEY_USE_WIFI, true),
         autoWifi = prefs.getBoolean(KEY_AUTO_WIFI, false),
         wifiDirect = prefs.getBoolean(KEY_USE_WIFI_DIRECT, true),
-        rendezvous = prefs.getBoolean(KEY_USE_RENDEZVOUS, true),
+        rendezvous = prefs.getBoolean(KEY_USE_RENDEZVOUS, false),
         iroh = prefs.getBoolean(KEY_USE_IROH, false),
-        relay = prefs.getBoolean(KEY_USE_RELAY, true),
+        relay = prefs.getBoolean(KEY_USE_RELAY, false),
         stun = prefs.getBoolean(KEY_USE_STUN, false),
         dht = prefs.getBoolean(KEY_USE_DHT, false),
     )
@@ -1254,6 +1260,17 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 localAddresses()
                     .filterNot { it.startsWith("fe80", ignoreCase = true) }
                     .forEach { add(Endpoint(it, transport.port)) }
+                // A router mapping (UPnP/NAT-PMP) plus the public address STUN
+                // measured gives a usable IPv4 endpoint from outside. Without a
+                // mapping the local port is closed, so the address alone is not
+                // advertised.
+                val mappedPort = nat.externalPort().takeIf { it in 1..65535 }
+                if (mappedPort != null) {
+                    val mappedHost = nat.externalHost() ?: stunPublicAddress()
+                    if (mappedHost != null && isPublicHost(mappedHost)) {
+                        add(Endpoint(mappedHost, mappedPort))
+                    }
+                }
             }
         }
         return InviteCode.create(
@@ -1261,6 +1278,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             displayName = displayName(),
             publicKey = identity.publicKey,
             endpoints = endpoints,
+            // Carrying the ticket makes an invite work across the internet
+            // without any rendezvous server, as long as Iroh is on.
+            irohTicket = if (options.iroh) localIrohTicket() else null,
             deviceKind = localDeviceKind.id,
         )
     }
@@ -1357,6 +1377,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * Publishes this device's ticket under a short, one-time code. The code is
      * valid for a few minutes and can be used by exactly one other device.
      * Reopening Share reuses it until it expires.
+     *
+     * The ticket is sealed with a secret the server never sees, so the
+     * rendezvous operator only stores ciphertext. The full code shown to the
+     * user is the six characters the server assigned plus that secret.
      */
     suspend fun createPairingCode(force: Boolean = false): Result<PairingOffer> = runCatching {
         if (!force) currentPairingCode()?.let { return@runCatching it }
@@ -1364,11 +1388,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (!options.iroh) throw java.io.IOException("Iroh is disabled in settings")
         if (!iroh.awaitReady(25_000)) throw java.io.IOException("Internet connection is not ready")
         val ticket = localIrohTicket() ?: throw java.io.IOException("Internet connection is not ready")
+        val secret = RendezvousClient.newSecret()
+        val sealed = withContext(Dispatchers.Default) { RendezvousClient.seal(ticket, secret) }
         val client = RendezvousClient(servers.selected())
-        val offer = client.register(ticket)
+        val offer = client.register(sealed)
         pairingWindowUntil = System.currentTimeMillis() + PAIRING_WINDOW_MS
-        activePairing = PairingOffer(offer.code, offer.expiresAt)
-        log("pairing: code ${offer.code} created")
+        activePairing = PairingOffer(offer.code + secret, offer.expiresAt)
+        log("pairing: sealed code created")
         activePairing!!
     }.onFailure { log("pairing: could not create a code: ${it.message}") }
 
@@ -1379,10 +1405,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      */
     suspend fun joinWithCode(code: String): Result<Contact> = runCatching {
         if (!options.rendezvous) throw java.io.IOException("Rendezvous is disabled in settings")
-        val normalized = RendezvousClient.normalizeCode(code)
+        val (serverCode, secret) = RendezvousClient.split(code)
         if (!iroh.awaitReady(25_000)) throw java.io.IOException("Internet connection is not ready")
         val client = RendezvousClient(servers.selected())
-        val raw = client.claim(normalized)
+        val payload = client.claim(serverCode)
+        // A sealed blob needs the secret half of the code. A plain blob comes
+        // from an older client and is used as-is.
+        val raw = if (secret == null) {
+            payload
+        } else {
+            withContext(Dispatchers.Default) { RendezvousClient.open(payload, secret) }
+                ?: throw java.io.IOException("That code is not valid")
+        }
         val ticket = PairingTicket.parse(raw)
             ?: throw java.io.IOException("That code is no longer valid")
         if (ticket.contactId == identity.contactId) {
