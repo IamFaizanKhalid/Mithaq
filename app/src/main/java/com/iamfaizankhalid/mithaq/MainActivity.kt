@@ -57,12 +57,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -91,10 +94,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -122,6 +127,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -3398,17 +3404,25 @@ private fun NatValueRow(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
     // Seed every row up front so the screen is useful immediately; each row
     // turns from a spinner into its result as that check finishes.
     val checksFlow = remember { MutableStateFlow(engine.diagnosticPlan()) }
     val checks by checksFlow.collectAsStateWithLifecycle()
-    var running by remember { mutableStateOf(false) }
+    var running by remember { mutableStateOf(true) }
+    var lastRunAt by remember { mutableStateOf<Long?>(null) }
+    var pullRefreshing by remember { mutableStateOf(false) }
+    // The age in the summary is re-rendered every few seconds so it stays
+    // honest while the screen is open.
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    // A group starts open while it is running or has a problem, and folds away
+    // once everything in it passes. A tap overrides that.
+    val groupOpen = remember { mutableStateMapOf<String, Boolean>() }
     val scope = rememberCoroutineScope()
 
-    fun runChecks() {
-        if (running) return
+    fun startChecks() {
         running = true
         checksFlow.value = engine.diagnosticPlan()
         scope.launch {
@@ -3416,11 +3430,26 @@ private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
                 checksFlow.value = engine.runDiagnostics { checksFlow.value = it }
             } finally {
                 running = false
+                lastRunAt = System.currentTimeMillis()
             }
         }
     }
 
-    LaunchedEffect(Unit) { runChecks() }
+    fun runChecks() {
+        if (running) return
+        startChecks()
+    }
+
+    LaunchedEffect(Unit) { startChecks() }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(5_000)
+            now = System.currentTimeMillis()
+        }
+    }
+    LaunchedEffect(running) {
+        if (!running) pullRefreshing = false
+    }
 
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
@@ -3440,54 +3469,209 @@ private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
                         style = MaterialTheme.typography.titleLarge,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = { runChecks() }, enabled = !running) { Text("Run") }
+                    TextButton(onClick = { runChecks() }, enabled = !running) {
+                        Icon(
+                            Icons.Filled.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Re-run")
+                    }
                 }
-                val failures = checks.count { it.status == DiagStatus.FAIL }
-                val warnings = checks.count { it.status == DiagStatus.WARN }
-                if (!running) {
-                    Text(
-                        when {
-                            failures > 0 -> "$failures problem(s), $warnings warning(s)"
-                            warnings > 0 -> "$warnings warning(s)"
-                            else -> "Everything looks good"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = when {
-                            failures > 0 -> MaterialTheme.colorScheme.error
-                            warnings > 0 -> StandbyPathAmber
-                            else -> ActivePathGreen
-                        },
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-                    )
-                }
-                if (running) {
-                    Text(
-                        "Running checks…",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
-                    )
-                }
-                LazyColumn(
+                PullToRefreshBox(
+                    isRefreshing = pullRefreshing,
+                    onRefresh = {
+                        if (running) {
+                            pullRefreshing = false
+                        } else {
+                            pullRefreshing = true
+                            runChecks()
+                        }
+                    },
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    val groups = checks.map { it.group }.distinct()
-                    groups.forEach { group ->
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 8.dp,
+                            bottom = 24.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
                         item {
-                            SectionLabel(group)
-                            SettingsCard {
-                                checks.filter { it.group == group }.forEachIndexed { index, check ->
-                                    if (index > 0) {
-                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                    }
-                                    DiagnosticRow(check)
-                                }
+                            DiagnosticSummary(
+                                checks = checks,
+                                running = running,
+                                lastRunAt = lastRunAt,
+                                now = now,
+                            )
+                        }
+                        checks.map { it.group }.distinct().forEach { group ->
+                            val groupChecks = checks.filter { it.group == group }
+                            val status = diagnosticGroupStatus(groupChecks)
+                            val open = groupOpen[group] ?: (
+                                status == DiagStatus.RUNNING ||
+                                    status == DiagStatus.WARN ||
+                                    status == DiagStatus.FAIL
+                                )
+                            item(group) {
+                                DiagnosticGroupCard(
+                                    group = group,
+                                    checks = groupChecks,
+                                    status = status,
+                                    expanded = open,
+                                    onToggle = { groupOpen[group] = !open },
+                                )
                             }
                         }
                     }
-                    item { Spacer(Modifier.height(24.dp)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticSummary(
+    checks: List<DiagCheck>,
+    running: Boolean,
+    lastRunAt: Long?,
+    now: Long,
+) {
+    val passes = checks.count { it.status == DiagStatus.PASS }
+    val warnings = checks.count { it.status == DiagStatus.WARN }
+    val failures = checks.count { it.status == DiagStatus.FAIL }
+    val skipped = checks.count { it.status == DiagStatus.SKIP }
+    val overall = when {
+        running -> DiagStatus.RUNNING
+        failures > 0 -> DiagStatus.FAIL
+        warnings > 0 -> DiagStatus.WARN
+        else -> DiagStatus.PASS
+    }
+    val tint = diagnosticTint(overall)
+    val title = when {
+        running -> "Running checks…"
+        failures > 0 -> "$failures ${if (failures == 1) "failure" else "failures"}"
+        warnings > 0 -> "$warnings ${if (warnings == 1) "warning" else "warnings"}"
+        else -> "All checks passed"
+    }
+    val counts = buildString {
+        append("$passes pass · $warnings warn · $failures fail")
+        if (skipped > 0) append(" · $skipped skipped")
+    }
+    val subtitle = lastRunAt
+        ?.takeIf { !running }
+        ?.let { "$counts · ${diagnosticAge(it, now)}" }
+        ?: counts
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = tint.copy(alpha = 0.10f),
+        border = BorderStroke(0.8.dp, tint.copy(alpha = 0.45f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (running) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = tint,
+                )
+            } else {
+                DiagnosticStatusIcon(overall, iconSize = 20.dp)
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticGroupCard(
+    group: String,
+    checks: List<DiagCheck>,
+    status: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+        ),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        ),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth()
+                    .clickable(onClick = onToggle)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (status == DiagStatus.RUNNING) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Box(
+                        Modifier
+                            .size(10.dp)
+                            .background(diagnosticTint(status), CircleShape),
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    group,
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (expanded) "Collapse" else "Expand",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .rotate(if (expanded) 180f else 0f),
+                )
+            }
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                Column(Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    checks.forEachIndexed { index, check ->
+                        if (index > 0) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant
+                                    .copy(alpha = 0.5f),
+                            )
+                        }
+                        DiagnosticRow(check)
+                    }
                 }
             }
         }
@@ -3496,39 +3680,113 @@ private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
 
 @Composable
 private fun DiagnosticRow(check: DiagCheck) {
+    var expanded by remember(check.label) { mutableStateOf(false) }
+    val expandable = check.detail.length > 72
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth()
+            .then(
+                if (expandable) {
+                    Modifier.clickable { expanded = !expanded }
+                } else {
+                    Modifier
+                },
+            )
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Box(Modifier.width(26.dp)) {
-            if (check.status == DiagStatus.RUNNING) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    strokeWidth = 2.dp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                val (color, mark) = when (check.status) {
-                    DiagStatus.PASS -> ActivePathGreen to "✓"
-                    DiagStatus.WARN -> StandbyPathAmber to "!"
-                    DiagStatus.FAIL -> MaterialTheme.colorScheme.error to "✕"
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant to "–"
-                }
+        Box(Modifier.width(26.dp)) { DiagnosticStatusIcon(check.status) }
+        Column(Modifier.weight(1f)) {
+            Text(
+                check.label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (check.status == DiagStatus.SKIP) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+            )
+            if (check.detail.isNotEmpty()) {
                 Text(
-                    mark,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = color,
+                    check.detail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = if (expanded) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
                 )
             }
         }
-        Column(Modifier.weight(1f)) {
-            Text(check.label, style = MaterialTheme.typography.bodyMedium)
-            Text(
-                check.detail,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+        if (expandable) {
+            Icon(
+                Icons.Filled.KeyboardArrowDown,
+                contentDescription = if (expanded) "Collapse" else "Expand",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .size(18.dp)
+                    .rotate(if (expanded) 180f else 0f),
             )
         }
+    }
+}
+
+@Composable
+private fun DiagnosticStatusIcon(status: Int, iconSize: Dp = 18.dp) {
+    when (status) {
+        DiagStatus.RUNNING -> CircularProgressIndicator(
+            modifier = Modifier.size(iconSize - 2.dp),
+            strokeWidth = 2.dp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        DiagStatus.PASS -> Icon(
+            Icons.Filled.CheckCircle,
+            contentDescription = null,
+            tint = ActivePathGreen,
+            modifier = Modifier.size(iconSize),
+        )
+        DiagStatus.WARN -> Icon(
+            Icons.Filled.Warning,
+            contentDescription = null,
+            tint = StandbyPathAmber,
+            modifier = Modifier.size(iconSize),
+        )
+        DiagStatus.FAIL -> Icon(
+            Icons.Filled.Close,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.error,
+            modifier = Modifier.size(iconSize),
+        )
+        else -> Text(
+            "–",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun diagnosticTint(status: Int): Color = when (status) {
+    DiagStatus.PASS -> ActivePathGreen
+    DiagStatus.WARN -> StandbyPathAmber
+    DiagStatus.FAIL -> MaterialTheme.colorScheme.error
+    else -> MaterialTheme.colorScheme.onSurfaceVariant
+}
+
+private fun diagnosticGroupStatus(checks: List<DiagCheck>): Int = when {
+    checks.isEmpty() -> DiagStatus.RUNNING
+    checks.any { it.status == DiagStatus.FAIL } -> DiagStatus.FAIL
+    checks.any { it.status == DiagStatus.WARN } -> DiagStatus.WARN
+    checks.any { it.status == DiagStatus.RUNNING } -> DiagStatus.RUNNING
+    checks.all { it.status == DiagStatus.SKIP } -> DiagStatus.SKIP
+    else -> DiagStatus.PASS
+}
+
+private fun diagnosticAge(epochMs: Long, now: Long): String {
+    val seconds = ((now - epochMs) / 1000).coerceAtLeast(0)
+    return when {
+        seconds < 5 -> "just now"
+        seconds < 60 -> "${seconds}s ago"
+        seconds < 3_600 -> "${seconds / 60}m ago"
+        else -> "${seconds / 3_600}h ago"
     }
 }
 
