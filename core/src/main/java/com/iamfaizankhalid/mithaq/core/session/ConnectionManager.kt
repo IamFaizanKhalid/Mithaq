@@ -6,7 +6,6 @@ import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
-import com.iamfaizankhalid.mithaq.core.dht.DhtPeer
 import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
@@ -73,8 +72,6 @@ class ConnectionManager(
     private val wifiDirect: WifiP2pTransport,
     private val iroh: IrohTransport,
     private val localIrohTicket: () -> String?,
-    /** Optional DHT lookup. It only supplies addresses; it never dials by itself. */
-    private val dhtLookup: suspend (String) -> DhtPeer? = { null },
     private val pairingOpen: () -> Boolean = { false },
     private val localCard: () -> String,
     private val discoverable: () -> Boolean,
@@ -488,15 +485,6 @@ class ConnectionManager(
         contact.lastEndpoint?.let { known[it.label()] = it }
         discovery.returnEndpoint(contact.contactId)?.let { known[it.label()] = it }
 
-        // Optional DHT lookup. It is only an address source: it runs beside
-        // local probing, does not delay it, and a failed lookup simply leaves
-        // the other paths in place.
-        val dhtRecord = if (options().dht && (options().wifi || options().iroh)) {
-            scope.async { runCatching { dhtLookup(contact.contactId) }.getOrNull() }
-        } else {
-            null
-        }
-
         // Everything runs at once: a slow probe or a stale local address must
         // not delay the internet path, and whichever transport answers first
         // wins. Local paths get a short head start in the result so a nearby
@@ -528,38 +516,10 @@ class ConnectionManager(
                 runCatching { dialBluetoothFallback(contact) }.getOrNull()
             }
         }
-        val dhtAttempts = if (dhtRecord != null) {
-            listOf(
-                scope.async {
-                    if (!options().wifi) return@async null
-                    val peer = withTimeoutOrNull(DHT_LOOKUP_WAIT_MS) { dhtRecord.await() }
-                        ?: return@async null
-                    for (endpoint in peer.endpoints.take(MAX_DHT_DIALS)) {
-                        try {
-                            return@async dialAndHandshake(contact, endpoint)
-                        } catch (error: Exception) {
-                            host.onLog(
-                                "connect: ${contact.displayName} at DHT " +
-                                    "${endpoint.label()} failed: ${error.message}",
-                            )
-                        }
-                    }
-                    null
-                },
-            )
-        } else {
-            emptyList()
-        }
-        // A DHT record may carry an Iroh ticket when there is no live session
-        // to learn one from. Iroh still owns NAT traversal for that path. The
-        // ticket wait happens inside the iroh branch so it never delays the
-        // local or DHT direct attempts.
         val internetAttempts = if (options().iroh) {
             listOf(
                 scope.async {
-                    val ticket = contact.irohTicket ?: withTimeoutOrNull(DHT_LOOKUP_WAIT_MS) {
-                        dhtRecord?.await()?.irohTicket
-                    } ?: return@async null
+                    val ticket = contact.irohTicket ?: return@async null
                     // A network that just came up often drops the first dial;
                     // keep trying for as long as this attempt is allowed to run.
                     var last: Exception? = null
@@ -583,7 +543,7 @@ class ConnectionManager(
         } else {
             emptyList()
         }
-        val all = localAttempts + internetAttempts + dhtAttempts
+        val all = localAttempts + internetAttempts
         try {
             var winner = awaitFirst(all)
             host.onLog("connect: ${contact.displayName} branches done, winner=${winner?.transport?.label}")
@@ -606,7 +566,6 @@ class ConnectionManager(
             }
         } finally {
             all.forEach { it.cancel() }
-            dhtRecord?.cancel()
         }
         noteReachabilityFailure(contact.contactId)
         setReachability(contact.contactId, Reachability.UNREACHABLE)
@@ -2131,8 +2090,6 @@ class ConnectionManager(
         private const val CONNECT_ATTEMPT_TIMEOUT_MS = 45_000L
         private const val IROH_DIAL_ATTEMPTS = 2
         private const val IROH_DIAL_BACKOFF_MS = 1_500L
-        private const val DHT_LOOKUP_WAIT_MS = 3_000L
-        private const val MAX_DHT_DIALS = 3
         private const val LOCAL_PREFERENCE_MS = 1_500L
         private const val BLE_FRESHNESS_MS = 15_000L
         private const val P2P_PASSIVE_WAIT_MS = 5_000L

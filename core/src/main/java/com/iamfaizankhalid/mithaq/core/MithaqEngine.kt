@@ -15,11 +15,6 @@ import com.iamfaizankhalid.mithaq.core.contacts.PersonStore
 import com.iamfaizankhalid.mithaq.core.contacts.ProfileStore
 import com.iamfaizankhalid.mithaq.core.contacts.RequestNotifier
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
-import com.iamfaizankhalid.mithaq.core.dht.DhtAddresses
-import com.iamfaizankhalid.mithaq.core.dht.DhtPeer
-import com.iamfaizankhalid.mithaq.core.dht.DhtStatus
-import com.iamfaizankhalid.mithaq.core.dht.DhtStore
-import com.iamfaizankhalid.mithaq.core.dht.KademliaDht
 import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
@@ -183,12 +178,6 @@ data class ConnectionOptions(
     val relay: Boolean = false,
     /** STUN is off by default and never probes without explicit consent. */
     val stun: Boolean = false,
-    /**
-     * Decentralized peer discovery. Off by default and not a transport: it
-     * only supplies addresses, so NAT traversal and connectivity are
-     * unchanged.
-     */
-    val dht: Boolean = false,
 )
 
 /** One physical route to a contact, for the contact details list. */
@@ -263,8 +252,6 @@ data class EngineSnapshot(
     val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
     /** Last explicit NAT/STUN diagnostic snapshot, if a test was run. */
     val nat: NatDiagnostics? = null,
-    /** Optional decentralized discovery state. */
-    val dht: DhtStatus = DhtStatus(),
 )
 
 /**
@@ -298,7 +285,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         iroh = prefs.getBoolean(KEY_USE_IROH, false),
         relay = prefs.getBoolean(KEY_USE_RELAY, false),
         stun = prefs.getBoolean(KEY_USE_STUN, false),
-        dht = prefs.getBoolean(KEY_USE_DHT, false),
     )
 
     @Volatile
@@ -321,14 +307,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     )
     private val nat = NatTraversal(appContext, ::log)
     private val stunStore = StunStore(appContext)
-    private val dhtStore = DhtStore(appContext)
-    private val dht = KademliaDht(
-        scope = scope,
-        selfPublicKey = identity.publicKey,
-        addressProvider = ::dhtAddresses,
-        irohTicketProvider = { if (options.iroh) localIrohTicket() else null },
-        log = ::log,
-    )
     private val natDiagnostics = NatDiagnosticsService()
     private val natRun = AtomicInteger(0)
     private var natAutoJob: kotlinx.coroutines.Job? = null
@@ -370,7 +348,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         wifiDirect = wifiDirect,
         iroh = iroh,
         localIrohTicket = { localIrohTicket() },
-        dhtLookup = ::lookupDhtPeer,
         pairingOpen = ::pairingOpen,
         localCard = { inviteCode() },
         discoverable = ::isVisible,
@@ -575,11 +552,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             scope.launch {
                 if (iroh.awaitReady(30_000)) {
                     connections.broadcastEndpointInfo()
-                    if (options.dht) dht.publishSelf()
                 }
             }
         }
-        if (options.dht) dht.start(dhtStore.bootstrap())
         refresh()
         scheduleNatAuto("start")
     }
@@ -588,7 +563,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         stopTransportMonitor()
         cancelNatAuto()
         discardNatResult()
-        dht.stop()
         nat.stop()
         connections.stop()
         started = false
@@ -605,7 +579,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val callback = object : android.net.ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: android.net.Network) {
                 scheduleNatAuto("network")
-                if (options.dht) dht.onNetworkChanged()
                 scope.launch {
                     connections.onNetworkAvailable()
                     // A new interface means new direct addresses. Give it a
@@ -619,7 +592,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
 
             override fun onLost(network: android.net.Network) {
-                if (options.dht) dht.onNetworkChanged()
                 scope.launch {
                     checkWifi()
                     delay(2_000)
@@ -936,69 +908,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 }
                 .distinct()
         }.getOrDefault(emptyList())
-    }
-
-    /** Optional DHT lookup for a known contact's current endpoints. */
-    suspend fun lookupDhtPeer(contactId: String): DhtPeer? {
-        if (!options.dht) return null
-        val contact = contacts.get(contactId) ?: return null
-        return dht.lookup(contact.publicKey)
-    }
-
-    fun dhtStatus(): DhtStatus = dht.status()
-
-    fun dhtBootstrapNodes(): List<Endpoint> = dhtStore.bootstrap()
-
-    fun addDhtBootstrap(text: String): Boolean {
-        val endpoint = DhtAddresses.parse(text) ?: return false
-        if (!dhtStore.add(endpoint)) return false
-        dht.setBootstrapNodes(dhtStore.bootstrap())
-        refresh()
-        return true
-    }
-
-    fun removeDhtBootstrap(text: String): Boolean {
-        val endpoint = DhtAddresses.parse(text) ?: return false
-        if (!dhtStore.remove(endpoint)) return false
-        dht.setBootstrapNodes(dhtStore.bootstrap())
-        refresh()
-        return true
-    }
-
-    suspend fun publishDhtNow(): Int {
-        val accepted = runCatching { dht.publishSelf() }.getOrDefault(0)
-        refresh()
-        return accepted
-    }
-
-    suspend fun refreshDhtNow(): Boolean {
-        val ok = runCatching { dht.refreshNow() }.getOrDefault(false)
-        refresh()
-        return ok
-    }
-
-    /**
-     * Public endpoints to advertise in the DHT. Private LAN addresses are
-     * deliberately excluded: they are useless across the internet and would
-     * leak local topology. Iroh's own ticket carries whatever it needs.
-     */
-    private fun dhtAddresses(): List<Endpoint> {
-        val port = transport.port
-        if (port <= 0) return emptyList()
-        val addresses = LinkedHashMap<String, Endpoint>()
-        // A router mapping gives the external TCP port; STUN can supply the
-        // public address when the router reported the mapping without one.
-        val mappedPort = nat.externalPort().takeIf { it in 1..65535 }
-        val mappedHost = nat.externalHost() ?: stunPublicAddress()
-        if (mappedPort != null && mappedHost != null) {
-            val endpoint = Endpoint(mappedHost, mappedPort)
-            if (DhtAddresses.isUsable(endpoint, false)) addresses[endpoint.label()] = endpoint
-        }
-        for (label in localAddresses()) {
-            val endpoint = Endpoint(label.substringBefore('%'), port)
-            if (DhtAddresses.isUsable(endpoint, false)) addresses[endpoint.label()] = endpoint
-        }
-        return addresses.values.toList()
     }
 
     /**
@@ -1531,7 +1440,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             globalIpv6 ?: "No global IPv6 address; direct paths rely on IPv4",
         )
         // The test is itself an explicit user action, so an enabled STUN is
-        // measured here. It runs in its own coroutine: the network, DHT and
+        // measured here. It runs in its own coroutine: the network and
         // transport rows finish and appear while STUN is still probing.
         val natJob = launch {
             if (options.stun) {
@@ -1624,34 +1533,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 },
             )
         }
-        val dhtStatus = dht.status()
-        add(
-            "DHT",
-            "Peer discovery",
-            when {
-                !options.dht -> DiagStatus.SKIP
-                dhtStatus.running && dhtStatus.bootstrapped -> DiagStatus.PASS
-                dhtStatus.running -> DiagStatus.WARN
-                else -> DiagStatus.FAIL
-            },
-            when {
-                !options.dht -> "Disabled in settings; no DHT traffic"
-                !dhtStatus.running -> "Not started"
-                dhtStatus.bootstrapped -> "Running · ${dhtStatus.nodes} node(s), ${dhtStatus.records} record(s)"
-                else -> "Running · not bootstrapped yet"
-            },
-        )
-        val dhtBootstrap = dhtStore.bootstrap()
-        add(
-            "DHT",
-            "Bootstrap nodes",
-            if (!options.dht) DiagStatus.SKIP else if (dhtBootstrap.isEmpty()) DiagStatus.WARN else DiagStatus.PASS,
-            when {
-                !options.dht -> "Not used"
-                dhtBootstrap.isEmpty() -> "None configured; DHT cannot leave the local network"
-                else -> dhtBootstrap.joinToString(", ") { it.label() }
-            },
-        )
         val btAdapter = runCatching {
             (appContext.getSystemService(Context.BLUETOOTH_SERVICE)
                 as android.bluetooth.BluetoothManager).adapter
@@ -1871,18 +1752,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .putBoolean(KEY_USE_IROH, next.iroh)
             .putBoolean(KEY_USE_RELAY, next.relay)
             .putBoolean(KEY_USE_STUN, next.stun)
-            .putBoolean(KEY_USE_DHT, next.dht)
             .apply()
-        if (next.dht != previous.dht) {
-            if (next.dht) {
-                dht.start(dhtStore.bootstrap())
-            } else {
-                dht.stop()
-            }
-        } else if (next.dht && next.iroh != previous.iroh) {
-            // An Iroh switch can change whether a ticket is available.
-            scope.launch { runCatching { dht.publishSelf() } }
-        }
         // Switching STUN on starts automatic measuring; switching it off stops
         // any probe that is still running.
         if (!next.stun) {
@@ -1925,7 +1795,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 scope.launch {
                     if (iroh.awaitReady(30_000)) {
                         connections.broadcastEndpointInfo()
-                        if (options.dht) dht.publishSelf()
                     }
                 }
             }
@@ -1934,8 +1803,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         log(
             "settings: bluetooth=${next.bluetooth} wifi=${next.wifi} " +
                 "wifiDirect=${next.wifiDirect} rendezvous=${next.rendezvous} " +
-                "iroh=${next.iroh} relay=${next.relay} stun=${next.stun} " +
-                "dht=${next.dht}",
+                "iroh=${next.iroh} relay=${next.relay} stun=${next.stun}",
         )
         refresh()
     }
@@ -3072,7 +2940,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             photoSync = photoSync,
             deviceKind = localDeviceKind,
             nat = lastNat,
-            dht = dht.status(),
         )
     }
 
@@ -3097,7 +2964,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         photoSync = photoSync,
         deviceKind = localDeviceKind,
         nat = lastNat,
-        dht = dht.status(),
     )
 
     companion object {
@@ -3138,8 +3004,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             "P2P" to "Active links",
             "Iroh" to "Iroh endpoint",
             "Iroh" to "Relay paths",
-            "DHT" to "Peer discovery",
-            "DHT" to "Bootstrap nodes",
             // Slow or network-dependent checks come last.
             "NAT" to "STUN",
             "NAT" to "Public address",
@@ -3163,7 +3027,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_USE_IROH = "useIroh"
         private const val KEY_USE_RELAY = "useRelay"
         private const val KEY_USE_STUN = "useStun"
-        private const val KEY_USE_DHT = "useDht"
         private val IPV4 = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
         private const val PAIRING_WINDOW_MS = 6 * 60_000L
         private const val KEY_REVOKED_APPS = "revokedApps"

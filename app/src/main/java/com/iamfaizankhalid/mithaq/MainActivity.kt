@@ -284,7 +284,6 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showNat by remember { mutableStateOf(false) }
-    var showDht by remember { mutableStateOf(false) }
     var showIroh by remember { mutableStateOf(false) }
     var showBluetoothSettings by remember { mutableStateOf(false) }
     var showWifiSettings by remember { mutableStateOf(false) }
@@ -811,7 +810,6 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 onNotify = ::notify,
                 onOpenDiagnostics = { showDiagnostics = true },
                 onOpenNat = { showNat = true },
-                onOpenDht = { showDht = true },
                 onOpenIroh = { showIroh = true },
                 onOpenBluetooth = { showBluetoothSettings = true },
                 onOpenWifi = { showWifiSettings = true },
@@ -859,15 +857,6 @@ private fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             state = state,
             engine = engine,
             onDismiss = { showNat = false },
-            onNotify = ::notify,
-        )
-    }
-
-    if (showDht) {
-        DhtSettingsScreen(
-            state = state,
-            engine = engine,
-            onDismiss = { showDht = false },
             onNotify = ::notify,
         )
     }
@@ -3410,252 +3399,6 @@ private fun NatValueRow(
 }
 
 @Composable
-private fun DhtSettingsScreen(
-    state: EngineSnapshot,
-    engine: MithaqEngine,
-    onDismiss: () -> Unit,
-    onNotify: (String) -> Unit,
-) {
-    var revision by remember { mutableStateOf(0) }
-    var tick by remember { mutableStateOf(0) }
-    var newBootstrap by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
-    val bootstrap = remember(revision, state.options.dht) { engine.dhtBootstrapNodes() }
-    val status = remember(tick, state.options.dht) { engine.dhtStatus() }
-
-    // The node keeps discovering in the background, so refresh the visible
-    // counters while this screen is open instead of showing a stale snapshot.
-    LaunchedEffect(state.options.dht) {
-        while (true) {
-            delay(2_000)
-            if (state.options.dht) tick++
-        }
-    }
-
-    fun addBootstrap() {
-        val text = newBootstrap.trim()
-        if (text.isEmpty()) return
-        if (engine.addDhtBootstrap(text)) {
-            newBootstrap = ""
-            revision++
-            onNotify("Bootstrap node added")
-        } else {
-            onNotify("Enter a literal IP and port, such as 203.0.113.8:47821")
-        }
-    }
-
-    ScreenDialog(onDismiss = onDismiss) {
-        ScreenHeader("DHT peer discovery", onDismiss)
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item {
-                SettingsCard {
-                    TransportToggle(
-                        title = "DHT discovery",
-                        subtitle = "Find contacts without a central server",
-                        enabled = state.options.dht,
-                        onEnabled = {
-                            engine.setConnectionOptions(state.options.copy(dht = it))
-                            onNotify(if (it) "DHT enabled" else "DHT disabled")
-                        },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Text(
-                        "Off by default. When enabled, Mithaq joins a small UDP Kademlia " +
-                            "DHT using only the bootstrap nodes below. A record carries a " +
-                            "public identity key, public transport addresses, an optional " +
-                            "Iroh ticket and an expiry; never names, messages or contact " +
-                            "lists. Private LAN addresses are not published. The DHT only " +
-                            "finds addresses: it does not traverse NAT or guarantee a " +
-                            "connection.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
-                    )
-                }
-            }
-
-            item {
-                SectionLabel("Status")
-                SettingsCard {
-                    InfoRow(
-                        "State",
-                        when {
-                            !state.options.dht -> "Disabled"
-                            status.running && status.bootstrapped -> "Running"
-                            status.running && bootstrap.isEmpty() -> "No bootstrap node"
-                            status.running -> "Joining"
-                            else -> "Stopped"
-                        },
-                    )
-                    if (status.nodeId.isNotEmpty()) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        InfoRow("Node ID", status.nodeId)
-                    }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    InfoRow("Nodes", status.nodes.toString())
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    InfoRow("Records", status.records.toString())
-                    if (status.udpPort > 0) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        InfoRow("UDP port", status.udpPort.toString())
-                    }
-                    if (status.publishedAtEpochMs > 0) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        InfoRow("Last publish", relativeTime(status.publishedAtEpochMs))
-                    }
-                    status.lastError?.let { error ->
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        InfoRow("Last error", error)
-                    }
-                }
-            }
-
-            item {
-                SectionLabel("Bootstrap nodes")
-                SettingsCard {
-                    if (bootstrap.isEmpty()) {
-                        Text(
-                            "None configured. Add a Mithaq-compatible DHT node as a " +
-                                "literal IP and port. Mithaq does not operate a public " +
-                                "bootstrap node; without one the DHT cannot reach any node.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(16.dp),
-                        )
-                    }
-                    bootstrap.forEachIndexed { index, endpoint ->
-                        if (index > 0) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth()
-                                .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                endpoint.label(),
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier.weight(1f),
-                            )
-                            IconButton(onClick = {
-                                if (engine.removeDhtBootstrap(endpoint.label())) {
-                                    revision++
-                                    onNotify("Bootstrap node removed")
-                                }
-                            }) {
-                                Text("×", style = MaterialTheme.typography.titleLarge)
-                            }
-                        }
-                    }
-                }
-            }
-
-            item {
-                SettingsCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedTextField(
-                            value = newBootstrap,
-                            onValueChange = { newBootstrap = it },
-                            label = { Text("IP:port") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Button(onClick = ::addBootstrap, enabled = newBootstrap.isNotBlank()) {
-                            Text("Add")
-                        }
-                    }
-                }
-            }
-
-            item {
-                SettingsCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                busy = true
-                                scope.launch {
-                                    val joined = runCatching { engine.refreshDhtNow() }
-                                        .getOrDefault(false)
-                                    busy = false
-                                    tick++
-                                    onNotify(
-                                        if (joined) {
-                                            "DHT refreshed"
-                                        } else {
-                                            "No DHT node answered"
-                                        },
-                                    )
-                                }
-                            },
-                            enabled = state.options.dht && !busy,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("Refresh")
-                        }
-                        Button(
-                            onClick = {
-                                busy = true
-                                scope.launch {
-                                    val accepted = runCatching { engine.publishDhtNow() }
-                                        .getOrDefault(0)
-                                    busy = false
-                                    tick++
-                                    onNotify(
-                                        if (accepted > 0) {
-                                            "Published to $accepted node(s)"
-                                        } else {
-                                            "No node accepted the record"
-                                        },
-                                    )
-                                }
-                            },
-                            enabled = state.options.dht && !busy,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("Publish now")
-                        }
-                    }
-                }
-            }
-
-            item {
-                Text(
-                    "Publishing needs a public address (from a STUN result or public " +
-                        "IPv6) or an Iroh ticket; a device with neither cannot publish " +
-                        "a record. Each lookup shows the queried contact's public key " +
-                        "to nearby DHT nodes.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            item {
-                Text(
-                    "A discovered address is never trusted on its own: the normal Noise " +
-                        "handshake still verifies the contact's identity before any data " +
-                        "moves.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
     // Seed every row up front so the screen is useful immediately; each row
     // turns from a spinner into its result as that check finishes.
@@ -3798,7 +3541,6 @@ private fun SettingsScreen(
     onNotify: (String) -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenNat: () -> Unit,
-    onOpenDht: () -> Unit,
     onOpenIroh: () -> Unit,
     onOpenBluetooth: () -> Unit,
     onOpenWifi: () -> Unit,
@@ -4002,14 +3744,6 @@ private fun SettingsScreen(
                     enabled = state.options.iroh,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
                     onOpen = onOpenIroh,
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                TransportToggle(
-                    title = "DHT",
-                    subtitle = "Find contacts without a central server",
-                    enabled = state.options.dht,
-                    onEnabled = { engine.setConnectionOptions(state.options.copy(dht = it)) },
-                    onOpen = onOpenDht,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(

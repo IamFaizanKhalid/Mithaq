@@ -68,32 +68,6 @@ process-wide singleton shared by the UI and the bound service.
 - The invite code remains for peers on another network or when visibility is off.
 - Responses are authenticated by the Noise handshake, not by discovery.
 
-### Optional DHT discovery
-
-- Off by default. When the user enables it, Mithaq joins a narrow UDP Kademlia
-  DHT using only bootstrap endpoints the user adds; no bootstrap node is
-  operated or shipped by Mithaq.
-- Records are filed under `SHA-256("mithaq/dht/peer/v1" || publicKey)[0..20]`
-  and contain only the public identity key, public transport endpoints, an
-  optional Iroh ticket, a sequence and an expiry. They carry no names, contact
-  lists, messages or application data.
-- Public mode publishes and accepts only public unicast addresses. Loopback,
-  link-local, private and carrier-grade-NAT addresses are rejected, so local
-  topology never enters a record. A record may instead carry an Iroh ticket
-  when no public address is available.
-- Bootstrap endpoints must be literal IP addresses; hostnames are rejected so
-  adding a node never performs a DNS lookup. Records expire after 10 minutes
-  and are republished every 5 minutes while the node runs.
-- A DHT lookup is only another source of addresses during `connect()`. It never
-  dials on its own behalf, never delays the LAN or Bluetooth paths, and a
-  missing record leaves every existing path untouched. The Noise handshake
-  still proves the contact's identity before a session is trusted.
-- The routing node ID is random per process, not derived from the identity
-  key, so neighbouring nodes cannot link the routing layer to a contact. The
-  record key still derives from the identity, which is what makes it findable.
-  UDP requests are rate-limited, and the routing table only accepts routable
-  source addresses.
-
 ### Iroh and STUN network exposure
 
 - Iroh is bound with the minimal preset. Relays are off by default, so the
