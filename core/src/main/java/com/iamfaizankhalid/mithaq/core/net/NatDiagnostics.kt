@@ -22,6 +22,7 @@ data class NatServerReport(
 data class NetworkPreview(
     val localAddresses: List<String>,
     val upnp: String?,
+    val stun: String? = null,
     val irohDirect: List<String>,
     val irohRelay: String?,
 )

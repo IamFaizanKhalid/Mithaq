@@ -18,6 +18,15 @@ class NodeIdTest {
     }
 
     @Test
+    fun randomIdsAreUnlinkedFromTheIdentity() {
+        val first = NodeId.random()
+        val second = NodeId.random()
+        assertEquals(NodeId.SIZE, first.bytes.size)
+        assertNotEquals(first, second)
+        assertNotEquals(NodeId.forNode(key), first)
+    }
+
+    @Test
     fun bucketIndexCountsLeadingZeroBits() {
         val base = NodeId.fromBytes(ByteArray(NodeId.SIZE))
         val firstBit = NodeId.fromBytes(ByteArray(NodeId.SIZE).also { it[0] = 0x80.toByte() })

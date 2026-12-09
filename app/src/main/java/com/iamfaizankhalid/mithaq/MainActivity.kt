@@ -3031,7 +3031,7 @@ private fun NatDiagnosticsScreen(
     }
 
     ScreenDialog(onDismiss = onDismiss) {
-        ScreenHeader("STUN & NAT test", onDismiss)
+        ScreenHeader("STUN", onDismiss)
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
@@ -3040,7 +3040,7 @@ private fun NatDiagnosticsScreen(
             item {
                 SettingsCard {
                     TransportToggle(
-                        title = "STUN tests",
+                        title = "Enable STUN",
                         subtitle = "Measure the public address and NAT behaviour",
                         enabled = state.options.stun,
                         onEnabled = {
@@ -3050,13 +3050,13 @@ private fun NatDiagnosticsScreen(
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     AutomationToggle(
-                        title = "Update automatically",
-                        subtitle = "Refresh when the network changes",
+                        title = "Use STUN automatically",
+                        subtitle = "Find the public address when Mithaq needs it",
                         checked = state.options.stunAuto,
                         enabled = state.options.stun,
                         onChange = {
                             engine.setConnectionOptions(state.options.copy(stunAuto = it))
-                            onNotify(if (it) "Automatic updates on" else "Automatic updates off")
+                            onNotify(if (it) "STUN will run automatically" else "Automatic STUN off")
                         },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -3067,9 +3067,10 @@ private fun NatDiagnosticsScreen(
                                     "tap Run. Tests contact only the STUN servers listed " +
                                     "here; no Mithaq server is involved."
                             state.options.stunAuto ->
-                                "On. STUN runs when you tap Run and automatically after " +
-                                    "the network changes. Tests contact only the STUN " +
-                                    "servers listed here; no Mithaq server is involved."
+                                "On. Mithaq contacts the listed STUN servers at startup " +
+                                    "and after the network changes, and uses the public " +
+                                    "address it learns when it needs one. No Mithaq server " +
+                                    "is involved."
                             else ->
                                 "On. STUN runs only when you tap Run; it does not probe " +
                                     "in the background. Tests contact only the STUN " +
@@ -3086,7 +3087,10 @@ private fun NatDiagnosticsScreen(
                 Text(
                     "STUN is the measuring tool. NAT is the result: it shows whether " +
                         "this network gives the device a public address or shares one. " +
-                        "Local addresses, router mappings and Iroh also contribute.",
+                        "Local addresses, router mappings and Iroh also contribute. " +
+                        "Requests carry no identity: each one uses a random transaction " +
+                        "ID from an ephemeral port, so a server learns the NAT mapping " +
+                        "but never your keys.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -3106,6 +3110,11 @@ private fun NatDiagnosticsScreen(
                     if (upnp != null) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         NatValueRow("Router mapping", upnp)
+                    }
+                    val stun = preview.stun
+                    if (stun != null) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        NatValueRow("STUN address", stun)
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     NatValueRow(
@@ -3235,7 +3244,7 @@ private fun NatDiagnosticsScreen(
             }
 
             item {
-                SectionLabel("NAT test")
+                SectionLabel("Manual test")
                 SettingsCard {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -4008,8 +4017,8 @@ private fun SettingsScreen(
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingsLinkRow(
-                    title = "STUN & NAT test",
-                    subtitle = "Measure the public address and NAT behaviour.",
+                    title = "STUN",
+                    subtitle = "Public address, NAT behaviour and automatic use.",
                     onClick = onOpenNat,
                 )
             }

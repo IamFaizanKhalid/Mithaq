@@ -57,6 +57,8 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   current public endpoint or Iroh ticket through a user-configured Kademlia
   DHT. It carries no messages, does not traverse NAT, and Mithaq does not run
   or ship a public bootstrap node.
+- Iroh relays are used only when Iroh is enabled; Iroh's own DNS/pkarr address
+  discovery is disabled. STUN is opt-in and sends no key or contact ID.
 
 ## Documentation
 

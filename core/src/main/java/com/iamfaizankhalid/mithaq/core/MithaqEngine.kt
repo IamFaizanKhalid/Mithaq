@@ -327,6 +327,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private var natAutoJob: kotlinx.coroutines.Job? = null
     @Volatile
     private var lastNat: NatDiagnostics? = null
+
+    /** Public IP last measured by STUN, kept only while it is fresh. */
+    @Volatile
+    private var stunPublic: String? = null
+
+    @Volatile
+    private var stunPublicAtEpochMs = 0L
     private val iroh = IrohTransport(appContext, scope, ::log)
     private val relayStore = RelayStore(appContext)
     private val servers = ServerStore(appContext)
@@ -344,7 +351,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         discoverable = ::isVisible,
         onDiscovered = { refresh() },
         externalPort = { nat.externalPort() },
-        externalHost = { nat.externalHost() },
+        externalHost = { nat.externalHost() ?: stunPublicAddress() },
         log = ::log,
     )
     private val connections = ConnectionManager(
@@ -888,12 +895,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         natRun.incrementAndGet()
         natDiagnostics.cancel()
         lastNat = null
+        stunPublic = null
+        stunPublicAtEpochMs = 0L
     }
 
     /** Local facts available without contacting a STUN server. */
     fun networkPreview(): NetworkPreview = NetworkPreview(
         localAddresses = previewAddresses(),
         upnp = nat.externalEndpoint()?.label(),
+        stun = stunPublicAddress(),
         irohDirect = if (options.iroh) iroh.directAddresses() else emptyList(),
         irohRelay = if (options.iroh) iroh.relayUrl() else null,
     )
@@ -969,7 +979,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val port = transport.port
         if (port <= 0) return emptyList()
         val addresses = LinkedHashMap<String, Endpoint>()
-        nat.externalEndpoint()?.let { endpoint ->
+        // A router mapping gives the external TCP port; STUN can supply the
+        // public address when the router reported the mapping without one.
+        val mappedPort = nat.externalPort().takeIf { it in 1..65535 }
+        val mappedHost = nat.externalHost() ?: stunPublicAddress()
+        if (mappedPort != null && mappedHost != null) {
+            val endpoint = Endpoint(mappedHost, mappedPort)
             if (DhtAddresses.isUsable(endpoint, false)) addresses[endpoint.label()] = endpoint
         }
         for (label in localAddresses()) {
@@ -977,6 +992,17 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (DhtAddresses.isUsable(endpoint, false)) addresses[endpoint.label()] = endpoint
         }
         return addresses.values.toList()
+    }
+
+    /**
+     * The public address STUN last reported, used only for a short time so a
+     * stale measurement never leaks into advertised endpoints. STUN itself is
+     * opt-in; nothing here runs unless the user enabled it.
+     */
+    private fun stunPublicAddress(): String? {
+        val address = stunPublic ?: return null
+        if (System.currentTimeMillis() - stunPublicAtEpochMs > STUN_PUBLIC_TTL_MS) return null
+        return address
     }
 
     private fun cancelNatAuto() {
@@ -1029,6 +1055,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // A settings change or a newer test supersedes this result.
         if (token != natRun.get()) return result
         lastNat = result
+        if (result.publicAddress != null) {
+            stunPublic = result.publicAddress
+            stunPublicAtEpochMs = System.currentTimeMillis()
+        } else {
+            stunPublic = null
+            stunPublicAtEpochMs = 0L
+        }
         log(
             "stun: public mapping ${if (result.publicAddress != null) "found" else "unavailable"}, " +
                 "nat=${result.nat} (${result.natConfidence.label})",
@@ -3041,6 +3074,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val REBIND_TIMEOUT_MS = 26_000L
         private const val NEARBY_TTL_MS = 20_000L
         private const val PENDING_REQUEST_TTL_MS = 24L * 60 * 60 * 1000
+        // A STUN result is reused only briefly; a stale public address must
+        // never be advertised as if it were current.
+        private const val STUN_PUBLIC_TTL_MS = 10L * 60_000
         private const val KEY_DISCOVERABLE = "discoverable"
         private const val KEY_PHOTO_SYNC = "photo_sync"
         private const val KEY_USE_BLUETOOTH = "useBluetooth"

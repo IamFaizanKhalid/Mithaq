@@ -88,9 +88,21 @@ process-wide singleton shared by the UI and the bound service.
   dials on its own behalf, never delays the LAN or Bluetooth paths, and a
   missing record leaves every existing path untouched. The Noise handshake
   still proves the contact's identity before a session is trusted.
-- The node ID is `SHA-256("mithaq/dht/node/v1" || publicKey)[0..20]`. UDP
-  requests are rate-limited, and the routing table only accepts routable
+- The routing node ID is random per process, not derived from the identity
+  key, so neighbouring nodes cannot link the routing layer to a contact. The
+  record key still derives from the identity, which is what makes it findable.
+  UDP requests are rate-limited, and the routing table only accepts routable
   source addresses.
+
+### Iroh and STUN network exposure
+
+- Iroh is bound with the minimal preset plus the default relays. Mithaq does not
+  enable Iroh's n0 DNS/pkarr address discovery: tickets are exchanged over
+  Mithaq itself, so that discovery is redundant and its background DNS traffic
+  would leave the device without a user action.
+- STUN requests carry no key or contact ID. Each binding uses a random
+  transaction ID from an ephemeral UDP port; the server learns only the NAT
+  mapping.
 
 ### Bluetooth transport (no Wi-Fi)
 

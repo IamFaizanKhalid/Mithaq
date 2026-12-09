@@ -82,7 +82,13 @@ class KademliaDht(
     private val log: (String) -> Unit = {},
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
-    val nodeId: NodeId = NodeId.forNode(selfPublicKey)
+    /**
+     * A random routing ID, generated once per process. It is not derived from
+     * the identity key, so nearby nodes cannot associate the routing layer
+     * with the published contact identity. The record key remains
+     * [NodeId.forPeer] of the identity, which is what contacts look up.
+     */
+    val nodeId: NodeId = NodeId.random()
     private val table = DhtRoutingTable(nodeId, config.k)
     private val records = ConcurrentHashMap<NodeId, DhtRecord>()
     private val pending = ConcurrentHashMap<Int, Pending>()

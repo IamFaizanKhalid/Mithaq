@@ -60,7 +60,18 @@ class NodeId private constructor(private val raw: ByteArray) {
             return NodeId(bytes.copyOf())
         }
 
-        /** Stable ID for this device's DHT node. */
+        /**
+         * Random per-process routing ID. It is deliberately not derived from
+         * the identity key, so a DHT neighbour cannot link the routing layer
+         * to the contact identity. Records still use [forPeer] and stay
+         * findable by the identity that owns them.
+         */
+        fun random(): NodeId = fromBytes(randomBytes(SIZE))
+
+        /**
+         * ID derived from an identity key. Kept for tools and tests; the live
+         * node uses [random] so the routing layer is unlinkable.
+         */
         fun forNode(publicKey: ByteArray): NodeId {
             require(publicKey.size == 32) { "an identity key is 32 bytes" }
             return fromBytes(sha256(NODE_DOMAIN, publicKey).copyOf(SIZE))

@@ -9,7 +9,7 @@ import computer.iroh.EndpointId
 import computer.iroh.EndpointOptions
 import computer.iroh.RelayConfig
 import computer.iroh.RelayMode
-import computer.iroh.presetN0
+import computer.iroh.presetMinimal
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +59,13 @@ class IrohTransport(
                 val key = loadOrCreateKey()
                 val bound = computer.iroh.Endpoint.bind(
                     EndpointOptions(
-                        preset = presetN0(),
+                        // The n0 preset bundles DNS/pkarr address discovery.
+                        // Mithaq exchanges tickets itself, so that discovery is
+                        // redundant and its background publish/lookup traffic
+                        // is what leaves the device without a user action.
+                        // Minimal keeps the crypto provider; relayMode below
+                        // still selects the default relays.
+                        preset = presetMinimal(),
                         secretKey = key,
                         alpns = listOf(ALPN),
                         relayMode = if (relayEnabled) RelayMode.defaultMode() else RelayMode.disabled(),
