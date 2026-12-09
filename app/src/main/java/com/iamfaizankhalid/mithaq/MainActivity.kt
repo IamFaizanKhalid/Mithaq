@@ -4000,10 +4000,12 @@ private fun SettingsScreen(
                     onClick = onOpenDiagnostics,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                SettingsLinkRow(
+                TransportToggle(
                     title = "STUN",
-                    subtitle = "Public address, NAT behaviour and automatic use.",
-                    onClick = onOpenNat,
+                    subtitle = "Find this network's public address",
+                    enabled = state.options.stun,
+                    onEnabled = { engine.setConnectionOptions(state.options.copy(stun = it)) },
+                    onOpen = onOpenNat,
                 )
             }
         }
