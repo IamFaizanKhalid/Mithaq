@@ -3041,7 +3041,7 @@ private fun NatDiagnosticsScreen(
                 SettingsCard {
                     TransportToggle(
                         title = "Enable STUN",
-                        subtitle = "Measure the public address and NAT behaviour",
+                        subtitle = "Let Mithaq find this network's public address",
                         enabled = state.options.stun,
                         onEnabled = {
                             engine.setConnectionOptions(state.options.copy(stun = it))
@@ -3049,32 +3049,15 @@ private fun NatDiagnosticsScreen(
                         },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    AutomationToggle(
-                        title = "Use STUN automatically",
-                        subtitle = "Find the public address when Mithaq needs it",
-                        checked = state.options.stunAuto,
-                        enabled = state.options.stun,
-                        onChange = {
-                            engine.setConnectionOptions(state.options.copy(stunAuto = it))
-                            onNotify(if (it) "STUN will run automatically" else "Automatic STUN off")
-                        },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Text(
-                        when {
-                            !state.options.stun ->
-                                "Off. No STUN request is sent until you enable this and " +
-                                    "tap Run. Tests contact only the STUN servers listed " +
-                                    "here; no Mithaq server is involved."
-                            state.options.stunAuto ->
-                                "On. Mithaq contacts the listed STUN servers at startup " +
-                                    "and after the network changes, and uses the public " +
-                                    "address it learns when it needs one. No Mithaq server " +
-                                    "is involved."
-                            else ->
-                                "On. STUN runs only when you tap Run; it does not probe " +
-                                    "in the background. Tests contact only the STUN " +
-                                    "servers listed here; no Mithaq server is involved."
+                        if (state.options.stun) {
+                            "On. Mithaq uses STUN automatically when it needs your " +
+                                "public address, including after network changes. " +
+                                "Requests go only to the servers listed here; no Mithaq " +
+                                "server is involved."
+                        } else {
+                            "Off. Mithaq will not contact a STUN server. Enable this " +
+                                "to let it measure the public address automatically."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3085,12 +3068,10 @@ private fun NatDiagnosticsScreen(
 
             item {
                 Text(
-                    "STUN is the measuring tool. NAT is the result: it shows whether " +
-                        "this network gives the device a public address or shares one. " +
-                        "Local addresses, router mappings and Iroh also contribute. " +
-                        "Requests carry no identity: each one uses a random transaction " +
-                        "ID from an ephemeral port, so a server learns the NAT mapping " +
-                        "but never your keys.",
+                    "STUN only asks the network what public address it shows. Mithaq " +
+                        "uses that answer to reach contacts and never publishes it. " +
+                        "Requests carry no identity: each uses a random transaction ID " +
+                        "from an ephemeral port.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -3916,7 +3897,7 @@ private fun SettingsScreen(
         }
 
         item {
-            SectionLabel("Connection")
+            SectionLabel("Privacy & security")
             SettingsCard {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
@@ -3965,12 +3946,7 @@ private fun SettingsScreen(
                         onCheckedChange = { setPopups(it) },
                     )
                 }
-            }
-        }
-
-        item {
-            SectionLabel("Security")
-            SettingsCard {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingsLinkRow(
                     title = "App lock",
                     subtitle = if (pinSet) {
@@ -3984,7 +3960,7 @@ private fun SettingsScreen(
         }
 
         item {
-            SectionLabel("Transports")
+            SectionLabel("Connectivity")
             SettingsCard {
                 TransportToggle(
                     title = "Bluetooth",
@@ -4010,9 +3986,17 @@ private fun SettingsScreen(
                     onOpen = onOpenIroh,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                TransportToggle(
+                    title = "DHT",
+                    subtitle = "Find contacts without a central server",
+                    enabled = state.options.dht,
+                    onEnabled = { engine.setConnectionOptions(state.options.copy(dht = it)) },
+                    onOpen = onOpenDht,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingsLinkRow(
                     title = "Connection test",
-                    subtitle = "Check network, discovery and every transport.",
+                    subtitle = "Check the network and every way to connect.",
                     onClick = onOpenDiagnostics,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -4020,19 +4004,6 @@ private fun SettingsScreen(
                     title = "STUN",
                     subtitle = "Public address, NAT behaviour and automatic use.",
                     onClick = onOpenNat,
-                )
-            }
-        }
-
-        item {
-            SectionLabel("Discovery")
-            SettingsCard {
-                TransportToggle(
-                    title = "DHT",
-                    subtitle = "Find contacts without a central server",
-                    enabled = state.options.dht,
-                    onEnabled = { engine.setConnectionOptions(state.options.copy(dht = it)) },
-                    onOpen = onOpenDht,
                 )
             }
         }

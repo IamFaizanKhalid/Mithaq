@@ -176,8 +176,6 @@ data class ConnectionOptions(
     val relay: Boolean = true,
     /** STUN is off by default and never probes without explicit consent. */
     val stun: Boolean = false,
-    /** Optional: refresh the NAT result when the default network changes. */
-    val stunAuto: Boolean = false,
     /**
      * Decentralized peer discovery. Off by default and not a transport: it
      * only supplies addresses, so NAT traversal and connectivity are
@@ -290,7 +288,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         iroh = prefs.getBoolean(KEY_USE_IROH, false),
         relay = prefs.getBoolean(KEY_USE_RELAY, true),
         stun = prefs.getBoolean(KEY_USE_STUN, false),
-        stunAuto = prefs.getBoolean(KEY_USE_STUN_AUTO, false),
         dht = prefs.getBoolean(KEY_USE_DHT, false),
     )
 
@@ -1011,17 +1008,17 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
-     * Optional background refresh. It only runs when the user has enabled both
-     * STUN and automatic updates, so no probe happens from a default install.
+     * Automatic refresh. It only runs when the user has enabled STUN, so no
+     * probe happens from a default install.
      */
     private fun scheduleNatAuto(reason: String) {
-        if (!started || !options.stun || !options.stunAuto) return
+        if (!started || !options.stun) return
         cancelNatAuto()
         natAutoJob = scope.launch {
             // Network callbacks arrive in bursts (Wi-Fi, mobile, VPN); wait for
             // the default route to settle before probing.
             delay(2_000)
-            if (!started || !options.stun || !options.stunAuto) return@launch
+            if (!started || !options.stun) return@launch
             log("stun: automatic test ($reason)")
             runCatching { runNatDiagnostics() }
                 .onFailure { log("stun: automatic test failed: ${it.message}") }
@@ -1828,7 +1825,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .putBoolean(KEY_USE_IROH, next.iroh)
             .putBoolean(KEY_USE_RELAY, next.relay)
             .putBoolean(KEY_USE_STUN, next.stun)
-            .putBoolean(KEY_USE_STUN_AUTO, next.stunAuto)
             .putBoolean(KEY_USE_DHT, next.dht)
             .apply()
         if (next.dht != previous.dht) {
@@ -1841,14 +1837,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             // An Iroh switch can change whether a ticket is available.
             scope.launch { runCatching { dht.publishSelf() } }
         }
-        // Switching STUN off must stop any test that is still probing.
+        // Switching STUN on starts automatic measuring; switching it off stops
+        // any probe that is still running.
         if (!next.stun) {
             cancelNatAuto()
             discardNatResult()
-        } else if (next.stunAuto) {
-            scheduleNatAuto("settings")
         } else {
-            cancelNatAuto()
+            scheduleNatAuto("settings")
         }
         if (next.autoBluetooth && next.bluetooth && !ble.enabled()) {
             runCatching {
@@ -1894,7 +1889,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             "settings: bluetooth=${next.bluetooth} wifi=${next.wifi} " +
                 "wifiDirect=${next.wifiDirect} rendezvous=${next.rendezvous} " +
                 "iroh=${next.iroh} relay=${next.relay} stun=${next.stun} " +
-                "stunAuto=${next.stunAuto} dht=${next.dht}",
+                "dht=${next.dht}",
         )
         refresh()
     }
@@ -3088,7 +3083,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_USE_IROH = "useIroh"
         private const val KEY_USE_RELAY = "useRelay"
         private const val KEY_USE_STUN = "useStun"
-        private const val KEY_USE_STUN_AUTO = "useStunAuto"
         private const val KEY_USE_DHT = "useDht"
         private val IPV4 = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
         private const val PAIRING_WINDOW_MS = 6 * 60_000L
