@@ -228,6 +228,9 @@ object DiagStatus {
     const val WARN = 1
     const val FAIL = 2
     const val SKIP = 3
+
+    /** The check has not reported yet; the UI shows a spinner. */
+    const val RUNNING = 4
 }
 
 data class EngineSnapshot(
@@ -1444,13 +1447,31 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun isDiscoverable(): Boolean = discoverable
 
     /**
+     * The rows the connection test reports, in display order, all pending.
+     * The screen shows this immediately so the list never appears empty.
+     */
+    fun diagnosticPlan(): List<DiagCheck> = DIAGNOSTIC_PLAN.map { (group, label) ->
+        DiagCheck(group, label, DiagStatus.RUNNING, "Checking…")
+    }
+
+    /**
      * Runs the connection test: network, rendezvous, local
      * discovery, P2P transports, permissions and local identity.
+     *
+     * [onProgress] is called after each check with the full list, so the UI can
+     * fill in rows as they finish instead of waiting for the last one.
      */
-    suspend fun runDiagnostics(): List<DiagCheck> = withContext(Dispatchers.IO) {
-        val checks = mutableListOf<DiagCheck>()
+    suspend fun runDiagnostics(
+        onProgress: ((List<DiagCheck>) -> Unit)? = null,
+    ): List<DiagCheck> = withContext(Dispatchers.IO) {
+        val checks = LinkedHashMap<String, DiagCheck>()
+        fun snapshot(): List<DiagCheck> = DIAGNOSTIC_PLAN.map { (group, label) ->
+            checks["$group\u0000$label"]
+                ?: DiagCheck(group, label, DiagStatus.RUNNING, "Checking…")
+        }
         fun add(group: String, label: String, status: Int, detail: String) {
-            checks += DiagCheck(group, label, status, detail)
+            checks["$group\u0000$label"] = DiagCheck(group, label, status, detail)
+            onProgress?.invoke(snapshot())
         }
         val cm = appContext.getSystemService(android.net.ConnectivityManager::class.java)
         val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
@@ -1735,7 +1756,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             DiagStatus.PASS,
             "${contacts.all().count { it.approved }} approved · ${contacts.all().size} total",
         )
-        checks
+        snapshot()
     }
 
     private fun probe(url: String): Boolean = runCatching {
@@ -3069,6 +3090,37 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val REBIND_TIMEOUT_MS = 26_000L
         private const val NEARBY_TTL_MS = 20_000L
         private const val PENDING_REQUEST_TTL_MS = 24L * 60 * 60 * 1000
+
+        /**
+         * Every check the connection test reports, in the order it runs them.
+         * Keeping the list separate lets the screen draw all rows before the
+         * slower checks (STUN, HTTP probe) finish.
+         */
+        private val DIAGNOSTIC_PLAN: List<Pair<String, String>> = listOf(
+            "Network" to "Internet access",
+            "Network" to "Wi-Fi radio",
+            "Network" to "IPv6",
+            "NAT" to "STUN",
+            "NAT" to "Public address",
+            "NAT" to "NAT / CGNAT",
+            "NAT" to "UDP reachability",
+            "NAT" to "Mapping / filtering / hairpin",
+            "NAT" to "Sources",
+            "DHT" to "Peer discovery",
+            "DHT" to "Bootstrap nodes",
+            "Network" to "Bluetooth radio",
+            "Rendezvous" to "Pairing server",
+            "Rendezvous" to "Iroh endpoint",
+            "Rendezvous" to "Relay paths",
+            "Local" to "Discovery listener",
+            "Local" to "TCP listener",
+            "Local" to "Nearby visibility",
+            "P2P" to "Wi-Fi Direct",
+            "P2P" to "Bluetooth",
+            "P2P" to "Active links",
+            "Local" to "Identity",
+            "Local" to "Contacts",
+        )
         // A STUN result is reused only briefly; a stale public address must
         // never be advertised as if it were current.
         private const val STUN_PUBLIC_TTL_MS = 10L * 60_000

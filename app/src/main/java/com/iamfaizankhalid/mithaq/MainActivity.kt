@@ -67,6 +67,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -164,6 +165,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.ZoneId
@@ -3656,15 +3658,23 @@ private fun DhtSettingsScreen(
 
 @Composable
 private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
-    var checks by remember { mutableStateOf<List<DiagCheck>>(emptyList()) }
-    var running by remember { mutableStateOf(true) }
+    // Seed every row up front so the screen is useful immediately; each row
+    // turns from a spinner into its result as that check finishes.
+    val checksFlow = remember { MutableStateFlow(engine.diagnosticPlan()) }
+    val checks by checksFlow.collectAsStateWithLifecycle()
+    var running by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     fun runChecks() {
+        if (running) return
         running = true
+        checksFlow.value = engine.diagnosticPlan()
         scope.launch {
-            checks = engine.runDiagnostics()
-            running = false
+            try {
+                checksFlow.value = engine.runDiagnostics { checksFlow.value = it }
+            } finally {
+                running = false
+            }
         }
     }
 
@@ -3744,22 +3754,31 @@ private fun DiagnosticsScreen(engine: MithaqEngine, onDismiss: () -> Unit) {
 
 @Composable
 private fun DiagnosticRow(check: DiagCheck) {
-    val (color, mark) = when (check.status) {
-        DiagStatus.PASS -> ActivePathGreen to "✓"
-        DiagStatus.WARN -> StandbyPathAmber to "!"
-        DiagStatus.FAIL -> MaterialTheme.colorScheme.error to "✕"
-        else -> MaterialTheme.colorScheme.onSurfaceVariant to "–"
-    }
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Text(
-            mark,
-            style = MaterialTheme.typography.titleMedium,
-            color = color,
-            modifier = Modifier.width(26.dp),
-        )
+        Box(Modifier.width(26.dp)) {
+            if (check.status == DiagStatus.RUNNING) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                val (color, mark) = when (check.status) {
+                    DiagStatus.PASS -> ActivePathGreen to "✓"
+                    DiagStatus.WARN -> StandbyPathAmber to "!"
+                    DiagStatus.FAIL -> MaterialTheme.colorScheme.error to "✕"
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant to "–"
+                }
+                Text(
+                    mark,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = color,
+                )
+            }
+        }
         Column(Modifier.weight(1f)) {
             Text(check.label, style = MaterialTheme.typography.bodyMedium)
             Text(
@@ -3994,18 +4013,18 @@ private fun SettingsScreen(
                     onOpen = onOpenDht,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                SettingsLinkRow(
-                    title = "Connection test",
-                    subtitle = "Check the network and every way to connect.",
-                    onClick = onOpenDiagnostics,
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
                     title = "STUN",
                     subtitle = "Find this network's public address",
                     enabled = state.options.stun,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(stun = it)) },
                     onOpen = onOpenNat,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsLinkRow(
+                    title = "Connection test",
+                    subtitle = "Check the network and every way to connect.",
+                    onClick = onOpenDiagnostics,
                 )
             }
         }
