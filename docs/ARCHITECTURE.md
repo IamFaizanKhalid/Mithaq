@@ -109,15 +109,11 @@ process-wide singleton shared by the UI and the bound service.
 ### Pairing codes and rendezvous
 
 - Rendezvous is off by default and only shortens an introduction to a code.
-  It requires Iroh, carries no traffic after pairing, and never sees plaintext.
-- The sender seals the ticket with AES-GCM using a key derived (PBKDF2) from a
-  12-character secret. The server assigns the six-character half of the code
-  and stores only the ciphertext; the secret half stays with the two devices.
-- A six-character code from an older client is treated as unsealed, so the
-  claim path stays backward compatible.
-- Invite codes include the Iroh ticket when Iroh is on, and the router-mapped
-  public IPv4 endpoint when UPnP/NAT-PMP opened one. STUN alone is not enough:
-  a public address with a closed port cannot be dialed. This gives server-free
+  It requires Iroh and carries no traffic after pairing.
+- The sender's ticket is what the server stores, so the server can read the
+  endpoint. Making it blind needs a server that accepts a client-chosen code
+  (or a PAKE, because a six-character code has only ~30 bits).
+- Invite codes include the Iroh ticket when Iroh is on, giving server-free
   internet pairing.
 
 ### Bluetooth transport (no Wi-Fi)

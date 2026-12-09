@@ -2480,11 +2480,7 @@ private fun QrShareScreen(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     readyPairing.code.chunked(3).joinToString(" "),
-                                    style = if (readyPairing.code.length > 6) {
-                                        MaterialTheme.typography.headlineMedium
-                                    } else {
-                                        MaterialTheme.typography.displaySmall
-                                    },
+                                    style = MaterialTheme.typography.displaySmall,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier.weight(1f),
@@ -2790,7 +2786,7 @@ private fun IrohSettingsScreen(
                     TransportToggle(
                         title = "Rendezvous",
                         subtitle = if (state.options.iroh) {
-                            "Short code introduction; the server only sees ciphertext"
+                            "Exchange one-time pairing codes"
                         } else {
                             "Needs Iroh"
                         },
@@ -2806,8 +2802,7 @@ private fun IrohSettingsScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Only sealed pairing codes are exchanged here. The server " +
-                                "cannot read the ticket or any messages.",
+                            "Used only to exchange one-time pairing codes. Messages never pass through this server.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -6247,16 +6242,16 @@ private fun AddContactDialog(
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         AddFieldRow(
-                            label = "Pairing code",
+                            label = "6-character code",
                             value = code,
-                            placeholder = "AB23CD",
+                            placeholder = "AB12CD",
                             action = if (busy) "Connecting…" else "Connect",
-                            enabled = (code.length == 6 || code.length == 18) && !busy,
+                            enabled = code.length == 6 && !busy,
                             center = true,
                             onValueChange = {
                                 code = it.uppercase()
                                     .filter { c -> c.isLetterOrDigit() }
-                                    .take(18)
+                                    .take(6)
                             },
                             onSubmit = ::joinByCode,
                         )

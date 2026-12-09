@@ -61,13 +61,10 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   (LAN, global IPv6 or a mapped port) unless the user enables a relay. Iroh's
   own DNS/pkarr address discovery is disabled. STUN is opt-in and sends no key
   or contact ID.
-- Invite codes carry the Iroh ticket when Iroh is on, plus any router-mapped
-  public IPv4 endpoint (the port mapping is required; a STUN address alone does
-  not open the NAT). This lets a contact be added across the internet without
-  any rendezvous server.
-- Short pairing codes are optional and off by default. The ticket is sealed
-  with a secret that stays between the two devices, so the rendezvous server
-  only stores ciphertext and cannot read either endpoint.
+- Invite codes carry the Iroh ticket when Iroh is on, so a contact can be
+  added across the internet without any rendezvous server.
+- Short pairing codes are optional and off by default. The rendezvous server
+  only swaps the ticket for a code and carries no messages.
 
 ## Documentation
 
