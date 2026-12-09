@@ -53,6 +53,10 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   requests expire after 24 hours.
 - With Wi-Fi and Bluetooth both off there is no radio path; Mithaq never
   routes through a cloud relay.
+- Optional decentralized discovery (off by default) can find a contact's
+  current public endpoint or Iroh ticket through a user-configured Kademlia
+  DHT. It carries no messages, does not traverse NAT, and Mithaq does not run
+  or ship a public bootstrap node.
 
 ## Documentation
 
