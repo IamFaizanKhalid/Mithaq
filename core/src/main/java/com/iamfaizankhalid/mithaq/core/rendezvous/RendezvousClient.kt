@@ -6,6 +6,11 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Client for the small rendezvous API. The server only swaps
@@ -21,7 +26,7 @@ class RendezvousClient(baseUrl: String) {
     data class Offer(val code: String, val expiresAt: String)
 
     suspend fun register(ticket: String): Offer = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("ticket", ticket).toString()
+        val body = JSONObject().put("ticket", seal(ticket)).toString()
         val json = request("POST", "/v1/pairs", body)
         Offer(
             code = json.getString("code"),
@@ -32,7 +37,10 @@ class RendezvousClient(baseUrl: String) {
     suspend fun claim(code: String): String = withContext(Dispatchers.IO) {
         val normalized = normalizeCode(code)
         val json = request("POST", "/v1/pairs/$normalized/claim", null)
-        json.getString("ticket")
+        val payload = json.getString("ticket")
+        // A current client sends a sealed blob. Anything else is an older
+        // client that uploaded the ticket as plain text.
+        open(payload) ?: payload
     }
 
     /** True while the code is still waiting to be claimed. */
@@ -79,9 +87,47 @@ class RendezvousClient(baseUrl: String) {
 
     class NotFound : IOException("pairing code not found")
 
+    /**
+     * Hides the ticket from the rendezvous server. This is a fixed key that
+     * ships in the app, so it is obfuscation, not secrecy: anyone with the
+     * APK can recover it. It only stops the server from reading the ticket by
+     * eye or in its logs.
+     */
+    private fun seal(ticket: String): String {
+        val iv = ByteArray(12).also { RANDOM.nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            SecretKeySpec(sealKey(), "AES"),
+            GCMParameterSpec(128, iv),
+        )
+        val body = cipher.doFinal(ticket.toByteArray(Charsets.UTF_8))
+        return SEAL_PREFIX + java.util.Base64.getEncoder().encodeToString(iv + body)
+    }
+
+    /** Returns null for a legacy plain ticket or a blob we cannot open. */
+    private fun open(payload: String): String? = runCatching {
+        if (!payload.startsWith(SEAL_PREFIX)) return null
+        val packed = java.util.Base64.getDecoder().decode(payload.removePrefix(SEAL_PREFIX))
+        if (packed.size <= 12) return null
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            SecretKeySpec(sealKey(), "AES"),
+            GCMParameterSpec(128, packed.copyOfRange(0, 12)),
+        )
+        String(cipher.doFinal(packed.copyOfRange(12, packed.size)), Charsets.UTF_8)
+    }.getOrNull()
+
+    private fun sealKey(): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(SEAL_SECRET.toByteArray(Charsets.UTF_8))
+
     companion object {
         const val DEFAULT_SERVER = "https://rendezvous.wisp.mooo.com"
+        private const val SEAL_PREFIX = "MTHQ2."
+        private const val SEAL_SECRET = "IamFaizanKhalid"
         private const val ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+        private val RANDOM = SecureRandom()
 
         fun normalizeCode(code: String): String {
             val normalized = code.trim().uppercase()

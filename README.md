@@ -64,7 +64,9 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
 - Invite codes carry the Iroh ticket when Iroh is on, so a contact can be
   added across the internet without any rendezvous server.
 - Short pairing codes are optional and off by default. The rendezvous server
-  only swaps the ticket for a code and carries no messages.
+  only swaps the ticket for a code and carries no messages. The ticket is
+  sealed with a fixed key built into the app: that hides it from the server's
+  logs and casual inspection, but it is obfuscation, not secrecy.
 
 ## Documentation
 

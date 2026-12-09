@@ -110,9 +110,11 @@ process-wide singleton shared by the UI and the bound service.
 
 - Rendezvous is off by default and only shortens an introduction to a code.
   It requires Iroh and carries no traffic after pairing.
-- The sender's ticket is what the server stores, so the server can read the
-  endpoint. Making it blind needs a server that accepts a client-chosen code
-  (or a PAKE, because a six-character code has only ~30 bits).
+- The sender's ticket is sealed with AES-GCM under a fixed key built into the
+  app, so the server stores a blob it cannot read by eye or in its logs. The
+  key ships with the app, so this is obfuscation, not secrecy; real
+  confidentiality needs a per-code secret or a PAKE.
+- A legacy client that uploads the ticket as plain text is still accepted.
 - Invite codes include the Iroh ticket when Iroh is on, giving server-free
   internet pairing.
 
