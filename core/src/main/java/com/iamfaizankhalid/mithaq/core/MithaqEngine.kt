@@ -1568,19 +1568,19 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             },
         )
         add(
-            "Local",
+            "LAN",
             "Discovery listener",
             if (discovery.isRunning()) DiagStatus.PASS else DiagStatus.FAIL,
             if (discovery.isRunning()) "Announcing to nearby devices" else "Not running",
         )
         add(
-            "Local",
+            "LAN",
             "TCP listener",
             if (transport.port > 0) DiagStatus.PASS else DiagStatus.FAIL,
             if (transport.port > 0) "Listening for nearby devices" else "Not listening",
         )
         add(
-            "Local",
+            "LAN",
             "Nearby visibility",
             if (discoverable) DiagStatus.PASS else DiagStatus.WARN,
             if (discoverable) "Visible to nearby devices" else "Hidden",
@@ -1650,12 +1650,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // The pairing probe is the slowest local check; await it last so every
         // other row has already reported.
         if (!options.rendezvous) {
-            add("Pairing", "Pairing server", DiagStatus.SKIP, "Disabled in settings")
+            add("Rendezvous", "Pairing server", DiagStatus.SKIP, "Disabled in settings")
         } else {
             val url = servers.selected()
             val reachable = rendezvousProbe.await() == true
             add(
-                "Pairing",
+                "Rendezvous",
                 "Pairing server",
                 if (reachable) DiagStatus.PASS else DiagStatus.FAIL,
                 if (reachable) url else "No response from $url",
@@ -2986,19 +2986,21 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
          * Every check the connection test reports, in the order it runs them.
          * Keeping the list separate lets the screen draw all rows before the
          * slower checks (STUN, HTTP probe) finish.
+         *
+         * Sections follow the Wisp connection test: Network, Rendezvous, LAN,
+         * P2P, then the Mithaq-only Iroh and NAT sections, with the app-local
+         * rows last. Wisp's Permissions section is absent because Android has
+         * no separate permission check to report.
          */
         private val DIAGNOSTIC_PLAN: List<Pair<String, String>> = listOf(
-            // Local and direct paths first: they are what a user can act on,
-            // and they answer without touching the network.
             "Network" to "Internet access",
             "Network" to "Wi-Fi radio",
             "Network" to "IPv6",
             "Network" to "Bluetooth radio",
-            "Local" to "Discovery listener",
-            "Local" to "TCP listener",
-            "Local" to "Nearby visibility",
-            "Local" to "Identity",
-            "Local" to "Contacts",
+            "Rendezvous" to "Pairing server",
+            "LAN" to "Discovery listener",
+            "LAN" to "TCP listener",
+            "LAN" to "Nearby visibility",
             "P2P" to "Wi-Fi Direct",
             "P2P" to "Bluetooth",
             "P2P" to "Active links",
@@ -3011,7 +3013,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             "NAT" to "UDP reachability",
             "NAT" to "Mapping / filtering / hairpin",
             "NAT" to "Sources",
-            "Pairing" to "Pairing server",
+            "Local" to "Identity",
+            "Local" to "Contacts",
         )
         // A STUN result is reused only briefly; a stale public address must
         // never be advertised as if it were current.
