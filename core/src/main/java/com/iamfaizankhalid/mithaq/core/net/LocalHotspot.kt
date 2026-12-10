@@ -61,6 +61,9 @@ class LocalHotspot(
     /** Starts the hotspot and waits for the credentials Android generated. */
     suspend fun start(timeoutMs: Long = 20_000): HotspotCredentials {
         if (!supported()) throw IllegalStateException("This phone cannot share a hotspot")
+        if (wifi?.isWifiEnabled != true) {
+            throw IllegalStateException("Turn on Wi-Fi to share a hotspot")
+        }
         if (sharing) {
             return current ?: throw IllegalStateException("The hotspot is still starting")
         }
@@ -90,7 +93,7 @@ class LocalHotspot(
                         reservation = null
                         if (continuation.isActive) {
                             continuation.resumeWithException(
-                                IllegalStateException("The hotspot could not start ($reason)"),
+                                IllegalStateException(failureText(reason)),
                             )
                         }
                     }
@@ -156,6 +159,10 @@ class LocalHotspot(
     suspend fun join(ssid: String, password: String?, timeoutMs: Long = 25_000): Boolean =
         withContext(Dispatchers.IO) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@withContext false
+            if (wifi?.isWifiEnabled != true) {
+                log("hotspot: Wi-Fi is off")
+                return@withContext false
+            }
             val manager = connectivity ?: return@withContext false
             releaseJoin()
             val specifier = runCatching {
@@ -233,6 +240,17 @@ class LocalHotspot(
         reservation = null
         runCatching { active?.close() }
         releaseJoin()
+    }
+
+    /** LocalOnlyHotspot reason codes translated to plain words. */
+    private fun failureText(reason: Int): String = when (reason) {
+        WifiManager.LocalOnlyHotspotCallback.ERROR_TETHERING_DISALLOWED ->
+            "Hotspot sharing is blocked on this phone"
+        WifiManager.LocalOnlyHotspotCallback.ERROR_INCOMPATIBLE_MODE ->
+            "Another hotspot or Wi-Fi Direct session is using Wi-Fi. Stop it and try again."
+        WifiManager.LocalOnlyHotspotCallback.ERROR_NO_CHANNEL ->
+            "No Wi-Fi channel is free right now. Turn Wi-Fi on and try again."
+        else -> "The hotspot could not start ($reason)"
     }
 
     private fun credentialsOf(

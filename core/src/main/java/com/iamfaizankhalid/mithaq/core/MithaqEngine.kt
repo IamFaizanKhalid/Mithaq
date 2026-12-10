@@ -590,6 +590,21 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }.getOrDefault(emptyList())
 
     /**
+     * Globally routable IPv6 addresses on every interface, including mobile
+     * data. The local-address list deliberately hides carrier interfaces, but
+     * a global IPv6 path needs no NAT and is worth reporting on its own.
+     */
+    fun globalIpv6Addresses(): List<String> = runCatching {
+        java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .filterIsInstance<java.net.Inet6Address>()
+            .mapNotNull { it.hostAddress?.substringBefore('%') }
+            .filter(::isGlobalIpv6Host)
+            .distinct()
+    }.getOrDefault(emptyList())
+
+    /**
      * Addresses a peer on another network can try. iroh reports the public
      * mappings it discovered for this device (IPv4 through NAT and any global
      * IPv6), and the UPnP mapping covers the ordinary TCP transport. Private
@@ -1398,9 +1413,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (wifiDirect.enabled()) DiagStatus.PASS else DiagStatus.SKIP,
             if (wifiDirect.enabled()) "On" else "Off",
         )
-        val globalIpv6 = localAddresses().firstOrNull {
-            it.contains(':') && !it.startsWith("fe80", ignoreCase = true)
-        }
+        val globalIpv6 = globalIpv6Addresses().firstOrNull()
         add(
             "Network",
             "IPv6",
