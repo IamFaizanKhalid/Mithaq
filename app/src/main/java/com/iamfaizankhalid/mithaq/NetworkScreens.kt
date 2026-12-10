@@ -485,10 +485,10 @@ internal fun IrohSettingsScreen(
                     LongInfoRow("Active relay", engine.relayServer() ?: "None")
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Text(
-                        "Relays are off by default, so Iroh uses direct paths only. " +
-                            "When on, the selected relays coordinate a path and carry " +
-                            "traffic as a last resort. Mithaq traffic stays end-to-end " +
-                            "encrypted either way.",
+                        "Relays are on by default as a fallback; Iroh still prefers " +
+                            "direct paths. When on, the selected relays coordinate a path " +
+                            "and carry traffic as a last resort. Mithaq traffic stays " +
+                            "end-to-end encrypted either way.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(16.dp),

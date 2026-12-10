@@ -291,20 +291,6 @@ internal fun SettingsScreen(
                         }
                     }
                 }
-                Spacer(Modifier.height(14.dp))
-                SettingsCard {
-                    IdentityActionRow(
-                        iconRes = R.drawable.ic_backup,
-                        title = "Back up identity",
-                        onClick = onOpenBackup,
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    IdentityActionRow(
-                        iconRes = R.drawable.ic_restore,
-                        title = "Restore identity",
-                        onClick = onOpenRestore,
-                    )
-                }
             }
         }
 
@@ -315,6 +301,13 @@ internal fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Icon(
+                        painterResource(R.drawable.ic_visibility),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text("Visible to nearby devices", style = MaterialTheme.typography.bodyLarge)
                         Text(
@@ -335,6 +328,13 @@ internal fun SettingsScreen(
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Icon(
+                        painterResource(R.drawable.ic_bell),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
                             "Connection request pop-ups",
@@ -367,6 +367,7 @@ internal fun SettingsScreen(
                         "Off · require a PIN to open Mithaq"
                     },
                     onClick = { showAppLock = true },
+                    iconRes = R.drawable.ic_lock,
                 )
             }
         }
@@ -380,6 +381,7 @@ internal fun SettingsScreen(
                     enabled = state.options.bluetooth,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(bluetooth = it)) },
                     onOpen = onOpenBluetooth,
+                    iconRes = R.drawable.ic_bluetooth,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
@@ -388,6 +390,7 @@ internal fun SettingsScreen(
                     enabled = state.options.wifi,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(wifi = it)) },
                     onOpen = onOpenWifi,
+                    iconRes = R.drawable.ic_wifi,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
@@ -396,6 +399,7 @@ internal fun SettingsScreen(
                     enabled = state.options.iroh,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
                     onOpen = onOpenIroh,
+                    iconRes = R.drawable.ic_globe,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
@@ -404,12 +408,14 @@ internal fun SettingsScreen(
                     enabled = state.options.stun,
                     onEnabled = { engine.setConnectionOptions(state.options.copy(stun = it)) },
                     onOpen = onOpenNat,
+                    iconRes = R.drawable.ic_radar,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingsLinkRow(
                     title = "Connection test",
                     subtitle = "Check the network and every way to connect.",
                     onClick = onOpenDiagnostics,
+                    iconRes = R.drawable.ic_checklist,
                 )
             }
         }
@@ -421,11 +427,30 @@ internal fun SettingsScreen(
                     title = "Import contacts from the phonebook",
                     subtitle = "Find contacts that already have a Mithaq identity saved.",
                     onClick = onImportPhoneContacts,
+                    iconRes = R.drawable.ic_contacts,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 PhotoSyncSelector(
                     selected = state.photoSync,
                     onSelect = engine::setPhotoSync,
+                    iconRes = R.drawable.ic_sync,
+                )
+            }
+        }
+
+        item {
+            SectionLabel("Backup")
+            SettingsCard {
+                IdentityActionRow(
+                    iconRes = R.drawable.ic_backup,
+                    title = "Back up identity",
+                    onClick = onOpenBackup,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                IdentityActionRow(
+                    iconRes = R.drawable.ic_restore,
+                    title = "Restore identity",
+                    onClick = onOpenRestore,
                 )
             }
         }

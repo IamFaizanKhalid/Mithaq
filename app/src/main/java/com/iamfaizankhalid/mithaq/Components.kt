@@ -202,6 +202,7 @@ internal fun TransportToggle(
     onEnabled: (Boolean) -> Unit,
     onOpen: (() -> Unit)? = null,
     available: Boolean = true,
+    iconRes: Int? = null,
 ) {
     Column(
         Modifier.fillMaxWidth()
@@ -209,6 +210,15 @@ internal fun TransportToggle(
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (iconRes != null) {
+                Icon(
+                    painterResource(iconRes),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(Modifier.width(14.dp))
+            }
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.bodyLarge)
                 Text(
@@ -381,6 +391,7 @@ internal val photoSyncOptions = listOf(
 internal fun PhotoSyncSelector(
     selected: PhotoSyncMode,
     onSelect: (PhotoSyncMode) -> Unit,
+    iconRes: Int? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val current = photoSyncOptions.firstOrNull { it.mode == selected } ?: photoSyncOptions.first()
@@ -388,6 +399,15 @@ internal fun PhotoSyncSelector(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (iconRes != null) {
+            Icon(
+                painterResource(iconRes),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(Modifier.width(14.dp))
+        }
         Column(Modifier.weight(1f)) {
             Text("Sync contact info with phone", style = MaterialTheme.typography.bodyLarge)
             Text(
@@ -448,13 +468,27 @@ internal fun IdentityActionRow(iconRes: Int, title: String, onClick: () -> Unit)
 }
 
 @Composable
-internal fun SettingsLinkRow(title: String, subtitle: String, onClick: () -> Unit) {
+internal fun SettingsLinkRow(
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    iconRes: Int? = null,
+) {
     Row(
         modifier = Modifier.fillMaxWidth()
             .clickable(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (iconRes != null) {
+            Icon(
+                painterResource(iconRes),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(Modifier.width(14.dp))
+        }
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(

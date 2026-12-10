@@ -82,28 +82,29 @@ process-wide singleton shared by the UI and the bound service.
 
 ### Iroh, relays and STUN network exposure
 
-- Iroh is bound with the minimal preset and is off by default. When it is on
-  without Relay, the endpoint only uses direct paths (LAN, global IPv6 or a
-  mapped port). The UDP port Iroh actually binds is requested from the router
+- Iroh is bound with the minimal preset and is on by default. It prefers
+  direct paths (LAN, global IPv6 or a mapped port); Relay is only a fallback. The UDP port Iroh actually binds is requested from the router
   with UPnP or NAT-PMP and published as an external address, so it appears in
   the ticket; a failed mapping simply leaves the direct IPv6 path. Mithaq does
   not enable Iroh's n0 DNS/pkarr address discovery:
   tickets are exchanged over Mithaq itself, so that discovery is redundant and
   its background DNS traffic would leave the device without a user action.
-- Relay is off by default. When the user turns it on, only the selected relay
-  servers are inserted; unchecked servers are never probed or used. Built-in
+- Relay is on by default as a fallback. Only the selected relay servers are
+  inserted; unchecked servers are never probed or used. Turning Relay off
+  leaves Iroh on direct paths only. Built-in
   n0 relays are ordered nearest to Pakistan first (Singapore, Europe, US East,
   US West) and Asia Pacific plus Europe start selected. Iroh probes the
   selected set and homes on the lowest-latency relay. A running relay always
   keeps at least one server selected. Custom relays must be `https://` URLs.
-- STUN requests carry no key or contact ID. Each binding uses a random
-  transaction ID from an ephemeral UDP port; the server learns only the NAT
-  mapping.
+- STUN is on by default and can be turned off in Settings. Requests carry no
+  key or contact ID. Each binding uses a random transaction ID from an
+  ephemeral UDP port; the server learns only the NAT mapping.
 
 ### Pairing codes and rendezvous
 
-- Rendezvous is off by default and only shortens an introduction to a code.
-  It requires Iroh and carries no traffic after pairing.
+- Rendezvous is on by default and only shortens an introduction to a code.
+  It requires Iroh and carries no traffic after pairing. Turning it off keeps
+  invite codes and direct connections working.
 - A code is created only when the phone has a usable path for the other side:
   a selected relay when Relay is on, or a public direct address. Otherwise
   Mithaq explains that the other device cannot reach this phone yet.

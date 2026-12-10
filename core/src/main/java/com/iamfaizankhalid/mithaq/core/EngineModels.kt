@@ -188,17 +188,17 @@ data class ConnectionOptions(
     val wifi: Boolean = true,
     val autoWifi: Boolean = false,
     val wifiDirect: Boolean = true,
-    /** Optional short-code introduction. Off until the user asks for it. */
-    val rendezvous: Boolean = false,
-    val iroh: Boolean = false,
+    /** Optional short-code introduction, on unless the user turns it off. */
+    val rendezvous: Boolean = true,
+    val iroh: Boolean = true,
     /**
-     * Public relays are off by default. With relays off Iroh only uses direct
-     * paths (LAN, global IPv6 or a mapped port), so no third party is chosen
-     * on the user's behalf.
+     * Public relays are on by default so peers behind restrictive NATs can
+     * still connect. Turning Relay off keeps Iroh on direct paths only (LAN,
+     * global IPv6 or a mapped port).
      */
-    val relay: Boolean = false,
-    /** STUN is off by default and never probes without explicit consent. */
-    val stun: Boolean = false,
+    val relay: Boolean = true,
+    /** STUN is on by default; turning it off stops all probes immediately. */
+    val stun: Boolean = true,
 )
 
 /** One physical route to a contact, for the contact details list. */

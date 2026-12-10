@@ -94,10 +94,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         wifi = prefs.getBoolean(KEY_USE_WIFI, true),
         autoWifi = prefs.getBoolean(KEY_AUTO_WIFI, false),
         wifiDirect = prefs.getBoolean(KEY_USE_WIFI_DIRECT, true),
-        rendezvous = prefs.getBoolean(KEY_USE_RENDEZVOUS, false),
-        iroh = prefs.getBoolean(KEY_USE_IROH, false),
-        relay = prefs.getBoolean(KEY_USE_RELAY, false),
-        stun = prefs.getBoolean(KEY_USE_STUN, false),
+        rendezvous = prefs.getBoolean(KEY_USE_RENDEZVOUS, true),
+        iroh = prefs.getBoolean(KEY_USE_IROH, true),
+        relay = prefs.getBoolean(KEY_USE_RELAY, true),
+        stun = prefs.getBoolean(KEY_USE_STUN, true),
     )
 
     @Volatile
@@ -1615,10 +1615,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 "No live links"
             } else {
                 val links = connections.allLinks()
-                val names = links.take(3).joinToString(" · ") { link ->
-                    contacts.get(link.contactId)?.displayName ?: link.contactId.take(6)
+                // A contact can hold an active link plus a warm standby; show it
+                // once with its link count instead of repeating the name.
+                val perContact = links.groupingBy { it.contactId }.eachCount()
+                val names = perContact.entries.take(3).joinToString(" · ") { (id, count) ->
+                    val name = contacts.get(id)?.displayName ?: id.take(6)
+                    if (count > 1) "$name ×$count" else name
                 }
-                "${links.size} live · $names" + if (links.size > 3) " …" else ""
+                "${links.size} live · $names" + if (perContact.size > 3) " …" else ""
             },
         )
         add(

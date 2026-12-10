@@ -57,21 +57,22 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   are rate-limited per identity, per source host, and globally. Pending
   requests expire after 24 hours.
 - With Wi-Fi, Wi-Fi Direct and Bluetooth all off, and Iroh off too, there is no
-  radio or internet path. When Iroh is on, traffic uses direct paths unless the
-  user enables Relay.
-- Iroh relays are off by default. When Relay is on, Mithaq uses only the relay
+  radio or internet path. Iroh is on by default and prefers direct paths; it
+  uses a selected relay only when no direct path works.
+- Iroh relays are on by default as a fallback. Mithaq uses only the relay
   servers the user selected. The built-in n0 list is ordered nearest to
   Pakistan first (Singapore, Europe, US East, US West); Asia Pacific and Europe
   start selected. Every server is individually selectable, and at least one
   stays selected while Relay is on. Iroh homes on the lowest-latency relay it
-  can reach. Iroh's own DNS/pkarr address discovery is disabled. STUN is opt-in
-  and sends no key or contact ID. Custom relays must use `https://`.
+  can reach. Iroh's own DNS/pkarr address discovery is disabled. STUN is on by
+  default, sends no key or contact ID, and stops probing when turned off.
+  Custom relays must use `https://`.
 - Invite codes carry the Iroh ticket when Iroh is on, so a contact can be
   added across the internet without any rendezvous server.
-- Short pairing codes are optional and off by default. They need Rendezvous and
-  Iroh, and Mithaq creates one only when another device has a way to reach this
-  phone (a selected relay or a public direct address). The rendezvous server
-  only swaps the ticket for a code and carries no messages.
+- Short pairing codes are on by default. They need Rendezvous and Iroh, and
+  Mithaq creates one only when another device has a way to reach this phone
+  (a selected relay or a public direct address). The rendezvous server only
+  swaps the ticket for a code and carries no messages.
 
 ## Documentation
 
