@@ -16,7 +16,7 @@ import android.os.Looper
  */
 object MithaqSdk {
     /** Bumped only when the AIDL contract changes incompatibly. */
-    const val API_VERSION: Int = 5
+    const val API_VERSION: Int = 6
 
     const val SERVICE_ACTION: String = "com.iamfaizankhalid.mithaq.SERVICE"
     const val SERVICE_PACKAGE: String = "com.iamfaizankhalid.mithaq"
@@ -34,6 +34,11 @@ object MithaqSdk {
     const val REACHABILITY_CONNECTING: Int = 2
     const val REACHABILITY_REACHABLE: Int = 3
 
+    /** 0 = no live path, 1 = direct (local or Iroh), 2 = through a relay. */
+    const val PATH_UNKNOWN: Int = 0
+    const val PATH_DIRECT: Int = 1
+    const val PATH_RELAYED: Int = 2
+
     const val STREAM_UNKNOWN: Int = -1
     const val STREAM_CLOSED: Int = -2
 }
@@ -46,6 +51,12 @@ interface MithaqEvents {
     fun onIncomingStream(streamId: Int, appId: String, contactId: String, streamName: String) = Unit
     fun onStreamClosed(streamId: Int, reason: String?) = Unit
     fun onContactChanged(contactId: String, reachability: Int) = Unit
+
+    /**
+     * The live path changed. React to this instead of caching the value from
+     * registration: Iroh can move between relayed and direct mid-session.
+     */
+    fun onConnectionPathChanged(contactId: String, path: Int) = Unit
 }
 
 /** Opens Mithaq on its Apps tab so the user can approve this application. */
@@ -97,6 +108,10 @@ class MithaqClient(
 
         override fun onContactChanged(contactId: String?, reachability: Int) {
             events.onContactChanged(contactId.orEmpty(), reachability)
+        }
+
+        override fun onConnectionPathChanged(contactId: String?, path: Int) {
+            events.onConnectionPathChanged(contactId.orEmpty(), path)
         }
     }
 

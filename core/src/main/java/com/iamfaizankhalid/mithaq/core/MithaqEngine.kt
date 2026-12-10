@@ -48,6 +48,7 @@ import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
 import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -185,6 +186,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     )
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
+    /** Last path value each contact reported to apps, to emit only changes. */
+    private val appPaths = ConcurrentHashMap<String, Int>()
+    private var pathWatchJob: Job? = null
     private val appLastActive = ConcurrentHashMap<String, Long>()
     private val appStreamsOpened = ConcurrentHashMap<String, AtomicInteger>()
     private val appBytesSent = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
@@ -398,6 +402,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     fun stop() {
+        pathWatchJob?.cancel()
+        pathWatchJob = null
         stopTransportMonitor()
         cancelNatAuto()
         discardNatResult()
@@ -1962,6 +1968,39 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         personIdOf(contactId)?.let { rejectPerson(it) }
     }
 
+    /** Current path hint for an app: direct, relayed, or no live session. */
+    fun connectionPath(contactId: String): Int {
+        val kind = connections.activePath(contactId)?.kind
+            ?: return AppLinkPath.UNKNOWN
+        return if (kind == "relay") AppLinkPath.RELAYED else AppLinkPath.DIRECT
+    }
+
+    private fun notifyAppPath(contactId: String) {
+        val path = connectionPath(contactId)
+        val previous = appPaths.put(contactId, path)
+        if (previous == path) return
+        callbacks.values.forEach { app ->
+            runCatching { app.callback.onConnectionPathChanged(contactId, path) }
+        }
+    }
+
+    /**
+     * Iroh can move from relay to a direct path inside one connection, without
+     * closing the session, so session events alone would miss the switch.
+     */
+    private fun ensurePathWatcher() {
+        if (pathWatchJob?.isActive == true) return
+        pathWatchJob = scope.launch {
+            while (callbacks.isNotEmpty()) {
+                delay(1_500)
+                val active = connections.allSessions().mapTo(HashSet()) { it.contactId }
+                active.forEach(::notifyAppPath)
+                appPaths.keys.filterNot(active::contains).forEach(::notifyAppPath)
+            }
+            pathWatchJob = null
+        }
+    }
+
     fun contactsJson(): String {
         val array = JSONArray()
         val discoveredIds = discovery.known().mapTo(HashSet()) { it.contactId }
@@ -1972,6 +2011,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     .put("contactId", contact.contactId)
                     .put("displayName", contact.displayName)
                     .put("reachability", connections.currentReachability(contact.contactId))
+                    .put("path", connectionPath(contact.contactId))
                     .put("endpoint", (activeEndpoint ?: contact.lastEndpoint)?.label() ?: JSONObject.NULL)
                     .put("nearby", contact.contactId in discoveredIds)
                     .put("blocked", contact.blocked)
@@ -2071,8 +2111,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 log("app: registered $appId v$protocolVersion")
                 callback.onServiceState(STATE_REGISTERED)
                 connections.broadcastAvailability()
+                // Seed the new app with whatever is already connected.
+                connections.allSessions().forEach { session ->
+                    runCatching {
+                        callback.onConnectionPathChanged(
+                            session.contactId,
+                            connectionPath(session.contactId),
+                        )
+                    }
+                }
             }
         }
+        ensurePathWatcher()
         refresh()
     }
 
@@ -2576,6 +2626,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (incoming.isNotEmpty()) scheduleInboundExpiry(contactId)
         if (outgoing.isNotEmpty()) scheduleRebind(contactId)
         refresh()
+        notifyAppPath(contactId)
     }
 
     override fun onConnectionClosed(connection: PeerConnection, reason: String) {
@@ -2616,6 +2667,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             )
         }
         refresh()
+        notifyAppPath(contactId)
     }
 
     /**
@@ -2744,6 +2796,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     override fun onReachability(contactId: String, code: Int) {
         refresh()
+        notifyAppPath(contactId)
         callbacks.values.forEach { app ->
             runCatching { app.callback.onContactChanged(contactId, code) }
         }

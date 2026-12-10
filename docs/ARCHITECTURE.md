@@ -258,17 +258,21 @@ responder one DH. Mithaq therefore rejects it cheaply:
 - Approval is per app ID and is stored in Mithaq preferences. Apps are not
   granted access by merely binding to the service.
 
-## AIDL contract (API version 4)
+## AIDL contract (API version 6)
 
 `IMithaqService` exposes application registration/approval state, identity/
 profile, invite codes, contact add/remove/block/list, contact request approve/
 deny, on-demand scan/list, nearby visibility and one-tap add, reachability
-request/get, and stream open/write/read/close. Lists and contact views are JSON
-arrays so the surface stays stable while fields are added. API version is 4.
+request/get, connection-path hint, and stream open/write/read/close. Lists and
+contact views are JSON arrays so the surface stays stable while fields are
+added. API version is 6.
 
-`IMithaqCallback` delivers service state, incoming streams, stream closure and
-contact reachability changes. Callbacks run on binder threads and must not
-block.
+`IMithaqCallback` delivers service state, incoming streams, stream closure,
+contact reachability changes and direct/relayed path changes. The path hint is
+deliberately small: `0` unknown, `1` direct (local Wi-Fi, Wi-Fi Direct,
+Bluetooth or direct Iroh), `2` relayed. It says nothing about encryption, and a
+path can change mid-session, so apps must react to the callback rather than
+cache the value. Callbacks run on binder threads and must not block.
 
 ## M1 status
 

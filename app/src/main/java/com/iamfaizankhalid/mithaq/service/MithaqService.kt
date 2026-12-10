@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
 import android.os.RemoteException
+import com.iamfaizankhalid.mithaq.core.AppLinkPath
 import com.iamfaizankhalid.mithaq.core.MithaqAppCallback
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback
@@ -70,6 +71,12 @@ class MithaqService : Service() {
     private inline fun <T> gated(denied: T, block: () -> T): T =
         if (callingApproved()) block() else denied
 
+    private fun sdkPath(path: Int): Int = when (path) {
+        AppLinkPath.DIRECT -> MithaqSdk.PATH_DIRECT
+        AppLinkPath.RELAYED -> MithaqSdk.PATH_RELAYED
+        else -> MithaqSdk.PATH_UNKNOWN
+    }
+
     private fun ownsStream(streamId: Int): Boolean {
         val owner = streamOwners[streamId] ?: return false
         return owner == callingAppId() && engine.isApplicationApproved(owner)
@@ -130,6 +137,12 @@ class MithaqService : Service() {
                     override fun onContactChanged(contactId: String, reachability: Int) {
                         deliver(appId, callback) { it.onContactChanged(contactId, reachability) }
                     }
+
+                    override fun onConnectionPathChanged(contactId: String, path: Int) {
+                        deliver(appId, callback) {
+                            it.onConnectionPathChanged(contactId, sdkPath(path))
+                        }
+                    }
                 },
             )
             if (engine.applicationState(appId) == MithaqEngine.STATE_PENDING) {
@@ -163,6 +176,11 @@ class MithaqService : Service() {
         override fun getReachability(contactId: String?): Int =
             gated(MithaqSdk.REACHABILITY_UNKNOWN) {
                 engine.reachability(contactId.orEmpty())
+            }
+
+        override fun getConnectionPath(contactId: String?): Int =
+            gated(MithaqSdk.PATH_UNKNOWN) {
+                sdkPath(engine.connectionPath(contactId.orEmpty()))
             }
 
         override fun openStream(

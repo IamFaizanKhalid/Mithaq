@@ -61,12 +61,25 @@ import java.util.concurrent.ConcurrentHashMap
 // Application-facing views and snapshots returned by MithaqEngine.
 
 
+/**
+ * The current path of a contact as an app needs to see it. Local links and a
+ * direct Iroh path are both "direct"; only a relay hop is "relayed".
+ */
+object AppLinkPath {
+    const val UNKNOWN = 0
+    const val DIRECT = 1
+    const val RELAYED = 2
+}
+
 /** Application-facing events from the Mithaq engine. */
 interface MithaqAppCallback {
     fun onServiceState(state: Int)
     fun onIncomingStream(streamId: Int, appId: String, contactId: String, streamName: String)
     fun onStreamClosed(streamId: Int, reason: String?)
     fun onContactChanged(contactId: String, reachability: Int)
+
+    /** Fires when a live contact switches between direct and relayed. */
+    fun onConnectionPathChanged(contactId: String, path: Int)
 }
 
 data class ContactView(
