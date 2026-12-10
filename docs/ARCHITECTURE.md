@@ -21,10 +21,12 @@ copyleft dependency. The SDK is published as
 
 ```
 UDP 47820   LanDiscovery (passive listener + bounded on-demand probe)
+mDNS 5353   LanDiscovery (DNS-SD fallback when broadcast is blocked)
 TCP 47821   TcpTransport (fallback to an ephemeral port)
 Wi-Fi Direct WifiP2pTransport (group owner socket, same DuplexChannel)
 BLE L2CAP   BleTransport (advertised PSM, tag + display name)
-Iroh        IrohTransport (QUIC; direct or selected relays)
+Local AP    LocalHotspot (local-only hotspot, guest dials the host)
+Iroh        IrohTransport (QUIC; direct or selected relays, mapped UDP port)
             → DuplexChannel
             → Noise_IK_25519_ChaChaPoly_BLAKE2s (prologue: MTHQ|v1|suite1|initiator|responder)
             → EncryptedFrameCodec (length-prefixed encrypted records)
@@ -47,6 +49,14 @@ process-wide singleton shared by the UI and the bound service.
 - A passive UDP listener on 47820 answers probes. A device that has "Visible to
   nearby devices" on (default) answers any LAN peer with an unsigned identity
   card `{id, name, key, port}`. With it off, only known contacts are answered.
+- IPv6 link-local multicast is probed and joined on every capable interface, so
+  a dual-stack LAN works even when IPv4 broadcast is filtered. A global IPv6
+  address is tried before IPv4 because it needs no NAT.
+- Standard mDNS/DNS-SD (`_mithaq._tcp.local`, 224.0.0.251 and ff02::fb on 5353)
+  is a second channel for access points that pass multicast but drop broadcast.
+  The TXT record carries the same key-backed identity fields; the Noise
+  handshake still authenticates the peer. mDNS answers are sent only while the
+  device is visible, because the query carries no identity of the querier.
 - The Mithaq UI sends one small announce probe every 3 s **only while the app is
   in the foreground**; there is still no background polling.
 - Discovery is passive with respect to connections: it updates addresses and
@@ -74,7 +84,10 @@ process-wide singleton shared by the UI and the bound service.
 
 - Iroh is bound with the minimal preset and is off by default. When it is on
   without Relay, the endpoint only uses direct paths (LAN, global IPv6 or a
-  mapped port). Mithaq does not enable Iroh's n0 DNS/pkarr address discovery:
+  mapped port). The UDP port Iroh actually binds is requested from the router
+  with UPnP or NAT-PMP and published as an external address, so it appears in
+  the ticket; a failed mapping simply leaves the direct IPv6 path. Mithaq does
+  not enable Iroh's n0 DNS/pkarr address discovery:
   tickets are exchanged over Mithaq itself, so that discovery is redundant and
   its background DNS traffic would leave the device without a user action.
 - Relay is off by default. When the user turns it on, only the selected relay
@@ -104,7 +117,9 @@ process-wide singleton shared by the UI and the bound service.
   No internet, account, or third-party service is involved.
 - Each device opens an insecure LE L2CAP CoC listener, advertises its current
   PSM plus an 8-byte tag of its identity key and its display name, and scans in
-  short bursts so incoming connections stay reliable.
+  short bursts so incoming connections stay reliable. Advertising uses high TX
+  power; scanning asks for coded PHY so distant devices stay visible, and falls
+  back to a standard 1M scan when the chip rejects extended scanning.
 - Both sides exchange a signed-by-key identity card (`MTHQ-BT1` frame) before
   Noise; the card is accepted only if `ContactID(key) == id`, then the normal
   Noise IK handshake and `EncryptedFrameCodec` run unchanged.
@@ -124,8 +139,25 @@ process-wide singleton shared by the UI and the bound service.
 - A single switch, on by default, allows Wi-Fi Direct without requiring a
   shared access point. The group owner opens the same TCP listener; both sides
   then run the ordinary Noise handshake and virtual streams.
+- Group formation asks for a 5 GHz group when the phone supports it, and a
+  6 GHz group on Android 16+ when supported, so the path avoids the crowded
+  2.4 GHz band. Unsupported devices keep the framework's automatic choice.
+- When the group comes up, multicast is joined on the new interface and a probe
+  is sent, so discovery still works on chips that drop group broadcast.
 - The transport is only dialed for an explicit request, like every other path,
   and the normal faster-path rule decides which link stays active.
+
+### Local hotspot (no shared network at all)
+
+- Either phone can start Android's local-only hotspot from the Share screen.
+  It never touches the internet and needs no access point.
+- The share card carries the SSID, passphrase, host address and the ordinary
+  identity fields in one QR code. The other phone scans it, joins the hotspot
+  through `WifiNetworkSpecifier` (Android shows its normal one-tap approval,
+  not the full network picker), dials the host, and sends the usual contact
+  request.
+- The guest process stays bound to the hotspot for a few minutes so the
+  handshake and first streams can open, then returns to its normal network.
 
 ### Path upgrade and selection
 
@@ -240,13 +272,14 @@ block.
 
 ## M1 status
 
-Working: identity and invite codes, contact exchange, on-demand LAN discovery,
-authenticated Noise sessions, reachability, app registration, availability
-broadcast, virtual streams, Bluetooth LE pairing/transport, Wi-Fi Direct,
-Iroh internet paths with optional relays, automatic Bluetooth-to-Wi-Fi path
-upgrade, contact-request approval with proof of work and rate limits, and the
-Mithaq UI (identity, contacts, requests, discovery, registered apps, activity
-log).
+Working: identity and invite codes, contact exchange, on-demand LAN discovery
+over broadcast, IPv6 multicast and mDNS, authenticated Noise sessions,
+reachability, app registration, availability broadcast, virtual streams,
+Bluetooth LE pairing/transport with long-range scanning, Wi-Fi Direct on a
+preferred high band, a local-only hotspot joined by QR, Iroh internet paths
+with optional relays and a mapped UDP port, automatic path upgrade,
+contact-request approval with proof of work and rate limits, and the Mithaq UI
+(identity, contacts, requests, discovery, registered apps, activity log).
 
 Not yet: Bluetooth RFCOMM, routing across non-adjacent peers, persistent
 availability sync across restarts, and per-app stream quotas.

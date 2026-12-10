@@ -41,6 +41,10 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   stream. A Bluetooth session upgrades itself to the LAN when both devices
   share a network; only one active path is kept. Iroh adds internet paths when
   the user turns it on.
+- Discovery uses UDP broadcast, IPv6 multicast and mDNS, so a network that
+  filters one of them still works. If the two phones share no network at all,
+  either can share a local-only hotspot and the other joins it by scanning a QR
+  code; nothing touches the internet.
 - Discovery and opening the app never dial saved contacts. Connections start
   only on an explicit user or app request; a contact that is visible on the
   LAN is shown as "Nearby".
