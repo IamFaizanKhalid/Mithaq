@@ -287,4 +287,5 @@ contact-request approval with proof of work and rate limits, and the Mithaq UI
 (identity, contacts, requests, discovery, registered apps, activity log).
 
 Not yet: Bluetooth RFCOMM, routing across non-adjacent peers, persistent
-availability sync across restarts, and per-app stream quotas.
+availability sync across restarts, per-app stream quotas, and per-app network
+permissions (see [`FUTURE.md`](FUTURE.md)).

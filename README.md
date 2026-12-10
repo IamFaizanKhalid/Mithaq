@@ -50,6 +50,8 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   LAN is shown as "Nearby".
 - Apps must be allowed in Mithaq before they can read contacts or open
   connections. Until then they stay registered as pending and receive no data.
+  Per-app limits on mobile data, Wi-Fi and internet are planned but not
+  implemented; see [`docs/FUTURE.md`](docs/FUTURE.md).
 - Adding someone sends an authenticated connection request. The new contact
   stays blocked until the recipient taps **Allow**; no app streams,
   availability, or messages flow before that.
@@ -76,7 +78,8 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
 
 ## Documentation
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the current design and
+[`docs/FUTURE.md`](docs/FUTURE.md) for designs that are not implemented yet.
 
 ## Licence
 
