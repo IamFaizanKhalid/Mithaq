@@ -70,6 +70,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
@@ -2757,6 +2758,14 @@ private fun IrohSettingsScreen(
     val servers = remember(revision) { engine.servers() }
     val selected = remember(revision) { engine.selectedServer() }
     val relayServers = remember(revision) { engine.relayServers() }
+    val defaultRelay = remember(revision, state.options.relay) { engine.relayDefaultEnabled() }
+    val defaultRelayHosts = remember(revision) {
+        engine.defaultRelayServers()
+            .map { it.substringAfter("://").trimEnd('/', '.') }
+    }
+    val relayChecks = remember(revision, state.options.relay) {
+        relayServers.associateWith { engine.relayServerEnabled(it) }
+    }
 
     ScreenDialog(onDismiss = onDismiss) {
         ScreenHeader("Iroh", onDismiss)
@@ -2921,28 +2930,42 @@ private fun IrohSettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Text(
                         "Relays are off by default, so Iroh uses direct paths only. " +
-                            "Enabling this lets n0 relays coordinate a path and carry " +
-                            "traffic as a last resort. Custom relays are added alongside them. " +
-                            "Either way, Mithaq traffic stays end-to-end encrypted.",
+                            "When on, the selected relays coordinate a path and carry " +
+                            "traffic as a last resort. Mithaq traffic stays end-to-end " +
+                            "encrypted either way.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(16.dp),
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    val enabledRelays = (if (defaultRelay) 1 else 0) +
+                        relayChecks.count { it.value }
+                    val canUncheck = !state.options.relay || enabledRelays > 1
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        Checkbox(
+                            checked = defaultRelay,
+                            onCheckedChange = {
+                                if (engine.setRelayDefaultEnabled(it)) revision++
+                            },
+                            enabled = canUncheck || !defaultRelay,
+                        )
                         Icon(
                             painterResource(R.drawable.ic_device_hub),
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Spacer(Modifier.width(12.dp))
-                        Column {
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
                             Text("n0 relays", style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                "Built in, used only when Relay is on",
+                                if (defaultRelayHosts.isEmpty()) {
+                                    "Built-in public relays"
+                                } else {
+                                    defaultRelayHosts.joinToString(" · ")
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -2950,10 +2973,18 @@ private fun IrohSettingsScreen(
                     }
                     relayServers.forEach { url ->
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        val checked = relayChecks[url] == true
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 4.dp, bottom = 4.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = {
+                                    if (engine.setRelayServerEnabled(url, it)) revision++
+                                },
+                                enabled = canUncheck || !checked,
+                            )
                             Text(
                                 url.substringAfter("://"),
                                 style = MaterialTheme.typography.bodyMedium,
@@ -2973,6 +3004,14 @@ private fun IrohSettingsScreen(
                                 )
                             }
                         }
+                    }
+                    if (state.options.relay) {
+                        Text(
+                            "At least one relay stays selected while Relay is on.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Column(Modifier.fillMaxWidth().padding(16.dp)) {

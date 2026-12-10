@@ -3,14 +3,48 @@ package com.iamfaizankhalid.mithaq.core.rendezvous
 import android.content.Context
 import org.json.JSONArray
 
-/** Custom relays added by the user. n0 relays stay available as the default. */
+/**
+ * Relay servers, each of which can be switched off on its own. The built-in
+ * n0 relays count as one entry, so a user who wants only their own relay can
+ * turn the default set off.
+ */
 class RelayStore(context: Context) {
     private val prefs = context.getSharedPreferences("mithaq_relays", Context.MODE_PRIVATE)
 
+    /** Every custom relay the user has added, enabled or not. */
     fun servers(): List<String> = runCatching {
         val array = JSONArray(prefs.getString(KEY_SERVERS, "[]") ?: "[]")
         (0 until array.length()).mapNotNull { normalize(array.optString(it)).takeIf(String::isNotEmpty) }
     }.getOrDefault(emptyList()).distinct()
+
+    /** Whether the built-in n0 relays may be used. */
+    fun defaultEnabled(): Boolean = prefs.getBoolean(KEY_DEFAULT_ENABLED, true)
+
+    fun setDefaultEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DEFAULT_ENABLED, enabled).apply()
+    }
+
+    /** Whether one custom relay is selected. */
+    fun isEnabled(url: String): Boolean {
+        val normalized = normalize(url)
+        return normalized.isNotEmpty() && normalized !in disabled()
+    }
+
+    fun setEnabled(url: String, enabled: Boolean): Boolean {
+        val normalized = normalize(url)
+        if (normalized.isEmpty() || normalized !in servers()) return false
+        val current = disabled()
+        val next = if (enabled) current - normalized else current + normalized
+        if (next == current) return false
+        saveDisabled(next)
+        return true
+    }
+
+    /** Custom relays that are currently selected. */
+    fun enabledServers(): List<String> = servers().filter { it !in disabled() }
+
+    /** Selected relays in total, counting the n0 set as one. */
+    fun enabledCount(): Int = enabledServers().size + if (defaultEnabled()) 1 else 0
 
     fun add(url: String): Boolean {
         val normalized = normalize(url)
@@ -18,6 +52,8 @@ class RelayStore(context: Context) {
         val current = servers()
         if (normalized in current) return false
         prefs.edit().putString(KEY_SERVERS, JSONArray(current + normalized).toString()).apply()
+        // A newly added relay is selected, even if an older copy was disabled.
+        saveDisabled(disabled() - normalized)
         return true
     }
 
@@ -26,7 +62,17 @@ class RelayStore(context: Context) {
         val current = servers()
         if (normalized !in current) return false
         prefs.edit().putString(KEY_SERVERS, JSONArray(current - normalized).toString()).apply()
+        saveDisabled(disabled() - normalized)
         return true
+    }
+
+    private fun disabled(): Set<String> = runCatching {
+        val array = JSONArray(prefs.getString(KEY_DISABLED, "[]") ?: "[]")
+        (0 until array.length()).mapNotNull { normalize(array.optString(it)).takeIf(String::isNotEmpty) }
+    }.getOrDefault(emptySet()).toSet()
+
+    private fun saveDisabled(values: Set<String>) {
+        prefs.edit().putString(KEY_DISABLED, JSONArray(values.toList()).toString()).apply()
     }
 
     private fun normalize(url: String): String {
@@ -37,5 +83,7 @@ class RelayStore(context: Context) {
 
     private companion object {
         const val KEY_SERVERS = "servers"
+        const val KEY_DISABLED = "disabled"
+        const val KEY_DEFAULT_ENABLED = "defaultEnabled"
     }
 }

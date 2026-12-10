@@ -542,7 +542,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (started) return
         started = true
         contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
-        iroh.syncCustomRelays(options.relay, relayStore.servers())
+        iroh.syncRelays(options.relay, relayStore.defaultEnabled(), relayStore.enabledServers())
         connections.start()
         startTransportMonitor()
         nat.start(transport.port)
@@ -803,10 +803,37 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun relayServers(): List<String> = relayStore.servers()
 
+    /** Built-in n0 relay hosts, shown under the n0 entry in settings. */
+    fun defaultRelayServers(): List<String> = iroh.defaultRelayServers()
+
+    /** Whether the built-in n0 relays may be used. */
+    fun relayDefaultEnabled(): Boolean = relayStore.defaultEnabled()
+
+    /** Whether one custom relay is selected. */
+    fun relayServerEnabled(url: String): Boolean = relayStore.isEnabled(url)
+
+    fun setRelayDefaultEnabled(enabled: Boolean): Boolean {
+        // A running relay must keep at least one server selected.
+        if (!enabled && options.relay && relayStore.enabledCount() <= 1) return false
+        if (relayStore.defaultEnabled() == enabled) return false
+        relayStore.setDefaultEnabled(enabled)
+        iroh.syncRelays(options.relay, relayStore.defaultEnabled(), relayStore.enabledServers())
+        refresh()
+        return true
+    }
+
+    fun setRelayServerEnabled(url: String, enabled: Boolean): Boolean {
+        if (!enabled && options.relay && relayStore.enabledCount() <= 1) return false
+        if (!relayStore.setEnabled(url, enabled)) return false
+        iroh.syncRelays(options.relay, relayStore.defaultEnabled(), relayStore.enabledServers())
+        refresh()
+        return true
+    }
+
     fun addRelayServer(url: String): Boolean {
         val added = relayStore.add(url)
         if (added) {
-            iroh.syncCustomRelays(options.relay, relayStore.servers())
+            iroh.syncRelays(options.relay, relayStore.defaultEnabled(), relayStore.enabledServers())
             log("relays: saved $url")
             refresh()
         }
@@ -816,7 +843,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun removeRelayServer(url: String): Boolean {
         val removed = relayStore.remove(url)
         if (removed) {
-            iroh.syncCustomRelays(options.relay, relayStore.servers())
+            if (options.relay && relayStore.enabledCount() == 0) {
+                relayStore.setDefaultEnabled(true)
+            }
+            iroh.syncRelays(options.relay, relayStore.defaultEnabled(), relayStore.enabledServers())
             log("relays: removed $url")
             refresh()
         }
@@ -1781,7 +1811,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
             if (!allowed) runCatching { link.close("disabled in connection settings") }
         }
-        iroh.syncCustomRelays(next.relay, relayStore.servers())
+        if (next.relay && relayStore.enabledCount() == 0) {
+            // Relay is on, so at least one server must be selectable. Fall back
+            // to the built-in set rather than binding with no relay at all.
+            relayStore.setDefaultEnabled(true)
+        }
+        iroh.syncRelays(next.relay, relayStore.defaultEnabled(), relayStore.enabledServers())
         if (next.iroh != previous.iroh) {
             connections.setIrohEnabled(next.iroh)
             if (next.iroh) {
