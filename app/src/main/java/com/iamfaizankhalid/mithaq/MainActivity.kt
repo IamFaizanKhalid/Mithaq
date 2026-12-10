@@ -2758,10 +2758,9 @@ private fun IrohSettingsScreen(
     val servers = remember(revision) { engine.servers() }
     val selected = remember(revision) { engine.selectedServer() }
     val relayServers = remember(revision) { engine.relayServers() }
-    val defaultRelay = remember(revision, state.options.relay) { engine.relayDefaultEnabled() }
-    val defaultRelayHosts = remember(revision) {
-        engine.defaultRelayServers()
-            .map { it.substringAfter("://").trimEnd('/', '.') }
+    val defaultRelays = remember(revision) { engine.defaultRelayServers() }
+    val defaultChecks = remember(revision, state.options.relay) {
+        defaultRelays.associateWith { engine.relayDefaultEnabled(it) }
     }
     val relayChecks = remember(revision, state.options.relay) {
         relayServers.associateWith { engine.relayServerEnabled(it) }
@@ -2938,37 +2937,56 @@ private fun IrohSettingsScreen(
                         modifier = Modifier.padding(16.dp),
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    val enabledRelays = (if (defaultRelay) 1 else 0) +
+                    val enabledRelays = defaultChecks.count { it.value } +
                         relayChecks.count { it.value }
                     val canUncheck = !state.options.relay || enabledRelays > 1
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Checkbox(
-                            checked = defaultRelay,
-                            onCheckedChange = {
-                                if (engine.setRelayDefaultEnabled(it)) revision++
-                            },
-                            enabled = canUncheck || !defaultRelay,
-                        )
                         Icon(
                             painterResource(R.drawable.ic_device_hub),
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
+                        Spacer(Modifier.width(12.dp))
+                        Column {
                             Text("n0 relays", style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                if (defaultRelayHosts.isEmpty()) {
-                                    "Built-in public relays"
-                                } else {
-                                    defaultRelayHosts.joinToString(" · ")
-                                },
+                                "Built-in public relays, closest first",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+                    }
+                    defaultRelays.forEachIndexed { index, url ->
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        val checked = defaultChecks[url] == true
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = {
+                                    if (engine.setRelayDefaultEnabled(url, it)) revision++
+                                },
+                                enabled = canUncheck || !checked,
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    url.substringAfter("://").trimEnd('/', '.'),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                                if (index == 0) {
+                                    Text(
+                                        "Closest to you",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
                         }
                     }
                     relayServers.forEach { url ->

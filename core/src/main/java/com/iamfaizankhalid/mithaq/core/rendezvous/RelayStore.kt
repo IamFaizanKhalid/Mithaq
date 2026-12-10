@@ -4,9 +4,9 @@ import android.content.Context
 import org.json.JSONArray
 
 /**
- * Relay servers, each of which can be switched off on its own. The built-in
- * n0 relays count as one entry, so a user who wants only their own relay can
- * turn the default set off.
+ * Relay selections. Custom relays and built-in n0 relays are tracked
+ * separately; a null default set means the user has never chosen, so the
+ * caller can fall back to the closest n0 region.
  */
 class RelayStore(context: Context) {
     private val prefs = context.getSharedPreferences("mithaq_relays", Context.MODE_PRIVATE)
@@ -17,11 +17,20 @@ class RelayStore(context: Context) {
         (0 until array.length()).mapNotNull { normalize(array.optString(it)).takeIf(String::isNotEmpty) }
     }.getOrDefault(emptyList()).distinct()
 
-    /** Whether the built-in n0 relays may be used. */
-    fun defaultEnabled(): Boolean = prefs.getBoolean(KEY_DEFAULT_ENABLED, true)
+    /** Selected built-in relays, or null when the user has never chosen. */
+    fun enabledDefaults(): Set<String>? = runCatching {
+        prefs.getString(KEY_ENABLED_DEFAULTS, null)?.let { raw ->
+            val array = JSONArray(raw)
+            (0 until array.length())
+                .mapNotNull { normalize(array.optString(it)).takeIf(String::isNotEmpty) }
+                .toSet()
+        }
+    }.getOrNull()
 
-    fun setDefaultEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_DEFAULT_ENABLED, enabled).apply()
+    fun setEnabledDefaults(urls: Set<String>) {
+        prefs.edit()
+            .putString(KEY_ENABLED_DEFAULTS, JSONArray(urls.toList()).toString())
+            .apply()
     }
 
     /** Whether one custom relay is selected. */
@@ -43,8 +52,6 @@ class RelayStore(context: Context) {
     /** Custom relays that are currently selected. */
     fun enabledServers(): List<String> = servers().filter { it !in disabled() }
 
-    /** Selected relays in total, counting the n0 set as one. */
-    fun enabledCount(): Int = enabledServers().size + if (defaultEnabled()) 1 else 0
 
     fun add(url: String): Boolean {
         val normalized = normalize(url)
@@ -84,6 +91,6 @@ class RelayStore(context: Context) {
     private companion object {
         const val KEY_SERVERS = "servers"
         const val KEY_DISABLED = "disabled"
-        const val KEY_DEFAULT_ENABLED = "defaultEnabled"
+        const val KEY_ENABLED_DEFAULTS = "enabledDefaults"
     }
 }

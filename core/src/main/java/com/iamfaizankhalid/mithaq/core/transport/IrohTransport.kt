@@ -43,9 +43,8 @@ class IrohTransport(
     private var endpoint: computer.iroh.Endpoint? = null
     private var acceptJob: Job? = null
     @Volatile private var lastLoggedTicket: String? = null
-    @Volatile private var relayEnabled = true
-    @Volatile private var useDefaultRelays = true
-    @Volatile private var customRelays: List<String> = emptyList()
+    @Volatile private var relayEnabled = false
+    @Volatile private var relayUrls: List<String> = emptyList()
     @Volatile private var incomingCallback: ((IrohChannel) -> Unit)? = null
 
     val isReady: Boolean get() = endpoint != null
@@ -69,23 +68,16 @@ class IrohTransport(
                         preset = presetMinimal(),
                         secretKey = key,
                         alpns = listOf(ALPN),
-                        relayMode = when {
-                            !relayEnabled -> RelayMode.disabled()
-                            useDefaultRelays -> RelayMode.defaultMode()
-                            // n0 is switched off, so bind with only the user's
-                            // relays. RelayMode.disabled() would ignore them.
-                            customRelays.isNotEmpty() -> RelayMode.customFromUrls(customRelays)
-                            else -> RelayMode.disabled()
+                        relayMode = if (relayEnabled && relayUrls.isNotEmpty()) {
+                            // The selected set is explicit, so a relay the user
+                            // unchecked is never probed or used.
+                            RelayMode.customFromUrls(relayUrls)
+                        } else {
+                            RelayMode.disabled()
                         },
                     ),
                 )
                 endpoint = bound
-                // Custom relays are only added afterwards in default mode; a
-                // custom relay map already contains them.
-                if (relayEnabled && useDefaultRelays) customRelays.forEach { url ->
-                    runCatching { bound.insertRelay(RelayConfig(url = url)) }
-                        .onFailure { log("iroh: could not add relay $url: ${it.message}") }
-                }
                 ready.complete(true)
                 log("iroh: endpoint ${bound.id()}")
                 acceptJob = scope.launch(Dispatchers.IO) { acceptLoop(bound, onIncoming) }
@@ -131,7 +123,11 @@ class IrohTransport(
 
     fun endpointId(): String? = endpoint?.id()?.toString()
 
-    /** Relay hosts the built-in n0 mode resolves to, for display only. */
+    /**
+     * Built-in n0 relays, nearest to Pakistan first: Singapore, Europe, US
+     * East, US West. Iroh probes whatever set it is given; keeping the list in
+     * this order means the closest one is the default selection.
+     */
     fun defaultRelayServers(): List<String> = runCatching {
         RelayMode.defaultMode().let { mode ->
             try {
@@ -140,7 +136,18 @@ class IrohTransport(
                 mode.close()
             }
         }
-    }.getOrDefault(emptyList())
+    }.getOrDefault(emptyList()).sortedBy(::defaultRelayRank)
+
+    private fun defaultRelayRank(url: String): Int {
+        val host = url.lowercase()
+        return when {
+            "aps1" in host -> 0
+            "euc1" in host || "euw1" in host -> 1
+            "use1" in host -> 2
+            "usw1" in host -> 3
+            else -> 4
+        }
+    }
 
     /** Direct addresses iroh currently advertises for this endpoint. */
     fun directAddresses(): List<String> = runCatching {
@@ -150,16 +157,13 @@ class IrohTransport(
     /** Relay currently selected by iroh, if any. */
     fun relayUrl(): String? = runCatching { endpoint?.addr()?.relayUrl() }.getOrNull()
 
-    /**
-     * Selects which relays may be used without dropping live connections.
-     * [useDefault] covers the built-in n0 relays, [urls] the user's own ones.
-     */
-    fun syncRelays(enabled: Boolean, useDefault: Boolean, urls: List<String>) {
-        val previous = customRelays
-        val modeChanged = enabled != relayEnabled || useDefault != useDefaultRelays
+    /** Selects which relays may be used without dropping live connections. */
+    fun syncRelays(enabled: Boolean, urls: List<String>) {
+        val target = if (enabled) urls.distinct() else emptyList()
+        val previous = relayUrls
+        val modeChanged = target.isEmpty() != previous.isEmpty()
         relayEnabled = enabled
-        useDefaultRelays = useDefault
-        customRelays = urls
+        relayUrls = target
         if (modeChanged) {
             // Enabling or disabling relays changes how the endpoint binds, so the
             // socket has to be recreated. Active streams keep their own sessions
@@ -176,9 +180,9 @@ class IrohTransport(
             return
         }
         val bound = endpoint ?: return
-        val removed = previous - urls.toSet()
-        val toAdd = if (enabled) urls else emptyList()
-        val toRemove = if (enabled) removed else (urls + removed).distinct()
+        val removed = previous - target.toSet()
+        val toAdd = target - previous.toSet()
+        val toRemove = removed
         scope.launch(Dispatchers.IO) {
             toAdd.forEach { url ->
                 runCatching { bound.insertRelay(RelayConfig(url = url)) }
