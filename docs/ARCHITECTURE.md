@@ -118,17 +118,24 @@ process-wide singleton shared by the UI and the bound service.
 
 - Used when there is no shared Wi-Fi and the peer is reachable by radio.
   No internet, account, or third-party service is involved.
-- Each device opens an insecure LE L2CAP CoC listener, advertises its current
-  PSM plus an 8-byte tag of its identity key and its display name, and scans in
-  short bursts so incoming connections stay reliable. Advertising uses high TX
-  power; scanning asks for coded PHY so distant devices stay visible, and falls
-  back to a standard 1M scan when the chip rejects extended scanning.
+- Each device opens an insecure LE L2CAP CoC listener and an insecure RFCOMM
+  service, advertises its current PSM (or 0 when only RFCOMM is open) plus an
+  8-byte tag of its identity key and its display name, and scans in short
+  bursts so incoming connections stay reliable.
+- Advertising uses extended advertising where the chip supports it, so the
+  whole display name fits and data moves over the 2M secondary PHY; the
+  legacy 31-byte advertisement remains the fallback. Scanning asks for coded
+  PHY so distant devices stay visible, and falls back to a standard 1M scan
+  when the chip rejects extended scanning. TX power stays high.
+- Dialing tries L2CAP first and falls back to the fixed RFCOMM service UUID
+  when the CoC fails or was never advertised.
 - Both sides exchange a signed-by-key identity card (`MTHQ-BT1` frame) before
   Noise; the card is accepted only if `ContactID(key) == id`, then the normal
   Noise IK handshake and `EncryptedFrameCodec` run unchanged.
-- Advertisement data is limited to 24 bytes, so the display name is truncated
-  to 14 UTF-8 bytes. The tag is what maps a sighting to a saved contact; BLE
-  addresses rotate, so the freshest sighting for a tag is used when dialing.
+- A legacy advertisement is limited to 24 data bytes, so the name is truncated
+  to 13 UTF-8 bytes there; extended advertising carries up to 48 bytes. The
+  tag is what maps a sighting to a saved contact; BLE addresses rotate, so the
+  freshest sighting for a tag is used when dialing.
 - One tap on the visible peer sends a connection request; a saved contact
   connects only on an explicit user or app request. The UI labels the session
   "Bluetooth · direct" and shows the Bluetooth address.
@@ -303,12 +310,13 @@ cache the value. Callbacks run on binder threads and must not block.
 Working: identity and invite codes, contact exchange, on-demand LAN discovery
 over broadcast, IPv6 multicast and mDNS, authenticated Noise sessions,
 reachability, app registration, availability broadcast, virtual streams,
-Bluetooth LE pairing/transport with long-range scanning, Wi-Fi Direct on a
-preferred high band, a local-only hotspot joined by QR, Iroh internet paths
-with optional relays and a mapped UDP port, automatic path upgrade,
-contact-request approval with proof of work and rate limits, and the Mithaq UI
-(identity, contacts, requests, discovery, registered apps, activity log).
+Bluetooth L2CAP with RFCOMM fallback and long-range scanning, Wi-Fi Aware,
+Wi-Fi Direct on a preferred high band, a local-only hotspot joined by QR, Iroh
+internet paths with optional relays and a mapped UDP port, automatic path
+upgrade, contact-request approval with proof of work and rate limits, and the
+Mithaq UI (identity, contacts, requests, discovery, registered apps, activity
+log).
 
-Not yet: Bluetooth RFCOMM, routing across non-adjacent peers, persistent
-availability sync across restarts, per-app stream quotas, and per-app network
-permissions (see [`FUTURE.md`](FUTURE.md)).
+Not yet: routing across non-adjacent peers, persistent availability sync
+across restarts, per-app stream quotas, and per-app network permissions (see
+[`FUTURE.md`](FUTURE.md)).

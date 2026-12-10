@@ -3,10 +3,14 @@ package com.iamfaizankhalid.mithaq.core.transport
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.AdvertisingSet
+import android.bluetooth.le.AdvertisingSetCallback
+import android.bluetooth.le.AdvertisingSetParameters
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -18,8 +22,10 @@ import android.os.ParcelUuid
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import java.io.InputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.io.OutputStream
+import java.util.UUID
 
 
 /** A Bluetooth LE L2CAP stream with the same byte semantics as a TCP socket. */
@@ -81,6 +87,7 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     private val peers = LinkedHashMap<String, BlePeer>()
 
     @Volatile private var server: android.bluetooth.BluetoothServerSocket? = null
+    @Volatile private var rfcommServer: BluetoothServerSocket? = null
     @Volatile private var advertising = false
     @Volatile private var scanning = false
     @Volatile private var running = false
@@ -88,7 +95,12 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     private var scanner: android.bluetooth.le.BluetoothLeScanner? = null
     private var scanCallback: ScanCallback? = null
     private var advertiseCallback: AdvertiseCallback? = null
+    private var advertiseSetCallback: AdvertisingSetCallback? = null
+    @Volatile private var advertisingSet: AdvertisingSet? = null
     @Volatile private var discoveryThread: Thread? = null
+
+    /** Extended advertising was refused; legacy advertising stays available. */
+    @Volatile private var extendedAdvertiseRejected = false
 
     /** Serialises advertising starts: two concurrent registrations fail on many chips. */
     private val advertiseLock = Any()
@@ -115,35 +127,35 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             return
         }
         if (running) return
-        running = true
-        val listener = runCatching { adapter!!.listenUsingInsecureL2capChannel() }.getOrNull()
-        if (listener == null) {
-            log("bluetooth: could not open L2CAP service")
-            running = false
+        // L2CAP CoC is the fast path. RFCOMM stays open beside it so a chip or
+        // stack that refuses the CoC still has a working Bluetooth path.
+        val l2cap = runCatching { adapter!!.listenUsingInsecureL2capChannel() }.getOrNull()
+        val rfcomm = runCatching {
+            adapter!!.listenUsingInsecureRfcommWithServiceRecord(RFCOMM_NAME, RFCOMM_UUID)
+        }.getOrNull()
+        if (l2cap == null && rfcomm == null) {
+            log("bluetooth: could not open a Bluetooth service")
             return
         }
-        server = listener
-        Thread({
-            while (running) {
-                try {
-                    val client = listener.accept()
-                    runCatching { accept(BleChannel(client, listener.psm)) }
-                        .onFailure { runCatching { client.close() } }
-                } catch (_: Exception) {
-                    if (!running) break
-                    runCatching { Thread.sleep(200) }
-                }
-            }
-        }, "mithaq-ble-accept").apply {
-            isDaemon = true
-            start()
+        running = true
+        server = l2cap
+        rfcommServer = rfcomm
+        if (l2cap != null) {
+            acceptLoop("mithaq-ble-accept", l2cap, l2cap.psm, accept)
+        } else {
+            log("bluetooth: L2CAP unavailable, using RFCOMM only")
         }
+        if (rfcomm != null) {
+            acceptLoop("mithaq-ble-rfcomm", rfcomm, 0, accept)
+        }
+        // An advertised PSM of 0 tells the caller that only RFCOMM is open.
+        val advertisedPsm = l2cap?.psm ?: 0
         // Stay connectable at all times; refresh if a scan window displaced
         // the advertisement. Discovery runs in short bursts to leave room
         // for incoming connections.
         Thread({
             while (running) {
-                if (!advertising) startAdvertising(listener.psm)
+                if (!advertising) startAdvertising(advertisedPsm)
                 runCatching { Thread.sleep(2_000) }
             }
         }, "mithaq-ble-advertise").apply {
@@ -162,6 +174,33 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
                 runCatching { Thread.sleep(4_000L + jitter) }
             }
         }, "mithaq-ble-scan").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /**
+     * One listener's accept loop. Both L2CAP and RFCOMM streams are ordered
+     * byte streams, so they share [BleChannel]. A PSM of 0 marks RFCOMM.
+     */
+    private fun acceptLoop(
+        name: String,
+        listener: BluetoothServerSocket,
+        psm: Int,
+        accept: (BleChannel) -> Unit,
+    ) {
+        Thread({
+            while (running) {
+                try {
+                    val client = listener.accept()
+                    runCatching { accept(BleChannel(client, psm)) }
+                        .onFailure { runCatching { client.close() } }
+                } catch (_: Exception) {
+                    if (!running) break
+                    runCatching { Thread.sleep(200) }
+                }
+            }
+        }, name).apply {
             isDaemon = true
             start()
         }
@@ -196,8 +235,8 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val data = result.scanRecord?.getManufacturerSpecificData(MANUFACTURER_ID)
                 if (data == null || data.size < 2) return
+                // 0 is not a valid L2CAP PSM: it means RFCOMM only.
                 val psm = (data[0].toInt() and 0xff) or ((data[1].toInt() and 0xff) shl 8)
-                if (psm <= 0) return
                 val device = result.device ?: return
                 val mac = runCatching { device.address }.getOrNull() ?: return
                 if (data.size < 8) return
@@ -259,6 +298,8 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         stopAdvertisingOnly()
         runCatching { server?.close() }
         server = null
+        runCatching { rfcommServer?.close() }
+        rfcommServer = null
     }
 
     fun peers(now: Long = System.currentTimeMillis(), ttlMs: Long = 30_000): List<BlePeer> =
@@ -289,10 +330,30 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         require(canConnect()) { "Bluetooth permission is required" }
         val device = adapter!!.getRemoteDevice(mac)
         runCatching { adapter!!.cancelDiscovery() }
-        // Scanning during an outbound LE connection is unreliable on some
+        // Scanning during an outbound connection is unreliable on some
         // controllers, so stop the current discovery burst while dialing.
         stopScanningOnly()
-        val socket = device.createInsecureL2capChannel(psm)
+        var firstError: Exception? = null
+        if (psm > 0) {
+            try {
+                return connect(psm, timeoutMs) { device.createInsecureL2capChannel(psm) }
+            } catch (error: Exception) {
+                firstError = error
+                log("bluetooth: L2CAP failed (${error.message}), trying RFCOMM")
+            }
+        }
+        try {
+            return connect(0, timeoutMs) {
+                device.createInsecureRfcommSocketToServiceRecord(RFCOMM_UUID)
+            }
+        } catch (error: Exception) {
+            throw IOException("Bluetooth connection failed: ${error.message}", firstError ?: error)
+        }
+    }
+
+    /** Creates, times out and connects one Bluetooth socket. */
+    private fun connect(psm: Int, timeoutMs: Int, create: () -> BluetoothSocket): BleChannel {
+        val socket = create()
         val connected = java.util.concurrent.atomic.AtomicBoolean(false)
         val guard = Thread({
             runCatching { Thread.sleep(timeoutMs.toLong()) }
@@ -316,6 +377,9 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     private fun stopAdvertisingOnly() {
         advertiseCallback?.let { cb -> runCatching { advertiser?.stopAdvertising(cb) } }
         advertiseCallback = null
+        advertiseSetCallback?.let { cb -> runCatching { advertiser?.stopAdvertisingSet(cb) } }
+        advertiseSetCallback = null
+        advertisingSet = null
         advertising = false
     }
 
@@ -325,10 +389,11 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         scanning = false
     }
 
-    private fun advertisementData(psm: Int): ByteArray {
-        // Legacy advertising leaves room for 24 data bytes after the flags,
-        // UUID and manufacturer header: 2 psm + 8 tag + 1 kind + 13 name.
-        val name = truncateUtf8(localName(), 13)
+    private fun advertisementData(psm: Int, maxNameBytes: Int): ByteArray {
+        // A legacy advertisement leaves room for 24 data bytes after the
+        // flags, UUID and manufacturer header: 2 psm + 8 tag + 1 kind + 13
+        // name. Extended advertising carries the whole display name.
+        val name = truncateUtf8(localName(), maxNameBytes)
         val kind = localKind().ordinal.toByte()
         return byteArrayOf((psm and 0xff).toByte(), ((psm shr 8) and 0xff).toByte()) +
             tagBytes(localTag()) + byteArrayOf(kind) + name
@@ -376,47 +441,165 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             if (now < nextAdvertiseAttemptAt) return
             val leAdvertiser = runCatching { adapter?.bluetoothLeAdvertiser }.getOrNull() ?: return
             advertiser = leAdvertiser
-            val builder = AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            if (canUseExtendedAdvertising()) {
+                startExtendedAdvertising(leAdvertiser, psm)
+            } else {
+                startLegacyAdvertising(leAdvertiser, psm)
+            }
+        }
+    }
+
+    private fun canUseExtendedAdvertising(): Boolean =
+        !extendedAdvertiseRejected &&
+            runCatching { adapter?.isLeExtendedAdvertisingSupported == true }.getOrDefault(false)
+
+    /**
+     * Extended advertising carries the whole display name instead of the 13
+     * bytes a legacy advertisement allows. The primary advertisement stays on
+     * 1M so it is connectable everywhere; data moves on the 2M secondary PHY
+     * when the chip supports it.
+     */
+    private fun startExtendedAdvertising(
+        leAdvertiser: android.bluetooth.le.BluetoothLeAdvertiser,
+        psm: Int,
+    ) {
+        val secondary = if (adapter?.isLe2MPhySupported == true) {
+            android.bluetooth.BluetoothDevice.PHY_LE_2M
+        } else {
+            android.bluetooth.BluetoothDevice.PHY_LE_1M
+        }
+        val params = runCatching {
+            AdvertisingSetParameters.Builder()
+                .setLegacyMode(false)
                 .setConnectable(true)
-                .setTimeout(0)
-            val settings = builder.build()
-            val data = AdvertiseData.Builder()
-                .setIncludeDeviceName(false)
-                .addManufacturerData(MANUFACTURER_ID, advertisementData(psm))
+                .setScannable(false)
+                .setPrimaryPhy(android.bluetooth.BluetoothDevice.PHY_LE_1M)
+                .setSecondaryPhy(secondary)
+                .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
+                .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
                 .build()
-            lateinit var callback: AdvertiseCallback
-            callback = object : AdvertiseCallback() {
-                override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+        }.getOrNull() ?: run {
+            startLegacyAdvertising(leAdvertiser, psm)
+            return
+        }
+        val data = runCatching {
+            AdvertiseData.Builder()
+                .setIncludeDeviceName(false)
+                .addManufacturerData(
+                    MANUFACTURER_ID,
+                    advertisementData(psm, EXTENDED_NAME_BYTES),
+                )
+                .build()
+        }.getOrNull() ?: run {
+            startLegacyAdvertising(leAdvertiser, psm)
+            return
+        }
+        lateinit var callback: AdvertisingSetCallback
+        callback = object : AdvertisingSetCallback() {
+            override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
+                if (advertiseSetCallback !== callback) return
+                if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
+                    advertisingSet = set
                     advertising = true
                     nextAdvertiseAttemptAt = 0
-                    if (advertiseFailures > 0) {
-                        advertiseFailures = 0
-                        log("bluetooth: advertising again on L2CAP $psm")
-                    } else {
-                        log("bluetooth: advertising on L2CAP $psm")
-                    }
-                }
-
-                override fun onStartFailure(errorCode: Int) {
-                    // Only this attempt's failure may clear the flag.
-                    if (advertiseCallback !== callback) return
-                    advertising = false
-                    advertiseCallback = null
-                    advertiseFailures++
-                    runCatching { leAdvertiser.stopAdvertising(callback) }
-                    nextAdvertiseAttemptAt = System.currentTimeMillis() + ADVERTISE_RETRY_MS
-                    if (advertiseFailures == 1 || advertiseFailures % 6 == 0) {
-                        log("bluetooth: advertise failed ($errorCode)")
-                    }
+                    announce(psm, "extended")
+                } else {
+                    onExtendedAdvertiseFailure(status)
                 }
             }
-            advertiseCallback = callback
-            runCatching { leAdvertiser.startAdvertising(settings, data, callback) }
-                .onFailure {
-                    onAdvertiseStartFailure(leAdvertiser, callback, it)
+
+            override fun onAdvertisingEnabled(set: AdvertisingSet?, enable: Boolean, status: Int) {
+                if (!enable && status != AdvertisingSetCallback.ADVERTISE_SUCCESS) {
+                    onExtendedAdvertiseFailure(status)
                 }
+            }
+
+            override fun onAdvertisingSetStopped(set: AdvertisingSet?) {
+                if (advertiseSetCallback === callback) {
+                    advertisingSet = null
+                    advertising = false
+                }
+            }
+        }
+        advertiseSetCallback = callback
+        runCatching { leAdvertiser.startAdvertisingSet(params, data, null, null, null, callback) }
+            .onFailure {
+                if (advertiseSetCallback === callback) advertiseSetCallback = null
+                advertising = false
+                extendedAdvertiseRejected = true
+                nextAdvertiseAttemptAt = 0
+                log("bluetooth: extended advertising unavailable (${it.message})")
+            }
+    }
+
+    /** A refused extended advertisement falls back to the legacy format. */
+    private fun onExtendedAdvertiseFailure(status: Int) {
+        advertiseSetCallback = null
+        advertisingSet = null
+        advertising = false
+        advertiseFailures++
+        if (status == AdvertisingSetCallback.ADVERTISE_FAILED_FEATURE_UNSUPPORTED ||
+            status == AdvertisingSetCallback.ADVERTISE_FAILED_DATA_TOO_LARGE
+        ) {
+            extendedAdvertiseRejected = true
+            nextAdvertiseAttemptAt = 0
+        } else {
+            nextAdvertiseAttemptAt = System.currentTimeMillis() + ADVERTISE_RETRY_MS
+        }
+        if (advertiseFailures == 1 || advertiseFailures % 6 == 0) {
+            log("bluetooth: advertise failed ($status)")
+        }
+    }
+
+    private fun startLegacyAdvertising(
+        leAdvertiser: android.bluetooth.le.BluetoothLeAdvertiser,
+        psm: Int,
+    ) {
+        val settings = AdvertiseSettings.Builder()
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .setConnectable(true)
+            .setTimeout(0)
+            .build()
+        val data = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addManufacturerData(MANUFACTURER_ID, advertisementData(psm, LEGACY_NAME_BYTES))
+            .build()
+        lateinit var callback: AdvertiseCallback
+        callback = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+                advertising = true
+                nextAdvertiseAttemptAt = 0
+                announce(psm, "legacy")
+            }
+
+            override fun onStartFailure(errorCode: Int) {
+                // Only this attempt's failure may clear the flag.
+                if (advertiseCallback !== callback) return
+                advertising = false
+                advertiseCallback = null
+                advertiseFailures++
+                runCatching { leAdvertiser.stopAdvertising(callback) }
+                nextAdvertiseAttemptAt = System.currentTimeMillis() + ADVERTISE_RETRY_MS
+                if (advertiseFailures == 1 || advertiseFailures % 6 == 0) {
+                    log("bluetooth: advertise failed ($errorCode)")
+                }
+            }
+        }
+        advertiseCallback = callback
+        runCatching { leAdvertiser.startAdvertising(settings, data, callback) }
+            .onFailure {
+                onAdvertiseStartFailure(leAdvertiser, callback, it)
+            }
+    }
+
+    private fun announce(psm: Int, how: String) {
+        val channel = if (psm > 0) "L2CAP $psm" else "RFCOMM"
+        if (advertiseFailures > 0) {
+            advertiseFailures = 0
+            log("bluetooth: advertising again on $channel ($how)")
+        } else {
+            log("bluetooth: advertising on $channel ($how)")
         }
     }
 
@@ -441,7 +624,10 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     companion object {
         private const val MANUFACTURER_ID = 0x1234
         private const val ADVERTISE_RETRY_MS = 15_000L
-        
+        private const val LEGACY_NAME_BYTES = 13
+        private const val EXTENDED_NAME_BYTES = 48
+        private const val RFCOMM_NAME = "Mithaq"
+        private val RFCOMM_UUID: UUID = UUID.fromString("6d746871-0001-4d49-5448-415100000001")
 
         /** Stable 8-byte identity tag for advertisements; rotates with the key. */
         fun tagFor(publicKey: ByteArray): String {
