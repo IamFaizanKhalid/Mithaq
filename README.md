@@ -79,7 +79,8 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
 ## Documentation
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the current design and
-[`docs/FUTURE.md`](docs/FUTURE.md) for designs that are not implemented yet.
+[`docs/FUTURE.md`](docs/FUTURE.md) for designs that are not implemented yet,
+including fresh peer addresses and per-app network permissions.
 
 ## Licence
 

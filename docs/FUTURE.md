@@ -4,6 +4,47 @@ These are designs we have discussed but **not implemented**. Nothing here
 describes current behaviour; treat it as a plan that still needs approval and
 testing.
 
+## Fresh peer addresses
+
+**Status:** not implemented. Idea captured 2026-12.
+
+### Problem
+
+A contact stores the peer's Iroh ticket, which contains the endpoint id, the
+relay URL and the direct addresses that were valid when the ticket was
+exchanged. On a mobile network the public IPv4 address and port change often,
+and a privacy IPv6 address can rotate. A saved ticket can therefore describe a
+peer that is still online but no longer reachable at those addresses until the
+peer reconnects and sends a newer ticket.
+
+### Options
+
+1. **Rendezvous ticket lookup.** The rendezvous server already knows the
+   contact when a pairing code is claimed. Store the latest signed ticket per
+   contact id and let an approved contact fetch it before dialing. This
+   reuses existing infrastructure and does not publish anything to a third
+   party. Needs a server-side record and an authenticated read path.
+2. **Opt-in Iroh pkarr/DNS publication.** Iroh can publish a signed endpoint
+   record so peers resolve fresh addresses through DNS. This is the most
+   robust option but exposes the node id and addresses to public discovery,
+   so it must stay opt-in with plain-language text.
+3. **Refresh on every network change.** When the local network changes, send
+   the new ticket to contacts that already have a session, and expire direct
+   addresses older than a short TTL so a stale address is not preferred over
+   a relay.
+
+All three can be combined: option 3 for peers we are talking to, option 1 for
+approved contacts we are not, and option 2 only for users who accept the
+privacy trade-off.
+
+### What not to do
+
+- Do not publish endpoint records by default.
+- Do not keep trying a direct address that has failed repeatedly; move it
+  behind the relay until it is refreshed.
+- Do not treat a relay connection as proof that the direct address is bad;
+  the peer may simply be offline.
+
 ## Per-app network permissions
 
 **Status:** not implemented. Idea captured 2026-12.
