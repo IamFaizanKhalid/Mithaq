@@ -24,6 +24,7 @@ UDP 47820   LanDiscovery (passive listener + bounded on-demand probe)
 mDNS 5353   LanDiscovery (DNS-SD fallback when broadcast is blocked)
 TCP 47821   TcpTransport (fallback to an ephemeral port)
 Wi-Fi Direct WifiP2pTransport (group owner socket, same DuplexChannel)
+Wi-Fi Aware WifiAwareTransport (NAN IPv6 data path, same DuplexChannel)
 BLE L2CAP   BleTransport (advertised PSM, tag + display name)
 Local AP    LocalHotspot (local-only hotspot, guest dials the host)
 Iroh        IrohTransport (QUIC; direct or selected relays, mapped UDP port)
@@ -148,6 +149,17 @@ process-wide singleton shared by the UI and the bound service.
   is sent, so discovery still works on chips that drop group broadcast.
 - The transport is only dialed for an explicit request, like every other path,
   and the normal faster-path rule decides which link stays active.
+
+### Wi-Fi Aware transport
+
+- Wi-Fi Aware (NAN) is tried before Wi-Fi Direct because it needs no shared
+  access point and shows no system invitation. Peers publish their ContactID
+  and TCP port in the NAN service record.
+- A passphrase derived from the two contact ids creates the data path; the
+  lower ContactID dials the other side's TCP port over the NAN IPv6 link. The
+  Noise handshake still proves the contact identity.
+- Hardware, permission or Wi-Fi absence only disables this path; the engine
+  keeps using LAN, Bluetooth, Wi-Fi Direct and Iroh.
 
 ### Local hotspot (no shared network at all)
 

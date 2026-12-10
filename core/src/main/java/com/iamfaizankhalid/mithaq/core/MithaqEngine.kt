@@ -118,6 +118,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         ::isVisible,
         ::log,
     )
+    private val wifiAware = com.iamfaizankhalid.mithaq.core.transport.WifiAwareTransport(
+        appContext,
+        identity.contactId,
+        { displayName() },
+        { transport.port },
+        ::isVisible,
+        ::log,
+    )
     private val nat = NatTraversal(appContext, ::log)
     private val pathHealth = com.iamfaizankhalid.mithaq.core.net.PathHealth()
     private val hotspot = LocalHotspot(appContext, ::log)
@@ -168,6 +176,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         discovery = discovery,
         ble = ble,
         wifiDirect = wifiDirect,
+        wifiAware = wifiAware,
         iroh = iroh,
         localIrohTicket = { localIrohTicket() },
         pairingOpen = ::pairingOpen,
@@ -1616,6 +1625,26 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         )
         add(
             "Direct connections",
+            "Wi-Fi Aware",
+            when {
+                !options.wifi -> DiagStatus.SKIP
+                !wifiAware.supported() -> DiagStatus.SKIP
+                !wifiAware.enabled() -> DiagStatus.WARN
+                !wifiAware.permitted() -> DiagStatus.FAIL
+                wifiAware.isRunning() -> DiagStatus.PASS
+                else -> DiagStatus.WARN
+            },
+            when {
+                !options.wifi -> "Disabled in settings"
+                !wifiAware.supported() -> "Not supported"
+                !wifiAware.enabled() -> "Wi-Fi is off"
+                !wifiAware.permitted() -> "Nearby Wi-Fi permission missing"
+                wifiAware.isRunning() -> "Ready · ${wifiAware.peerCount()} nearby"
+                else -> "Not started"
+            },
+        )
+        add(
+            "Direct connections",
             "Bluetooth",
             when {
                 !options.bluetooth -> DiagStatus.SKIP
@@ -1790,6 +1819,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.BLUETOOTH -> next.bluetooth
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.WIFI_DIRECT ->
                     next.wifi && next.wifiDirect
+                com.iamfaizankhalid.mithaq.core.session.PeerTransport.WIFI_AWARE -> next.wifi
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.WI_FI -> next.wifi
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.IROH -> next.iroh
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.RELAY -> next.iroh && next.relay

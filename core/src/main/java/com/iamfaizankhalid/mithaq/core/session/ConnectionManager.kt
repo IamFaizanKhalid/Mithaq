@@ -27,6 +27,7 @@ import com.iamfaizankhalid.mithaq.core.transport.IrohChannel
 import com.iamfaizankhalid.mithaq.core.transport.IrohTransport
 import com.iamfaizankhalid.mithaq.core.transport.TcpChannel
 import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
+import com.iamfaizankhalid.mithaq.core.transport.WifiAwareTransport
 import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
 import com.iamfaizankhalid.mithaq.core.util.Base32
 import kotlinx.coroutines.CompletableDeferred
@@ -72,6 +73,7 @@ class ConnectionManager(
     private val discovery: LanDiscovery,
     private val ble: BleTransport,
     private val wifiDirect: WifiP2pTransport,
+    private val wifiAware: WifiAwareTransport,
     private val iroh: IrohTransport,
     private val localIrohTicket: () -> String?,
     private val pairingOpen: () -> Boolean = { false },
@@ -127,6 +129,7 @@ class ConnectionManager(
         discovery.start()
         ble.start { channel -> handleInboundBle(channel) }
         wifiDirect.start()
+        if (options().wifi) wifiAware.start()
         if (options().iroh) iroh.start { channel -> handleInbound(channel) }
         // A queued request outlives the process: keep trying after a restart.
         contacts.all()
@@ -153,6 +156,7 @@ class ConnectionManager(
 
     fun setDiscoverable(visible: Boolean) {
         wifiDirect.setDiscoverable(visible)
+        wifiAware.setDiscoverable(visible)
     }
 
     fun stop() {
@@ -171,6 +175,7 @@ class ConnectionManager(
         transport.stop()
         ble.stop()
         wifiDirect.stop()
+        wifiAware.stop()
         iroh.stop()
         sessions.values.forEach { it.close("service stopped") }
         sessions.clear()
@@ -564,6 +569,11 @@ class ConnectionManager(
                 }
                 if (nearby != null) winner = nearby
             }
+            if (winner == null && options().wifi) {
+                // Wi-Fi Aware is silent: no system invitation, no shared AP.
+                // It is tried before Wi-Fi Direct for that reason.
+                winner = runCatching { dialWifiAware(contact) }.getOrNull()
+            }
             if (winner == null && options().wifi && options().wifiDirect) {
                 // Wi-Fi Direct makes Android show a system invitation on the
                 // peer, so only try it when no shared network, Bluetooth or
@@ -726,6 +736,34 @@ class ConnectionManager(
             runCatching { channel.close() }
             throw error
         }
+    }
+
+    /**
+     * Wi-Fi Aware has no group owner and no system dialog. Both sides publish
+     * and search; the lower ContactID dials and the other accepts the data
+     * path, then the ordinary Noise handshake runs over the NAN IPv6 link.
+     */
+    private suspend fun dialWifiAware(contact: Contact): PeerConnection {
+        if (!wifiAware.supported()) throw IOException("Wi-Fi Aware is not supported")
+        if (!wifiAware.permitted()) throw IOException("Nearby Wi-Fi permission is missing")
+        if (!wifiAware.enabled()) throw IOException("Wi-Fi is off")
+        if (!discoverable()) throw IOException("This device is hidden")
+        if (!wifiAware.isRunning()) wifiAware.start()
+        if (!wifiAware.isRunning()) throw IOException("Wi-Fi Aware is not available")
+        if (identity.contactId >= contact.contactId) {
+            // The other side dials. A simultaneous attempt would race two data
+            // paths for one contact.
+            throw IOException("Wi-Fi Aware is waiting for the other side")
+        }
+        val peer = wifiAware.discover(
+            contact.contactId,
+            contact.displayName,
+            NAN_DISCOVERY_WAIT_MS,
+        ) ?: throw IOException("${contact.displayName} is not visible over Wi-Fi Aware")
+        val channel = wifiAware.dial(peer, NAN_DIAL_WAIT_MS)
+            ?: throw IOException("Wi-Fi Aware data path did not form")
+        host.onLog("connect: ${contact.displayName} over Wi-Fi Aware")
+        return handshake(contact, channel, channel.remoteEndpoint, PeerTransport.WIFI_AWARE)
     }
 
     /**
@@ -2117,5 +2155,7 @@ class ConnectionManager(
         private const val P2P_DISCOVER_WAIT_MS = 10_000L
         private const val P2P_GROUP_WAIT_MS = 20_000L
         private const val P2P_INBOUND_WAIT_MS = 8_000L
+        private const val NAN_DISCOVERY_WAIT_MS = 7_000L
+        private const val NAN_DIAL_WAIT_MS = 12_000L
     }
 }

@@ -25,6 +25,7 @@ internal val DIAGNOSTIC_PLAN: List<Pair<String, String>> = listOf(
     "Nearby" to "TCP listener",
     "Nearby" to "Nearby visibility",
     "Direct connections" to "Wi-Fi Direct",
+    "Direct connections" to "Wi-Fi Aware",
     "Direct connections" to "Bluetooth",
     "Direct connections" to "Active links",
     "Direct connections" to "Iroh endpoint",
