@@ -84,9 +84,10 @@ process-wide singleton shared by the UI and the bound service.
 
 - Iroh is bound with the minimal preset and is on by default. It prefers
   direct paths (LAN, global IPv6 or a mapped port); Relay is only a fallback. The UDP port Iroh actually binds is requested from the router
-  with UPnP or NAT-PMP and published as an external address, so it appears in
-  the ticket; a failed mapping simply leaves the direct IPv6 path. Mithaq does
-  not enable Iroh's n0 DNS/pkarr address discovery:
+  with PCP, NAT-PMP or UPnP and published as an external address, so it appears
+  in the ticket; a failed mapping simply leaves the direct IPv6 path. Mappings
+  are renewed before they expire and replaced when the router or WAN address
+  changes. Mithaq does not enable Iroh's n0 DNS/pkarr address discovery:
   tickets are exchanged over Mithaq itself, so that discovery is redundant and
   its background DNS traffic would leave the device without a user action.
 - Relay is on by default as a fallback. Only the selected relay servers are

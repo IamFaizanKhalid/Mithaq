@@ -2,6 +2,7 @@ package com.iamfaizankhalid.mithaq.core.net
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import kotlinx.coroutines.CoroutineScope
@@ -67,6 +68,10 @@ class NatTraversal(
     private val tcp = Mapper("TCP")
     private val udp = Mapper("UDP")
 
+    /** Gateway and local address last seen, to notice a real link change. */
+    @Volatile
+    private var linkSignature: String? = null
+
     fun start(port: Int) {
         if (port <= 0) return
         tcp.start(port)
@@ -120,6 +125,13 @@ class NatTraversal(
 
         @Volatile
         private var activeSocket: DatagramSocket? = null
+
+        /** PCP needs its nonce and client address again to delete a mapping. */
+        @Volatile
+        private var pcpNonce: ByteArray? = null
+
+        @Volatile
+        private var pcpClientIp: String? = null
 
         fun start(nextPort: Int) {
             if (!stopped && port == nextPort && job?.isActive == true) return
@@ -180,9 +192,15 @@ class NatTraversal(
                     val found = runCatching { discover(target, protocol) }.getOrNull()
                     if (stopped) return
                     if (found != null) {
+                        val previous = current?.externalAddress
                         mapping = found
                         val where = found.externalAddress?.let { " at $it:${found.externalPort}" } ?: ""
                         log("nat: ${found.method} mapped ${protocol.lowercase()} $target$where")
+                        if (previous != null && found.externalAddress != null &&
+                            previous != found.externalAddress
+                        ) {
+                            log("nat: WAN address changed $previous -> ${found.externalAddress}")
+                        }
                         loggedNone = false
                         if (protocol == "UDP") onUdpMapping?.invoke(found)
                     } else {
@@ -208,9 +226,70 @@ class NatTraversal(
             if (!onLocalNetwork()) return null
             val gateway = defaultGateway()
             if (gateway != null) {
+                pcp(gateway, target, proto)?.let { return it }
                 natPmp(gateway, target, proto)?.let { return it }
             }
             return upnp(target, proto)
+        }
+
+        /**
+         * PCP MAP request. Some routers answer a malformed PCP with silence,
+         * so the caller falls back to NAT-PMP and UPnP immediately.
+         */
+        private fun pcp(gateway: String, target: Int, proto: String): NatMapping? = runCatching {
+            val client = localIpv4() ?: return@runCatching null
+            val socket = DatagramSocket()
+            activeSocket = socket
+            try {
+                socket.soTimeout = PCP_TIMEOUT_MS
+                socket.connect(InetSocketAddress(gateway, PCP_PORT))
+                val nonce = Pcp.randomNonce()
+                val request = Pcp.request(
+                    localIpv4 = client,
+                    protocol = proto,
+                    internalPort = target,
+                    lifetimeSeconds = PCP_LIFETIME_SECONDS,
+                    nonce = nonce,
+                )
+                socket.send(DatagramPacket(request, request.size))
+                val buffer = ByteArray(128)
+                val packet = DatagramPacket(buffer, buffer.size)
+                socket.receive(packet)
+                val answer = Pcp.parseResponse(
+                    packet.data.copyOfRange(0, packet.length),
+                    nonce,
+                ) ?: return@runCatching null
+                val lifetime = answer.lifetimeSeconds
+                    .coerceIn(60L, PCP_LIFETIME_SECONDS)
+                pcpNonce = answer.nonce
+                pcpClientIp = client
+                NatMapping(
+                    externalAddress = answer.externalAddress,
+                    externalPort = answer.externalPort,
+                    method = "PCP",
+                    expiresAtEpochMs = System.currentTimeMillis() + lifetime * 1_000,
+                    gateway = gateway,
+                )
+            } finally {
+                activeSocket = null
+                runCatching { socket.close() }
+            }
+        }.getOrNull()
+
+        private fun pcpRemove(gateway: String, target: Int, proto: String) {
+            val nonce = pcpNonce ?: return
+            val client = pcpClientIp ?: return
+            runCatching {
+                DatagramSocket().use { socket ->
+                    socket.soTimeout = 1_000
+                    socket.connect(InetSocketAddress(gateway, PCP_PORT))
+                    val request = Pcp.delete(client, proto, target, nonce)
+                    socket.send(DatagramPacket(request, request.size))
+                    runCatching { socket.receive(DatagramPacket(ByteArray(128), 128)) }
+                }
+            }
+            pcpNonce = null
+            pcpClientIp = null
         }
 
         private fun natPmp(gateway: String, target: Int, proto: String): NatMapping? = runCatching {
@@ -342,6 +421,7 @@ class NatTraversal(
 
         private fun remove(mapping: NatMapping) {
             when (mapping.method) {
+                "PCP" -> mapping.gateway?.let { pcpRemove(it, port, protocol) }
                 "NAT-PMP" -> mapping.gateway?.let { natPmpRemove(it, port, protocol) }
                 "UPnP" -> {
                     val url = mapping.controlUrl ?: return
@@ -362,6 +442,8 @@ class NatTraversal(
         var inService = false
         var type: String? = null
         var control: String? = null
+        // IGDv2 and IGDv1 can both be present. Keep the newest.
+        var best: WanService? = null
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
             when (event) {
@@ -378,14 +460,15 @@ class NatTraversal(
                     if (type != null && control != null &&
                         (type.contains("WANIPConnection") || type.contains("WANPPPConnection"))
                     ) {
-                        return@runCatching WanService(type, resolve(base, control))
+                        val found = WanService(type, resolve(base, control))
+                        if (best == null || found.serviceType.contains(":2")) best = found
                     }
                     inService = false
                 }
             }
             event = parser.next()
         }
-        null
+        best
     }.getOrNull()
 
     private fun externalIp(service: WanService): String? {
@@ -440,22 +523,30 @@ class NatTraversal(
 
     private fun ssdpLocations(): List<String> {
         val locations = LinkedHashSet<String>()
+        val searchTargets = listOf(
+            "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+            "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+        )
         runCatching {
             DatagramSocket().use { socket ->
                 socket.soTimeout = 400
-                val request = (
-                    "M-SEARCH * HTTP/1.1\r\n" +
-                        "HOST: 239.255.255.250:1900\r\n" +
-                        "MAN: \"ssdp:discover\"\r\n" +
-                        "MX: 2\r\n" +
-                        "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
-                    ).toByteArray(Charsets.US_ASCII)
                 val target = InetAddress.getByName("239.255.255.250")
                 val deadline = System.currentTimeMillis() + UPNP_SEARCH_TIMEOUT_MS
                 var nextSend = 0L
+                var targetIndex = 0
                 while (System.currentTimeMillis() < deadline) {
                     val now = System.currentTimeMillis()
                     if (now >= nextSend) {
+                        // Ask for IGDv2 first, then IGDv1, so a modern router
+                        // answers with its newest service description.
+                        val request = (
+                            "M-SEARCH * HTTP/1.1\r\n" +
+                                "HOST: 239.255.255.250:1900\r\n" +
+                                "MAN: \"ssdp:discover\"\r\n" +
+                                "MX: 2\r\n" +
+                                "ST: ${searchTargets[targetIndex % searchTargets.size]}\r\n\r\n"
+                            ).toByteArray(Charsets.US_ASCII)
+                        targetIndex++
                         runCatching {
                             socket.send(DatagramPacket(request, request.size, target, 1900))
                         }
@@ -559,9 +650,23 @@ class NatTraversal(
                 scope.launch { refresh() }
             }
 
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+                // A new router or a new LAN address invalidates both mappings.
+                // Ignore changes that do not touch either, so DHCP renewals do
+                // not turn into a probe storm.
+                val signature = linkSignature(properties)
+                if (signature == linkSignature) return
+                linkSignature = signature
+                tcp.forget()
+                udp.forget()
+                onUdpMapping?.invoke(null)
+                scope.launch { refresh() }
+            }
+
             override fun onLost(network: Network) {
                 tcp.forget()
                 udp.forget()
+                linkSignature = null
                 onUdpMapping?.invoke(null)
             }
         }
@@ -575,6 +680,19 @@ class NatTraversal(
         networkCallback = null
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         runCatching { cm?.unregisterNetworkCallback(callback) }
+    }
+
+    /** The router and LAN address a mapping depends on. */
+    private fun linkSignature(properties: LinkProperties): String {
+        val gateway = properties.routes
+            ?.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
+            ?.gateway?.hostAddress
+        val local = properties.linkAddresses
+            ?.mapNotNull { it.address }
+            ?.filterIsInstance<Inet4Address>()
+            ?.firstOrNull { it.isSiteLocalAddress }
+            ?.hostAddress
+        return "${gateway.orEmpty()}|${local.orEmpty()}"
     }
 
     private fun resultCode(bytes: ByteArray, offset: Int): Int =
@@ -597,6 +715,10 @@ class NatTraversal(
         private const val NAT_PMP_PORT = 5351
         private const val NAT_PMP_TIMEOUT_MS = 1_200
         private const val NAT_PMP_LIFETIME_SECONDS = 3_600
+
+        private const val PCP_PORT = 5351
+        private const val PCP_TIMEOUT_MS = 1_200
+        private const val PCP_LIFETIME_SECONDS = 3_600L
 
         private const val UPNP_SEARCH_TIMEOUT_MS = 3_000L
         private const val UPNP_HTTP_TIMEOUT_MS = 2_000
