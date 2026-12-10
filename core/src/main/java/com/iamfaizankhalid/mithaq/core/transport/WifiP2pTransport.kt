@@ -111,6 +111,34 @@ class WifiP2pTransport(
         return "$role · ${info.groupOwnerAddress?.hostAddress ?: "no address"}"
     }
 
+    fun hasGroup(): Boolean = groupInfo?.groupFormed == true
+
+    /**
+     * Gives the radio back when another feature needs it. Service discovery
+     * and the listener stay running; only the current group is torn down.
+     */
+    fun releaseGroup(reason: String) {
+        val m = manager
+        val ch = channel
+        val hadGroup = groupInfo?.groupFormed == true || groupPeer != null
+        pendingGroup?.complete(null)
+        pendingGroup = null
+        groupInfo = null
+        groupPeer = null
+        groupPeerMac = null
+        if (m != null && ch != null && hadGroup) {
+            runCatching { m.removeGroup(ch, action("release group ($reason)")) }
+            log("wifi direct: released group ($reason)")
+        }
+    }
+
+    /** Phones without AP+STA concurrency cannot share a hotspot and stay online. */
+    fun staApConcurrencySupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+        runCatching {
+            (context.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                ?.isStaApConcurrencySupported == true
+        }.getOrDefault(false)
+
     fun permitted(): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             return granted(Manifest.permission.NEARBY_WIFI_DEVICES)

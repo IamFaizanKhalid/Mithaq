@@ -87,6 +87,7 @@ class ConnectionManager(
     private val hasActiveStreams: (String) -> Boolean = { false },
     private val options: () -> ConnectionOptions = { ConnectionOptions() },
     private val bluetoothEnabled: () -> Boolean = { true },
+    private val localHotspotActive: () -> Boolean = { false },
     private val pathHealth: PathHealth = PathHealth(),
 ) : PeerConnectionHost {
 
@@ -748,6 +749,7 @@ class ConnectionManager(
         if (!wifiAware.permitted()) throw IOException("Nearby Wi-Fi permission is missing")
         if (!wifiAware.enabled()) throw IOException("Wi-Fi is off")
         if (!discoverable()) throw IOException("This device is hidden")
+        if (localHotspotActive()) throw IOException("A local hotspot is sharing the Wi-Fi radio")
         if (!wifiAware.isRunning()) wifiAware.start()
         if (!wifiAware.isRunning()) throw IOException("Wi-Fi Aware is not available")
         if (identity.contactId >= contact.contactId) {
@@ -774,6 +776,9 @@ class ConnectionManager(
      * LAN.
      */
     private suspend fun dialWifiDirect(contact: Contact): PeerConnection {
+        if (localHotspotActive()) {
+            throw IOException("A local hotspot is sharing the Wi-Fi radio")
+        }
         // Wi-Fi may have been turned on after Mithaq started. The user owns
         // the radio, so only notice and use it; never switch it on.
         if (!wifiDirect.isRunning() && wifiDirect.supported() &&

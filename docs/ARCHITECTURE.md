@@ -172,6 +172,11 @@ process-wide singleton shared by the UI and the bound service.
   request.
 - The guest process stays bound to the hotspot for a few minutes so the
   handshake and first streams can open, then returns to its normal network.
+- The hotspot and Wi-Fi Direct compete for the same radio on phones without
+  AP+STA concurrency. Starting a hotspot releases any existing Wi-Fi Direct
+  group, and Android's `ERROR_INCOMPATIBLE_MODE` gets one retry after that
+  release. While a hotspot is shared, Wi-Fi Direct and Wi-Fi Aware are skipped
+  instead of tearing the user's hotspot down.
 
 ### Path upgrade and selection
 

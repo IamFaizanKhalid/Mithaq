@@ -54,7 +54,25 @@ class LocalHotspot(
     @Volatile
     private var sharing = false
 
+    /**
+     * Called before starting and once more if Android reports
+     * ERROR_INCOMPATIBLE_MODE. An existing Wi-Fi Direct group is the usual
+     * reason the radio refuses a hotspot, so the engine releases it here.
+     */
+    @Volatile
+    var releaseWifiDirect: (() -> Unit)? = null
+
+    private sealed interface Outcome {
+        data class Started(val credentials: HotspotCredentials) : Outcome
+        data object Conflict : Outcome
+        data class Failed(val message: String) : Outcome
+    }
+
     fun supported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && wifi != null
+
+    /** True when the phone can stay on Wi-Fi while sharing a hotspot. */
+    fun staApConcurrencySupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+        runCatching { wifi?.isStaApConcurrencySupported == true }.getOrDefault(false)
 
     fun isSharing(): Boolean = sharing
 
@@ -67,54 +85,82 @@ class LocalHotspot(
         if (sharing) {
             return current ?: throw IllegalStateException("The hotspot is still starting")
         }
-        lateinit var started: HotspotCredentials
+        // Wi-Fi Direct and a local-only hotspot compete for the same radio on
+        // phones without AP+STA concurrency. Clear a group before asking.
+        releaseWifiDirect?.invoke()
+        var started: HotspotCredentials? = null
         withTimeoutOrNull(timeoutMs) {
-            suspendCancellableCoroutine<Unit> { continuation ->
-                val callback = object : WifiManager.LocalOnlyHotspotCallback() {
-                    override fun onStarted(active: WifiManager.LocalOnlyHotspotReservation) {
-                        val credentials = credentialsOf(active)
-                        if (credentials == null) {
-                            runCatching { active.close() }
-                            continuation.resumeWithException(
-                                IllegalStateException("This phone did not report hotspot details"),
-                            )
-                            return
-                        }
-                        reservation = active
-                        sharing = true
-                        started = credentials
-                        // Resume first so the caller can copy the values while
-                        // the hotspot stays alive.
-                        runCatching { continuation.resume(Unit) }
+            var retried = false
+            while (true) {
+                when (val outcome = startOnce()) {
+                    is Outcome.Started -> {
+                        started = outcome.credentials
+                        return@withTimeoutOrNull
                     }
-
-                    override fun onFailed(reason: Int) {
-                        sharing = false
-                        reservation = null
-                        if (continuation.isActive) {
-                            continuation.resumeWithException(
-                                IllegalStateException(failureText(reason)),
+                    Outcome.Conflict -> {
+                        if (retried) {
+                            throw IllegalStateException(
+                                failureText(
+                                    WifiManager.LocalOnlyHotspotCallback.ERROR_INCOMPATIBLE_MODE,
+                                ),
                             )
                         }
+                        retried = true
+                        releaseWifiDirect?.invoke()
+                        log("hotspot: Wi-Fi was busy, released Wi-Fi Direct and retrying")
                     }
-
-                    override fun onStopped() {
-                        sharing = false
-                        reservation = null
-                    }
-                }
-                val accepted = runCatching {
-                    wifi?.startLocalOnlyHotspot(callback, main)
-                }.getOrNull()
-                if (accepted == null && continuation.isActive) {
-                    continuation.resumeWithException(
-                        IllegalStateException("This phone cannot share a hotspot"),
-                    )
+                    is Outcome.Failed -> throw IllegalStateException(outcome.message)
                 }
             }
-        } ?: throw IllegalStateException("The hotspot did not start in time")
-        log("hotspot: sharing ${started.ssid}")
-        return started
+        }
+        val credentials = started ?: throw IllegalStateException("The hotspot did not start in time")
+        log("hotspot: sharing ${credentials.ssid}")
+        return credentials
+    }
+
+    /** One LocalOnlyHotspot request; the caller decides whether to retry a conflict. */
+    private suspend fun startOnce(): Outcome = suspendCancellableCoroutine { continuation ->
+        val callback = object : WifiManager.LocalOnlyHotspotCallback() {
+            override fun onStarted(active: WifiManager.LocalOnlyHotspotReservation) {
+                val credentials = credentialsOf(active)
+                if (credentials == null) {
+                    runCatching { active.close() }
+                    sharing = false
+                    reservation = null
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(
+                            IllegalStateException("This phone did not report hotspot details"),
+                        )
+                    }
+                    return
+                }
+                reservation = active
+                sharing = true
+                if (continuation.isActive) continuation.resume(Outcome.Started(credentials))
+            }
+
+            override fun onFailed(reason: Int) {
+                sharing = false
+                reservation = null
+                if (!continuation.isActive) return
+                if (reason == WifiManager.LocalOnlyHotspotCallback.ERROR_INCOMPATIBLE_MODE) {
+                    continuation.resume(Outcome.Conflict)
+                } else {
+                    continuation.resume(Outcome.Failed(failureText(reason)))
+                }
+            }
+
+            override fun onStopped() {
+                sharing = false
+                reservation = null
+            }
+        }
+        val accepted = runCatching {
+            wifi?.startLocalOnlyHotspot(callback, main)
+        }.getOrNull()
+        if (accepted == null && continuation.isActive) {
+            continuation.resume(Outcome.Failed("This phone cannot share a hotspot"))
+        }
     }
 
     /** The most recent credentials, or null while nothing is being shared. */

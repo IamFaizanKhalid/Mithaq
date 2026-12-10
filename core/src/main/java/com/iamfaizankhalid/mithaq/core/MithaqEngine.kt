@@ -128,7 +128,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     )
     private val nat = NatTraversal(appContext, ::log)
     private val pathHealth = com.iamfaizankhalid.mithaq.core.net.PathHealth()
-    private val hotspot = LocalHotspot(appContext, ::log)
+    private val hotspot = LocalHotspot(appContext, ::log).also { local ->
+        local.releaseWifiDirect = { wifiDirect.releaseGroup("local hotspot") }
+    }
     @Volatile
     private var hotspotSharing = false
     private val stunStore = StunStore(appContext)
@@ -193,6 +195,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             appContext.getSystemService(android.bluetooth.BluetoothManager::class.java)
                 ?.adapter?.isEnabled == true
         },
+        localHotspotActive = { hotspot.isSharing() },
         pathHealth = pathHealth,
     )
 
