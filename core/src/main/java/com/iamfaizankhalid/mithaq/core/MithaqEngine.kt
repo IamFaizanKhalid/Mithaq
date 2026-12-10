@@ -22,6 +22,8 @@ import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
 import com.iamfaizankhalid.mithaq.core.net.HotspotCode
 import com.iamfaizankhalid.mithaq.core.net.HotspotInvite
+import com.iamfaizankhalid.mithaq.core.net.isGlobalIpv6Host
+import com.iamfaizankhalid.mithaq.core.net.isPublicHost
 import com.iamfaizankhalid.mithaq.core.net.LocalHotspot
 import com.iamfaizankhalid.mithaq.core.net.NatConfidence
 import com.iamfaizankhalid.mithaq.core.net.NatDiagnostics
@@ -614,30 +616,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         } else {
             label.substringBeforeLast(':').ifEmpty { label }
         }
-
-    private fun isPublicHost(host: String): Boolean {
-        val value = host.substringBefore('%').trim()
-        if (value.isEmpty()) return false
-        if (value.contains(':')) {
-            val first = value.substringBefore(':').take(2).lowercase()
-            // Global unicast IPv6 lives in 2000::/3.
-            return first.length == 2 && first[0] in "23" && first[1] in "0123456789abcdef"
-        }
-        val parts = value.split('.')
-        if (parts.size != 4) return false
-        val octets = parts.map { it.toIntOrNull() ?: return false }
-        if (octets.any { it !in 0..255 }) return false
-        val a = octets[0]
-        val b = octets[1]
-        return when {
-            a == 0 || a == 10 || a == 127 || a >= 224 -> false
-            a == 169 && b == 254 -> false
-            a == 172 && b in 16..31 -> false
-            a == 192 && b == 168 -> false
-            a == 100 && b in 64..127 -> false
-            else -> true
-        }
-    }
 
     fun relayServers(): List<String> = relayStore.servers()
 

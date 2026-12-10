@@ -10,6 +10,7 @@ import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.net.isGlobalIpv6Host
 import com.iamfaizankhalid.mithaq.core.noise.Noise
 import com.iamfaizankhalid.mithaq.core.noise.HandshakeRejected
 import com.iamfaizankhalid.mithaq.core.noise.ReplayGuard
@@ -483,7 +484,7 @@ class ConnectionManager(
         if (announce) setReachability(contact.contactId, Reachability.CONNECTING)
         val known = LinkedHashMap<String, Endpoint>()
         contact.lastEndpoint?.let { known[it.label()] = it }
-        discovery.returnEndpoint(contact.contactId)?.let { known[it.label()] = it }
+        discovery.returnEndpoints(contact.contactId).forEach { known[it.label()] = it }
 
         // Everything runs at once: a slow probe or a stale local address must
         // not delay the internet path, and whichever transport answers first
@@ -494,7 +495,12 @@ class ConnectionManager(
             runCatching { discovery.probe(3_000, contact.contactId) }
                 .getOrDefault(emptyList())
                 .forEach { endpoints[it.endpoint.label()] = it.endpoint }
-            for (endpoint in endpoints.values) {
+            // A public IPv6 path needs no NAT, so try it before IPv4. The sort
+            // is stable, so the usual order stays for everything else.
+            val candidates = endpoints.values.sortedBy {
+                if (isGlobalIpv6Host(it.host)) 0 else 1
+            }
+            for (endpoint in candidates) {
                 try {
                     val overBluetooth = isBluetooth(endpoint.host)
                     if (overBluetooth && !options().bluetooth) continue

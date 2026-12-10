@@ -6,6 +6,7 @@ import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.net.isGlobalIpv6Host
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -77,17 +78,25 @@ class LanDiscovery(
      * peer mapped for Mithaq, which gives a usable return path even though
      * broadcast discovery cannot cross the router.
      */
-    private val returnEndpoints = ConcurrentHashMap<String, TimedEndpoint>()
+    private val recentReturn = ConcurrentHashMap<String, TimedReturn>()
+    private val returnLock = Any()
 
-    private data class TimedEndpoint(val endpoint: Endpoint, val atEpochMs: Long)
+    private data class TimedReturn(val endpoints: List<Endpoint>, val atEpochMs: Long)
 
-    fun returnEndpoint(contactId: String): Endpoint? {
-        val entry = returnEndpoints[contactId] ?: return null
+    /** The best return path, with a public IPv6 path tried first. */
+    fun returnEndpoint(contactId: String): Endpoint? = returnEndpoints(contactId).firstOrNull()
+
+    /**
+     * Every usable return path heard recently. A dual-stack peer answers on
+     * both families; keeping both lets the dialer fall back when one is blocked.
+     */
+    fun returnEndpoints(contactId: String): List<Endpoint> {
+        val entry = recentReturn[contactId] ?: return emptyList()
         if (System.currentTimeMillis() - entry.atEpochMs > RETURN_ENDPOINT_TTL_MS) {
-            returnEndpoints.remove(contactId, entry)
-            return null
+            recentReturn.remove(contactId, entry)
+            return emptyList()
         }
-        return entry.endpoint
+        return entry.endpoints
     }
 
     /** Contact IDs that probed us recently, with a small hard cap. */
@@ -150,7 +159,7 @@ class LanDiscovery(
         multicastLock = null
         runCatching { socket?.close() }
         socket = null
-        returnEndpoints.clear()
+        recentReturn.clear()
     }
 
     fun known(): List<DiscoveredPeer> = synchronized(discovered) { discovered.values.toList() }
@@ -332,10 +341,18 @@ class LanDiscovery(
         if (host == "0.0.0.0" || host == "::" || host == "::1" ||
             host.startsWith("127.") || host.startsWith("0:")
         ) return
-        returnEndpoints[contactId] = TimedEndpoint(
-            Endpoint(host, port),
-            System.currentTimeMillis(),
-        )
+        val endpoint = Endpoint(host, port)
+        val now = System.currentTimeMillis()
+        synchronized(returnLock) {
+            val previous = recentReturn[contactId]
+            val merged = buildList {
+                add(endpoint)
+                previous?.endpoints?.forEach { if (it.label() != endpoint.label()) add(it) }
+            }
+                .sortedBy { if (isGlobalIpv6Host(it.host)) 0 else 1 }
+                .take(4)
+            recentReturn[contactId] = TimedReturn(merged, now)
+        }
     }
 
     private fun handleResponse(packet: DatagramPacket, body: String) {
