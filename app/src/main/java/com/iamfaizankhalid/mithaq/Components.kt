@@ -184,6 +184,24 @@ import kotlin.math.roundToInt
 
 // Shared cards, rows and toggles.
 
+/** Shared title + subtitle block so every settings row breathes the same. */
+@Composable
+internal fun SettingsRowLabels(
+    title: String,
+    subtitle: String,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier) {
+        Text(title, style = MaterialTheme.typography.bodyLarge)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            subtitle,
+            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 @Composable
 internal fun SectionLabel(text: String) {
     Text(
@@ -207,7 +225,7 @@ internal fun TransportToggle(
     Column(
         Modifier.fillMaxWidth()
             .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else Modifier)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (iconRes != null) {
@@ -219,17 +237,8 @@ internal fun TransportToggle(
                 )
                 Spacer(Modifier.width(14.dp))
             }
-            Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.bodyLarge)
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (onOpen != null) {
-                Text("›", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(end = 6.dp))
-            }
+            SettingsRowLabels(title, subtitle, Modifier.weight(1f))
+            Spacer(Modifier.width(10.dp))
             Switch(checked = enabled, onCheckedChange = onEnabled, enabled = available)
         }
     }
@@ -247,14 +256,8 @@ internal fun AutomationToggle(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        SettingsRowLabels(title, subtitle, Modifier.weight(1f))
+        Spacer(Modifier.width(10.dp))
         Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
     }
 }
@@ -408,15 +411,12 @@ internal fun PhotoSyncSelector(
             )
             Spacer(Modifier.width(14.dp))
         }
-        Column(Modifier.weight(1f)) {
-            Text("Sync contact info with phone", style = MaterialTheme.typography.bodyLarge)
-            Text(
-                current.subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Spacer(Modifier.width(12.dp))
+        SettingsRowLabels(
+            "Sync contact info with phone",
+            current.subtitle,
+            Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(14.dp))
         Box {
             OutlinedButton(onClick = { expanded = true }) {
                 Text(current.title)
@@ -489,14 +489,8 @@ internal fun SettingsLinkRow(
             )
             Spacer(Modifier.width(14.dp))
         }
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        SettingsRowLabels(title, subtitle, Modifier.weight(1f))
+        Spacer(Modifier.width(10.dp))
         Text("›", style = MaterialTheme.typography.titleLarge)
     }
 }

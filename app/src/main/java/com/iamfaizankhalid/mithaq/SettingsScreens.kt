@@ -308,14 +308,12 @@ internal fun SettingsScreen(
                         modifier = Modifier.size(22.dp),
                     )
                     Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("Visible to nearby devices", style = MaterialTheme.typography.bodyLarge)
-                        Text(
-                            "Lets devices on the same Wi-Fi find and add you.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    SettingsRowLabels(
+                        "Visible to nearby devices",
+                        "Lets devices on the same Wi-Fi find and add you.",
+                        Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(10.dp))
                     Switch(
                         checked = state.nearbyVisible,
                         onCheckedChange = { engine.setDiscoverable(it) },
@@ -335,24 +333,19 @@ internal fun SettingsScreen(
                         modifier = Modifier.size(22.dp),
                     )
                     Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "Connection request pop-ups",
-                            style = MaterialTheme.typography.bodyLarge,
-                        )
-                        Text(
-                            when {
-                                !overlaysAllowed ->
-                                    "Off · allow pop-ups over other apps"
-                                popupsEnabled ->
-                                    "On · requests appear over other apps"
-                                else ->
-                                    "Off · requests stay in notifications"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    SettingsRowLabels(
+                        "Connection request pop-ups",
+                        when {
+                            !overlaysAllowed ->
+                                "Off · allow pop-ups over other apps"
+                            popupsEnabled ->
+                                "On · requests appear over other apps"
+                            else ->
+                                "Off · requests stay in notifications"
+                        },
+                        Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(10.dp))
                     Switch(
                         checked = overlaysAllowed && popupsEnabled,
                         onCheckedChange = { setPopups(it) },
