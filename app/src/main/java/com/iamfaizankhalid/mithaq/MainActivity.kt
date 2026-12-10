@@ -3013,27 +3013,9 @@ private fun NatDiagnosticsScreen(
     var revision by remember { mutableStateOf(0) }
     var newServer by remember { mutableStateOf("") }
     var serverMenu by remember { mutableStateOf(false) }
-    var running by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
     val servers = remember(revision) { engine.stunServers() }
     val selected = remember(revision) { engine.selectedStunServer() }
     val result = state.nat
-    val preview = remember(revision, state.options.iroh, result?.ranAtEpochMs) {
-        engine.networkPreview()
-    }
-
-    fun runTest() {
-        if (!state.options.stun || running) return
-        running = true
-        scope.launch {
-            val value = engine.runNatDiagnostics()
-            running = false
-            onNotify(
-                if (value.error == null) "Network test finished"
-                else "Test finished: ${value.error}",
-            )
-        }
-    }
 
     ScreenDialog(onDismiss = onDismiss) {
         ScreenHeader("STUN", onDismiss)
@@ -3044,20 +3026,17 @@ private fun NatDiagnosticsScreen(
         ) {
             item {
                 SettingsCard {
-                    Text(
-                        if (state.options.stun) {
-                            "STUN is on. Mithaq uses it automatically when it needs " +
-                                "your public address, including after network changes. " +
-                                "Requests go only to the servers listed here; no Mithaq " +
-                                "server is involved."
+                    TransportToggle(
+                        title = "Use STUN",
+                        subtitle = if (state.options.stun) {
+                            "On — used only when a public address is needed"
                         } else {
-                            "STUN is off. Mithaq will not contact a STUN server. " +
-                                "Turn it on from Settings → Connectivity to let it " +
-                                "measure the public address automatically."
+                            "Off — no STUN requests are sent"
                         },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
+                        enabled = state.options.stun,
+                        onEnabled = {
+                            engine.setConnectionOptions(state.options.copy(stun = it))
+                        },
                     )
                 }
             }
@@ -3071,41 +3050,6 @@ private fun NatDiagnosticsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            }
-
-            item {
-                SectionLabel("This network")
-                SettingsCard {
-                    LongInfoRow(
-                        "Local addresses",
-                        preview.localAddresses
-                            .map { it.substringBefore('%') }
-                            .joinToString("\n")
-                            .ifEmpty { "None found" },
-                    )
-                    val upnp = preview.upnp
-                    if (upnp != null) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        NatValueRow("Router mapping", upnp)
-                    }
-                    val stun = preview.stun
-                    if (stun != null) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        NatValueRow("STUN address", stun)
-                    }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    NatValueRow(
-                        "Iroh",
-                        when {
-                            preview.irohDirect.isNotEmpty() && preview.irohRelay != null ->
-                                "${preview.irohDirect.size} direct address(es), relay configured"
-                            preview.irohDirect.isNotEmpty() ->
-                                "${preview.irohDirect.size} direct address(es)"
-                            preview.irohRelay != null -> "Relay configured"
-                            else -> "Not available"
-                        },
-                    )
-                }
             }
 
             item {
@@ -3220,36 +3164,9 @@ private fun NatDiagnosticsScreen(
                 }
             }
 
-            item {
-                SectionLabel("Manual test")
-                SettingsCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Measure this network", style = MaterialTheme.typography.bodyLarge)
-                            Text(
-                                "Sends a few small UDP binding requests to the listed " +
-                                    "servers. Nothing is published.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Button(
-                            onClick = ::runTest,
-                            enabled = state.options.stun && !running,
-                        ) {
-                            Text(if (running) "Testing…" else "Run")
-                        }
-                    }
-                }
-            }
-
             if (result != null) {
                 item {
-                    SectionLabel("Result")
+                    SectionLabel("Last result")
                     SettingsCard {
                         NatValueRow(
                             "Public address",
@@ -3299,8 +3216,6 @@ private fun NatDiagnosticsScreen(
                             result.hairpinning,
                             result.hairpinConfidence,
                         )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        NatValueRow("Sources", result.sources.joinToString(", "))
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         NatValueRow(
                             "Iroh",

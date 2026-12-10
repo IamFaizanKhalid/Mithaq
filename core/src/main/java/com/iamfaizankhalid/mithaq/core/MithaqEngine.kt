@@ -24,7 +24,6 @@ import com.iamfaizankhalid.mithaq.core.net.NatConfidence
 import com.iamfaizankhalid.mithaq.core.net.NatDiagnostics
 import com.iamfaizankhalid.mithaq.core.net.NatDiagnosticsService
 import com.iamfaizankhalid.mithaq.core.net.NatTraversal
-import com.iamfaizankhalid.mithaq.core.net.NetworkPreview
 import com.iamfaizankhalid.mithaq.core.net.StunServer
 import com.iamfaizankhalid.mithaq.core.net.StunStore
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
@@ -876,38 +875,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         lastNat = null
         stunPublic = null
         stunPublicAtEpochMs = 0L
-    }
-
-    /** Local facts available without contacting a STUN server. */
-    fun networkPreview(): NetworkPreview = NetworkPreview(
-        localAddresses = previewAddresses(),
-        upnp = nat.externalEndpoint()?.label(),
-        stun = stunPublicAddress(),
-        irohDirect = if (options.iroh) iroh.directAddresses() else emptyList(),
-        irohRelay = if (options.iroh) iroh.relayUrl() else null,
-    )
-
-    /** LAN addresses first; fall back to the cellular interface when there is no LAN. */
-    private fun previewAddresses(): List<String> {
-        val lan = localAddresses()
-        if (lan.isNotEmpty()) return lan
-        return runCatching {
-            java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-                .filter { it.isUp && !it.isLoopback }
-                .flatMap { network ->
-                    network.inetAddresses.toList().mapNotNull { address ->
-                        if (address.isLoopbackAddress ||
-                            address.isMulticastAddress ||
-                            address.isLinkLocalAddress
-                        ) {
-                            null
-                        } else {
-                            address.hostAddress?.substringBefore('%')
-                        }
-                    }
-                }
-                .distinct()
-        }.getOrDefault(emptyList())
     }
 
     /**
