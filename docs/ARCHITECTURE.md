@@ -180,6 +180,11 @@ process-wide singleton shared by the UI and the bound service.
 
 ### Path upgrade and selection
 
+- Public addresses are tried on every physical network the phone has, not just
+  the default one. With Wi-Fi and mobile data both up, a peer's global IPv6
+  candidate is dialed once over Wi-Fi and once over cellular, so a path that
+  works only on one of them still succeeds. VPN interfaces are ignored because
+  they hide the real interface.
 - A session starts on whichever path is available. When a Bluetooth session is
   adopted, the peer with the lexicographically smaller ContactID probes the LAN
   for the same contact and dials TCP; only one side dials, so no duplicate

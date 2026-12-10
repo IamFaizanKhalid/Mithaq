@@ -128,6 +128,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     )
     private val nat = NatTraversal(appContext, ::log)
     private val pathHealth = com.iamfaizankhalid.mithaq.core.net.PathHealth()
+    private val networkCandidates =
+        com.iamfaizankhalid.mithaq.core.net.NetworkCandidates(appContext)
     private val hotspot = LocalHotspot(appContext, ::log).also { local ->
         local.releaseWifiDirect = { wifiDirect.releaseGroup("local hotspot") }
     }
@@ -196,6 +198,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 ?.adapter?.isEnabled == true
         },
         localHotspotActive = { hotspot.isSharing() },
+        networkCandidates = { networkCandidates.current() },
         pathHealth = pathHealth,
     )
 
@@ -1419,6 +1422,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 validated -> "Connected and validated"
                 hasInternet -> "Connected, not yet validated"
                 else -> "Offline"
+            },
+        )
+        add(
+            "Network",
+            "Routes",
+            if (networkCandidates.current().isEmpty()) DiagStatus.FAIL else DiagStatus.PASS,
+            if (networkCandidates.current().isEmpty()) {
+                "No usable network"
+            } else {
+                networkCandidates.current().joinToString(" + ") { route ->
+                    route.kind.replaceFirstChar { it.uppercase() }
+                } + " · public addresses are tried on each"
             },
         )
         add(

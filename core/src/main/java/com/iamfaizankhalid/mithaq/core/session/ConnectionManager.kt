@@ -10,8 +10,10 @@ import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.net.NetworkCandidates
 import com.iamfaizankhalid.mithaq.core.net.PathHealth
 import com.iamfaizankhalid.mithaq.core.net.isGlobalIpv6Host
+import com.iamfaizankhalid.mithaq.core.net.isPublicHost
 import com.iamfaizankhalid.mithaq.core.noise.Noise
 import com.iamfaizankhalid.mithaq.core.noise.HandshakeRejected
 import com.iamfaizankhalid.mithaq.core.noise.ReplayGuard
@@ -88,6 +90,7 @@ class ConnectionManager(
     private val options: () -> ConnectionOptions = { ConnectionOptions() },
     private val bluetoothEnabled: () -> Boolean = { true },
     private val localHotspotActive: () -> Boolean = { false },
+    private val networkCandidates: () -> List<NetworkCandidates.Candidate> = { emptyList() },
     private val pathHealth: PathHealth = PathHealth(),
 ) : PeerConnectionHost {
 
@@ -511,19 +514,45 @@ class ConnectionManager(
                     .thenBy { if (isGlobalIpv6Host(it.host)) 0 else 1 },
             )
             for (endpoint in candidates) {
-                try {
-                    val overBluetooth = isBluetooth(endpoint.host)
-                    if (overBluetooth && !options().bluetooth) continue
-                    if (!overBluetooth && !options().wifi) continue
-                    return@async if (overBluetooth) {
-                        dialBluetooth(contact, endpoint)
-                    } else {
-                        dialAndHandshake(contact, endpoint)
+                val overBluetooth = isBluetooth(endpoint.host)
+                if (overBluetooth && !options().bluetooth) continue
+                if (!overBluetooth && !options().wifi) continue
+                if (overBluetooth) {
+                    try {
+                        return@async dialBluetooth(contact, endpoint)
+                    } catch (error: Exception) {
+                        host.onLog(
+                            "connect: ${contact.displayName} at ${endpoint.label()} failed: " +
+                                error.message,
+                        )
                     }
-                } catch (error: Exception) {
-                    if (!isBluetooth(endpoint.host)) pathHealth.recordFailure(endpoint.host)
-                    host.onLog("connect: ${contact.displayName} at ${endpoint.label()} failed: ${error.message}")
+                    continue
                 }
+                // A public address may answer only on Wi-Fi or only on mobile
+                // data. Try the default route first, then each physical
+                // network, so a dual-connected phone is not stuck on one.
+                val factories = if (isPublicHost(endpoint.host)) {
+                    networkCandidates().map { it.factory }
+                } else {
+                    emptyList()
+                }
+                var lastError: Exception? = null
+                for (factory in listOf<javax.net.SocketFactory?>(null) + factories) {
+                    try {
+                        return@async dialAndHandshake(
+                            contact,
+                            endpoint,
+                            socketFactory = factory,
+                        )
+                    } catch (error: Exception) {
+                        lastError = error
+                        host.onLog(
+                            "connect: ${contact.displayName} at ${endpoint.label()} failed: " +
+                                error.message,
+                        )
+                    }
+                }
+                if (lastError != null) pathHealth.recordFailure(endpoint.host)
             }
             null
         }
@@ -663,6 +692,7 @@ class ConnectionManager(
         contact: com.iamfaizankhalid.mithaq.core.contacts.Contact,
         endpoint: Endpoint,
         transportKind: PeerTransport = PeerTransport.WI_FI,
+        socketFactory: javax.net.SocketFactory? = null,
     ): PeerConnection {
         // The LAN discovery socket also runs on the Wi-Fi Direct interface.
         // An address on that interface is a P2P path even though it arrived
@@ -675,7 +705,7 @@ class ConnectionManager(
         } else {
             transportKind
         }
-        val channel = transport.dial(endpoint, timeoutMs = 3_000)
+        val channel = transport.dial(endpoint, timeoutMs = 3_000, socketFactory = socketFactory)
         val session = handshake(contact, channel, endpoint, kind)
         pathHealth.recordSuccess(endpoint.host)
         return session

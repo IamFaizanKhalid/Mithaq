@@ -67,8 +67,12 @@ class TcpTransport {
         serverSocket = null
     }
 
-    fun dial(endpoint: Endpoint, timeoutMs: Int = DIAL_TIMEOUT_MS): TcpChannel {
-        val socket = Socket()
+    fun dial(
+        endpoint: Endpoint,
+        timeoutMs: Int = DIAL_TIMEOUT_MS,
+        socketFactory: javax.net.SocketFactory? = null,
+    ): TcpChannel {
+        val socket = socketFactory?.createSocket() ?: Socket()
         socket.tcpNoDelay = true
         socket.connect(InetSocketAddress(endpoint.host, endpoint.port), timeoutMs)
         socket.soTimeout = HANDSHAKE_TIMEOUT_MS
