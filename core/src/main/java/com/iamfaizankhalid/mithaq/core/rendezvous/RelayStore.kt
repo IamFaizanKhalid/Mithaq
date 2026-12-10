@@ -82,11 +82,7 @@ class RelayStore(context: Context) {
         prefs.edit().putString(KEY_DISABLED, JSONArray(values.toList()).toString()).apply()
     }
 
-    private fun normalize(url: String): String {
-        val trimmed = url.trim().trimEnd('/')
-        if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) return ""
-        return trimmed
-    }
+    private fun normalize(url: String): String = ServerUrls.relay(url)
 
     private companion object {
         const val KEY_SERVERS = "servers"

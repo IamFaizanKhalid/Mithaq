@@ -35,8 +35,10 @@ import com.iamfaizankhalid.mithaq.core.rendezvous.PairingTicket
 import com.iamfaizankhalid.mithaq.core.rendezvous.RendezvousClient
 import com.iamfaizankhalid.mithaq.core.rendezvous.RelayStore
 import com.iamfaizankhalid.mithaq.core.rendezvous.ServerStore
+import com.iamfaizankhalid.mithaq.core.rendezvous.ServerUrls
 import com.iamfaizankhalid.mithaq.core.transport.BleTransport
 import com.iamfaizankhalid.mithaq.core.transport.IrohTransport
+import com.iamfaizankhalid.mithaq.core.transport.RelayPolicy
 import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
 import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
 import kotlinx.coroutines.CoroutineScope
@@ -58,200 +60,6 @@ import java.net.NetworkInterface
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
-
-/** Application-facing events from the Mithaq engine. */
-interface MithaqAppCallback {
-    fun onServiceState(state: Int)
-    fun onIncomingStream(streamId: Int, appId: String, contactId: String, streamName: String)
-    fun onStreamClosed(streamId: Int, reason: String?)
-    fun onContactChanged(contactId: String, reachability: Int)
-}
-
-data class ContactView(
-    val contactId: String,
-    val displayName: String,
-    val peerDisplayName: String,
-    val reachability: Int,
-    val remoteApps: List<String>,
-    val endpoint: String?,
-    val transport: String?,
-    val pathKind: String?,
-    val pathAddress: String?,
-    val blocked: Boolean,
-    val addedAtEpochMs: Long,
-    val lastConnectedAtEpochMs: Long,
-    val nearby: Boolean = false,
-    val approved: Boolean = true,
-    val pendingIncoming: Boolean = false,
-    val pendingOutgoing: Boolean = false,
-    /** A fresh request is being retried until it reaches the peer. */
-    val requestQueued: Boolean = false,
-    /** The peer declined our request; a fresh request is allowed. */
-    val rejected: Boolean = false,
-    /** The peer removed this device; it stays visible but is not a contact. */
-    val removedByPeer: Boolean = false,
-    val requestedAtEpochMs: Long = 0L,
-    val paths: List<PathView> = emptyList(),
-    val phoneContactId: Long = 0L,
-    val phoneContactName: String = "",
-    val avatarPath: String = "",
-    val avatarOrigin: String = "",
-    val avatarSyncedHash: String = "",
-    val avatarPhoneHash: String = "",
-    val phonePhotoSetByUs: Boolean = false,
-    val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
-    val personId: String = "",
-    val personName: String = "",
-)
-
-/**
- * A local contact: one person, with one or more Mithaq devices underneath.
- * Grouping is local to this device. It is derived from the phonebook link when
- * one exists, and otherwise a device is its own contact.
- */
-data class ContactGroupView(
-    val groupId: String,
-    val displayName: String,
-    val phoneContactId: Long,
-    val phoneContactName: String,
-    val avatarPath: String,
-    val avatarOrigin: String = "",
-    val avatarSyncedHash: String = "",
-    val avatarPhoneHash: String = "",
-    val phonePhotoSetByUs: Boolean = false,
-    val devices: List<ContactView>,
-    val reachability: Int,
-    val approved: Boolean,
-    val blocked: Boolean,
-    val pendingIncoming: Boolean,
-    val pendingOutgoing: Boolean,
-    val requestQueued: Boolean = false,
-    val rejected: Boolean = false,
-    val removedByPeer: Boolean = false,
-    val nearby: Boolean,
-    val addedAtEpochMs: Long = 0L,
-    val lastConnectedAtEpochMs: Long = 0L,
-    val commonApps: List<String> = emptyList(),
-)
-
-data class BluetoothPeerView(
-    val mac: String,
-    val displayName: String,
-    val psm: Int,
-    val tag: String,
-    val kind: DeviceKind = DeviceKind.UNKNOWN,
-    val knownContactId: String?,
-)
-
-data class AppView(
-    val appId: String,
-    val protocolVersion: Int,
-    val lastActiveEpochMs: Long,
-    val openStreams: Int,
-    val activeContacts: Int,
-    val approved: Boolean,
-    val revoked: Boolean,
-    val approvedAtEpochMs: Long,
-    val running: Boolean,
-    val streamsOpened: Int = 0,
-    val bytesSent: Long = 0L,
-    val bytesReceived: Long = 0L,
-)
-
-enum class PhotoSyncMode { OFF, PHONE_TO_MITHAQ, MITHAQ_TO_PHONE, BI_DIRECTIONAL }
-
-data class ConnectionOptions(
-    val bluetooth: Boolean = true,
-    val autoBluetooth: Boolean = false,
-    val wifi: Boolean = true,
-    val autoWifi: Boolean = false,
-    val wifiDirect: Boolean = true,
-    /** Optional short-code introduction. Off until the user asks for it. */
-    val rendezvous: Boolean = false,
-    val iroh: Boolean = false,
-    /**
-     * Public relays are off by default. With relays off Iroh only uses direct
-     * paths (LAN, global IPv6 or a mapped port), so no third party is chosen
-     * on the user's behalf.
-     */
-    val relay: Boolean = false,
-    /** STUN is off by default and never probes without explicit consent. */
-    val stun: Boolean = false,
-)
-
-/** One physical route to a contact, for the contact details list. */
-data class PathView(
-    val transport: String,
-    val address: String,
-    val active: Boolean,
-    val standby: Boolean,
-    val mac: String? = null,
-    val ip: String? = null,
-    val relay: String? = null,
-    val note: String? = null,
-)
-
-data class AppConnectionView(
-    val streamId: Int,
-    val appId: String,
-    val contactId: String,
-    val displayName: String,
-    val streamName: String,
-    val incoming: Boolean,
-    val transport: String,
-    val openForMs: Long,
-    val bytes: Long,
-    val streamOpen: Boolean = true,
-    val activeLink: Boolean = true,
-)
-
-data class AppAnalytics(
-    val streamsOpened: Int,
-    val bytesSent: Long,
-    val bytesReceived: Long,
-)
-
-data class DiagCheck(
-    val group: String,
-    val label: String,
-    val status: Int,
-    val detail: String,
-)
-
-object DiagStatus {
-    const val PASS = 0
-    const val WARN = 1
-    const val FAIL = 2
-    const val SKIP = 3
-
-    /** The check has not reported yet; the UI shows a spinner. */
-    const val RUNNING = 4
-}
-
-data class EngineSnapshot(
-    val contactId: String,
-    val displayName: String,
-    val inviteCode: String,
-    val tcpPort: Int,
-    val contacts: List<ContactView>,
-    val contactGroups: List<ContactGroupView> = emptyList(),
-    val discovered: List<DiscoveredPeer>,
-    val nearbyVisible: Boolean,
-    val registeredApps: List<String>,
-    val apps: List<AppView>,
-    val bluetoothPeers: List<BluetoothPeerView>,
-    val bluetoothEnabled: Boolean,
-    val bluetoothSupported: Boolean,
-    val bluetoothReady: Boolean,
-    val sessions: List<String>,
-    val log: List<String>,
-    val options: ConnectionOptions = ConnectionOptions(),
-    val appConnections: List<AppConnectionView> = emptyList(),
-    val photoSync: PhotoSyncMode = PhotoSyncMode.OFF,
-    val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
-    /** Last explicit NAT/STUN diagnostic snapshot, if a test was run. */
-    val nat: NatDiagnostics? = null,
-)
 
 /**
  * Process-wide Mithaq engine. It is shared by the UI and the exported service;
@@ -323,7 +131,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val builtInRelays: List<String> by lazy { iroh.defaultRelayServers() }
     /** Closest two regions, Asia Pacific and Europe, on until chosen. */
     private val defaultRelayKeys: Set<String> by lazy {
-        builtInRelays.take(2).map { it.trim().trimEnd('/') }.toSet()
+        RelayPolicy.defaultKeys(builtInRelays)
     }
     private val servers = ServerStore(appContext)
     @Volatile
@@ -768,9 +576,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
             val relay = ticket.optString("relay")
             if (relay.isNotBlank()) {
-                val host = runCatching { java.net.URI(relay).host }.getOrNull()
-                    ?.trimEnd('.')
-                result += "Relay · ${host ?: relay}"
+                val host = ServerUrls.host(relay).ifEmpty { relay }
+                result += "Relay · $host"
             }
         }
         return result.toList()
@@ -816,20 +623,20 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun relayServerEnabled(url: String): Boolean = relayStore.isEnabled(url)
 
     /**
-     * Whether a built-in relay is selected. Until the user chooses, only the
-     * closest n0 region is on so iroh does not probe the far ones.
+     * Whether a built-in relay is selected. Until the user chooses, Asia
+     * Pacific and Europe are on so iroh starts with the nearest regions.
      */
     fun relayDefaultEnabled(url: String): Boolean {
-        val key = relayKey(url)
+        val key = RelayPolicy.key(url)
         val selected = relayStore.enabledDefaults()
         return if (selected == null) key in defaultRelayKeys else key in selected
     }
 
     fun setRelayDefaultEnabled(url: String, enabled: Boolean): Boolean {
-        val key = relayKey(url)
+        val key = RelayPolicy.key(url)
         val selected = builtInRelays
             .filter { relayDefaultEnabled(it) }
-            .map(::relayKey)
+            .map(RelayPolicy::key)
             .toMutableSet()
         if (enabled == (key in selected)) return false
         // A running relay must keep at least one server selected.
@@ -841,7 +648,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return true
     }
 
-    private fun relayKey(url: String): String = url.trim().trimEnd('/')
 
     fun setRelayServerEnabled(url: String, enabled: Boolean): Boolean {
         if (!enabled && options.relay && enabledRelayUrls().size <= 1) return false
@@ -892,11 +698,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun relayServer(): String? {
         val ticket = runCatching { iroh.ticket() }.getOrNull() ?: return null
         val relay = runCatching { JSONObject(ticket).optString("relay") }.getOrNull().orEmpty()
-        return relay.takeIf { it.isNotBlank() }
-            ?.removePrefix("https://")
-            ?.removePrefix("http://")
-            ?.trimEnd('/')
-            ?.trimEnd('.')
+        return ServerUrls.host(relay).takeIf { it.isNotBlank() }
     }
 
     // ---- STUN and NAT diagnostics ----------------------------------------------
@@ -1272,6 +1074,21 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private fun pairingOpen(): Boolean = pairingWindowUntil > System.currentTimeMillis()
 
     /**
+     * A pairing code is only useful when the other device can dial this phone:
+     * either a selected relay carries the ticket, or iroh advertises a public
+     * direct address. Creating a code without either just leaves the other side
+     * with an address that cannot be reached.
+     */
+    private fun hasUsablePairingPath(): Boolean {
+        if (options.relay && enabledRelayUrls().isNotEmpty()) return true
+        return runCatching {
+            val ticket = JSONObject(iroh.ticket() ?: return@runCatching false)
+            val addrs = ticket.optJSONArray("addrs") ?: return@runCatching false
+            (0 until addrs.length()).any { isPublicHost(hostOfLabel(addrs.optString(it))) }
+        }.getOrDefault(false)
+    }
+
+    /**
      * The full internet ticket: iroh's dial address plus this device's Mithaq
      * identity, so a code can introduce both halves in one step.
      */
@@ -1313,6 +1130,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (!options.rendezvous) throw java.io.IOException("Rendezvous is disabled in settings")
         if (!options.iroh) throw java.io.IOException("Iroh is disabled in settings")
         if (!iroh.awaitReady(25_000)) throw java.io.IOException("Internet connection is not ready")
+        if (!hasUsablePairingPath()) {
+            throw java.io.IOException(
+                "Another device cannot reach this phone yet. Turn on Relay, " +
+                    "or connect to a network with a public address.",
+            )
+        }
         val ticket = localIrohTicket() ?: throw java.io.IOException("Internet connection is not ready")
         val client = RendezvousClient(servers.selected())
         val offer = client.register(ticket)
@@ -1377,7 +1200,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun selectedServer(): String = servers.selected()
 
     fun isDefaultServer(url: String): Boolean =
-        url.trim().trimEnd('/') == RendezvousClient.DEFAULT_SERVER
+        ServerUrls.server(url) == RendezvousClient.DEFAULT_SERVER
 
     fun selectServer(url: String) {
         servers.select(url)
@@ -1705,36 +1528,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         natJob.join()
         snapshot()
     }
-
-    /** Round-trip time to the rendezvous endpoint, or null when it failed. */
-    private fun probe(url: String): Long? = runCatching {
-        val connection = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
-            connectTimeout = 4_000
-            readTimeout = 4_000
-            requestMethod = "GET"
-        }
-        try {
-            val started = System.currentTimeMillis()
-            if (connection.responseCode in 200..499) {
-                System.currentTimeMillis() - started
-            } else {
-                null
-            }
-        } finally {
-            connection.disconnect()
-        }
-    }.getOrNull()
-
-    /** Host part of a URL, without the scheme or a trailing slash. */
-    private fun shortHost(url: String): String =
-        runCatching { java.net.URI(url).host }.getOrNull() ?: url
-
-    /** Relay host without scheme or trailing slash, short enough for one line. */
-    private fun shortRelay(url: String?): String? = url
-        ?.substringAfter("://")
-        ?.substringBefore('/')
-        ?.trimEnd('.')
-        ?.takeIf { it.isNotBlank() }
 
     private fun blePermitted(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
@@ -3045,40 +2838,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val NEARBY_TTL_MS = 20_000L
         private const val PENDING_REQUEST_TTL_MS = 24L * 60 * 60 * 1000
 
-        /**
-         * Every check the connection test reports, in the order it runs them.
-         * Keeping the list separate lets the screen draw all rows before the
-         * slower checks (STUN, HTTP probe) finish.
-         *
-         * Sections follow the Wisp connection test, with plain names: Network,
-         * Pairing, Nearby, Direct connections (which absorbs Iroh), then the
-         * Mithaq-only Reachability section, and this device last. Wisp's
-         * Permissions section is absent because Android has nothing separate
-         * to report.
-         */
-        private val DIAGNOSTIC_PLAN: List<Pair<String, String>> = listOf(
-            "Network" to "Internet access",
-            "Network" to "Wi-Fi radio",
-            "Network" to "IPv6",
-            "Network" to "Bluetooth radio",
-            "Pairing" to "Pairing server",
-            "Nearby" to "Discovery listener",
-            "Nearby" to "TCP listener",
-            "Nearby" to "Nearby visibility",
-            "Direct connections" to "Wi-Fi Direct",
-            "Direct connections" to "Bluetooth",
-            "Direct connections" to "Active links",
-            "Direct connections" to "Iroh endpoint",
-            "Direct connections" to "Relay paths",
-            // Slow or network-dependent checks come last.
-            "Reachability" to "STUN",
-            "Reachability" to "Public address",
-            "Reachability" to "Network type",
-            "Reachability" to "UDP reachability",
-            "Reachability" to "Router behaviour",
-            "This device" to "Identity",
-            "This device" to "Contacts",
-        )
         // A STUN result is reused only briefly; a stale public address must
         // never be advertised as if it were current.
         private const val STUN_PUBLIC_TTL_MS = 10L * 60_000

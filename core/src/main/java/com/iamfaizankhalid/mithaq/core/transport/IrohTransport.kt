@@ -136,18 +136,7 @@ class IrohTransport(
                 mode.close()
             }
         }
-    }.getOrDefault(emptyList()).sortedBy(::defaultRelayRank)
-
-    private fun defaultRelayRank(url: String): Int {
-        val host = url.lowercase()
-        return when {
-            "aps1" in host -> 0
-            "euc1" in host || "euw1" in host -> 1
-            "use1" in host -> 2
-            "usw1" in host -> 3
-            else -> 4
-        }
-    }
+    }.getOrDefault(emptyList()).let(RelayPolicy::ordered)
 
     /** Direct addresses iroh currently advertises for this endpoint. */
     fun directAddresses(): List<String> = runCatching {

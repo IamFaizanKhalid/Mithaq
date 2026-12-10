@@ -22,7 +22,9 @@ copyleft dependency. The SDK is published as
 ```
 UDP 47820   LanDiscovery (passive listener + bounded on-demand probe)
 TCP 47821   TcpTransport (fallback to an ephemeral port)
+Wi-Fi Direct WifiP2pTransport (group owner socket, same DuplexChannel)
 BLE L2CAP   BleTransport (advertised PSM, tag + display name)
+Iroh        IrohTransport (QUIC; direct or selected relays)
             → DuplexChannel
             → Noise_IK_25519_ChaChaPoly_BLAKE2s (prologue: MTHQ|v1|suite1|initiator|responder)
             → EncryptedFrameCodec (length-prefixed encrypted records)
@@ -68,14 +70,19 @@ process-wide singleton shared by the UI and the bound service.
 - The invite code remains for peers on another network or when visibility is off.
 - Responses are authenticated by the Noise handshake, not by discovery.
 
-### Iroh and STUN network exposure
+### Iroh, relays and STUN network exposure
 
-- Iroh is bound with the minimal preset. Relays are off by default, so the
-  endpoint only uses direct paths (LAN, global IPv6 or a mapped port) until the
-  user enables a relay. Mithaq does not enable Iroh's n0 DNS/pkarr address
-  discovery: tickets are exchanged over Mithaq itself, so that discovery is
-  redundant and its background DNS traffic would leave the device without a
-  user action.
+- Iroh is bound with the minimal preset and is off by default. When it is on
+  without Relay, the endpoint only uses direct paths (LAN, global IPv6 or a
+  mapped port). Mithaq does not enable Iroh's n0 DNS/pkarr address discovery:
+  tickets are exchanged over Mithaq itself, so that discovery is redundant and
+  its background DNS traffic would leave the device without a user action.
+- Relay is off by default. When the user turns it on, only the selected relay
+  servers are inserted; unchecked servers are never probed or used. Built-in
+  n0 relays are ordered nearest to Pakistan first (Singapore, Europe, US East,
+  US West) and Asia Pacific plus Europe start selected. Iroh probes the
+  selected set and homes on the lowest-latency relay. A running relay always
+  keeps at least one server selected. Custom relays must be `https://` URLs.
 - STUN requests carry no key or contact ID. Each binding uses a random
   transaction ID from an ephemeral UDP port; the server learns only the NAT
   mapping.
@@ -84,10 +91,9 @@ process-wide singleton shared by the UI and the bound service.
 
 - Rendezvous is off by default and only shortens an introduction to a code.
   It requires Iroh and carries no traffic after pairing.
-- The sender's ticket is sealed with AES-GCM under a fixed key built into the
-  app, so the server stores a blob it cannot read by eye or in its logs. The
-  key ships with the app, so this is obfuscation, not secrecy; real
-  confidentiality needs a per-code secret or a PAKE.
+- A code is created only when the phone has a usable path for the other side:
+  a selected relay when Relay is on, or a public direct address. Otherwise
+  Mithaq explains that the other device cannot reach this phone yet.
 - A legacy client that uploads the ticket as plain text is still accepted.
 - Invite codes include the Iroh ticket when Iroh is on, giving server-free
   internet pairing.
@@ -110,8 +116,16 @@ process-wide singleton shared by the UI and the bound service.
   "Bluetooth · direct" and shows the Bluetooth address.
 - Permissions: `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT`, `BLUETOOTH_ADVERTISE`
   (Android 12+), with legacy `BLUETOOTH`/`BLUETOOTH_ADMIN` capped at API 30.
-- With both Wi-Fi and Bluetooth off there is no physical radio path; Mithaq
-  does not fall back to a cloud relay.
+- With Wi-Fi, Wi-Fi Direct and Bluetooth all off, and Iroh off too, there is
+  no radio or internet path.
+
+### Wi-Fi Direct transport
+
+- A single switch, on by default, allows Wi-Fi Direct without requiring a
+  shared access point. The group owner opens the same TCP listener; both sides
+  then run the ordinary Noise handshake and virtual streams.
+- The transport is only dialed for an explicit request, like every other path,
+  and the normal faster-path rule decides which link stays active.
 
 ### Path upgrade and selection
 
@@ -228,10 +242,11 @@ block.
 
 Working: identity and invite codes, contact exchange, on-demand LAN discovery,
 authenticated Noise sessions, reachability, app registration, availability
-broadcast, virtual streams, Bluetooth LE pairing/transport, automatic
-Bluetooth-to-Wi-Fi path upgrade, contact-request approval with proof of work
-and rate limits, and the Mithaq UI (identity, contacts, requests, discovery,
-registered apps, activity log).
+broadcast, virtual streams, Bluetooth LE pairing/transport, Wi-Fi Direct,
+Iroh internet paths with optional relays, automatic Bluetooth-to-Wi-Fi path
+upgrade, contact-request approval with proof of work and rate limits, and the
+Mithaq UI (identity, contacts, requests, discovery, registered apps, activity
+log).
 
-Not yet: Bluetooth RFCOMM, Wi-Fi Direct, routing across non-adjacent peers,
-persistent availability sync across restarts, and per-app stream quotas.
+Not yet: Bluetooth RFCOMM, routing across non-adjacent peers, persistent
+availability sync across restarts, and per-app stream quotas.

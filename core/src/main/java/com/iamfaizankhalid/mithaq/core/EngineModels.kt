@@ -1,0 +1,256 @@
+package com.iamfaizankhalid.mithaq.core
+
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import android.util.Base64
+import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.contacts.Contact
+import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
+import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
+import com.iamfaizankhalid.mithaq.core.contacts.Person
+import com.iamfaizankhalid.mithaq.core.contacts.PersonStore
+import com.iamfaizankhalid.mithaq.core.contacts.ProfileStore
+import com.iamfaizankhalid.mithaq.core.contacts.RequestNotifier
+import com.iamfaizankhalid.mithaq.core.device.DeviceKind
+import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
+import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
+import com.iamfaizankhalid.mithaq.core.identity.ContactId
+import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
+import com.iamfaizankhalid.mithaq.core.net.NatConfidence
+import com.iamfaizankhalid.mithaq.core.net.NatDiagnostics
+import com.iamfaizankhalid.mithaq.core.net.NatDiagnosticsService
+import com.iamfaizankhalid.mithaq.core.net.NatTraversal
+import com.iamfaizankhalid.mithaq.core.net.StunServer
+import com.iamfaizankhalid.mithaq.core.net.StunStore
+import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
+import com.iamfaizankhalid.mithaq.core.session.PeerConnection
+import com.iamfaizankhalid.mithaq.core.session.PeerConnectionHost
+import com.iamfaizankhalid.mithaq.core.session.Reachability
+import com.iamfaizankhalid.mithaq.core.session.StreamBuffer
+import com.iamfaizankhalid.mithaq.core.rendezvous.PairingTicket
+import com.iamfaizankhalid.mithaq.core.rendezvous.RendezvousClient
+import com.iamfaizankhalid.mithaq.core.rendezvous.RelayStore
+import com.iamfaizankhalid.mithaq.core.rendezvous.ServerStore
+import com.iamfaizankhalid.mithaq.core.transport.BleTransport
+import com.iamfaizankhalid.mithaq.core.transport.IrohTransport
+import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
+import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.NetworkInterface
+import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
+
+// Application-facing views and snapshots returned by MithaqEngine.
+
+
+/** Application-facing events from the Mithaq engine. */
+interface MithaqAppCallback {
+    fun onServiceState(state: Int)
+    fun onIncomingStream(streamId: Int, appId: String, contactId: String, streamName: String)
+    fun onStreamClosed(streamId: Int, reason: String?)
+    fun onContactChanged(contactId: String, reachability: Int)
+}
+
+data class ContactView(
+    val contactId: String,
+    val displayName: String,
+    val peerDisplayName: String,
+    val reachability: Int,
+    val remoteApps: List<String>,
+    val endpoint: String?,
+    val transport: String?,
+    val pathKind: String?,
+    val pathAddress: String?,
+    val blocked: Boolean,
+    val addedAtEpochMs: Long,
+    val lastConnectedAtEpochMs: Long,
+    val nearby: Boolean = false,
+    val approved: Boolean = true,
+    val pendingIncoming: Boolean = false,
+    val pendingOutgoing: Boolean = false,
+    /** A fresh request is being retried until it reaches the peer. */
+    val requestQueued: Boolean = false,
+    /** The peer declined our request; a fresh request is allowed. */
+    val rejected: Boolean = false,
+    /** The peer removed this device; it stays visible but is not a contact. */
+    val removedByPeer: Boolean = false,
+    val requestedAtEpochMs: Long = 0L,
+    val paths: List<PathView> = emptyList(),
+    val phoneContactId: Long = 0L,
+    val phoneContactName: String = "",
+    val avatarPath: String = "",
+    val avatarOrigin: String = "",
+    val avatarSyncedHash: String = "",
+    val avatarPhoneHash: String = "",
+    val phonePhotoSetByUs: Boolean = false,
+    val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
+    val personId: String = "",
+    val personName: String = "",
+)
+
+/**
+ * A local contact: one person, with one or more Mithaq devices underneath.
+ * Grouping is local to this device. It is derived from the phonebook link when
+ * one exists, and otherwise a device is its own contact.
+ */
+data class ContactGroupView(
+    val groupId: String,
+    val displayName: String,
+    val phoneContactId: Long,
+    val phoneContactName: String,
+    val avatarPath: String,
+    val avatarOrigin: String = "",
+    val avatarSyncedHash: String = "",
+    val avatarPhoneHash: String = "",
+    val phonePhotoSetByUs: Boolean = false,
+    val devices: List<ContactView>,
+    val reachability: Int,
+    val approved: Boolean,
+    val blocked: Boolean,
+    val pendingIncoming: Boolean,
+    val pendingOutgoing: Boolean,
+    val requestQueued: Boolean = false,
+    val rejected: Boolean = false,
+    val removedByPeer: Boolean = false,
+    val nearby: Boolean,
+    val addedAtEpochMs: Long = 0L,
+    val lastConnectedAtEpochMs: Long = 0L,
+    val commonApps: List<String> = emptyList(),
+)
+
+data class BluetoothPeerView(
+    val mac: String,
+    val displayName: String,
+    val psm: Int,
+    val tag: String,
+    val kind: DeviceKind = DeviceKind.UNKNOWN,
+    val knownContactId: String?,
+)
+
+data class AppView(
+    val appId: String,
+    val protocolVersion: Int,
+    val lastActiveEpochMs: Long,
+    val openStreams: Int,
+    val activeContacts: Int,
+    val approved: Boolean,
+    val revoked: Boolean,
+    val approvedAtEpochMs: Long,
+    val running: Boolean,
+    val streamsOpened: Int = 0,
+    val bytesSent: Long = 0L,
+    val bytesReceived: Long = 0L,
+)
+
+enum class PhotoSyncMode { OFF, PHONE_TO_MITHAQ, MITHAQ_TO_PHONE, BI_DIRECTIONAL }
+
+data class ConnectionOptions(
+    val bluetooth: Boolean = true,
+    val autoBluetooth: Boolean = false,
+    val wifi: Boolean = true,
+    val autoWifi: Boolean = false,
+    val wifiDirect: Boolean = true,
+    /** Optional short-code introduction. Off until the user asks for it. */
+    val rendezvous: Boolean = false,
+    val iroh: Boolean = false,
+    /**
+     * Public relays are off by default. With relays off Iroh only uses direct
+     * paths (LAN, global IPv6 or a mapped port), so no third party is chosen
+     * on the user's behalf.
+     */
+    val relay: Boolean = false,
+    /** STUN is off by default and never probes without explicit consent. */
+    val stun: Boolean = false,
+)
+
+/** One physical route to a contact, for the contact details list. */
+data class PathView(
+    val transport: String,
+    val address: String,
+    val active: Boolean,
+    val standby: Boolean,
+    val mac: String? = null,
+    val ip: String? = null,
+    val relay: String? = null,
+    val note: String? = null,
+)
+
+data class AppConnectionView(
+    val streamId: Int,
+    val appId: String,
+    val contactId: String,
+    val displayName: String,
+    val streamName: String,
+    val incoming: Boolean,
+    val transport: String,
+    val openForMs: Long,
+    val bytes: Long,
+    val streamOpen: Boolean = true,
+    val activeLink: Boolean = true,
+)
+
+data class AppAnalytics(
+    val streamsOpened: Int,
+    val bytesSent: Long,
+    val bytesReceived: Long,
+)
+
+data class DiagCheck(
+    val group: String,
+    val label: String,
+    val status: Int,
+    val detail: String,
+)
+
+object DiagStatus {
+    const val PASS = 0
+    const val WARN = 1
+    const val FAIL = 2
+    const val SKIP = 3
+
+    /** The check has not reported yet; the UI shows a spinner. */
+    const val RUNNING = 4
+}
+
+data class EngineSnapshot(
+    val contactId: String,
+    val displayName: String,
+    val inviteCode: String,
+    val tcpPort: Int,
+    val contacts: List<ContactView>,
+    val contactGroups: List<ContactGroupView> = emptyList(),
+    val discovered: List<DiscoveredPeer>,
+    val nearbyVisible: Boolean,
+    val registeredApps: List<String>,
+    val apps: List<AppView>,
+    val bluetoothPeers: List<BluetoothPeerView>,
+    val bluetoothEnabled: Boolean,
+    val bluetoothSupported: Boolean,
+    val bluetoothReady: Boolean,
+    val sessions: List<String>,
+    val log: List<String>,
+    val options: ConnectionOptions = ConnectionOptions(),
+    val appConnections: List<AppConnectionView> = emptyList(),
+    val photoSync: PhotoSyncMode = PhotoSyncMode.OFF,
+    val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
+    /** Last explicit NAT/STUN diagnostic snapshot, if a test was run. */
+    val nat: NatDiagnostics? = null,
+)

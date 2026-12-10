@@ -56,12 +56,7 @@ class ServerStore(context: Context) {
         return true
     }
 
-    private fun normalize(url: String): String {
-        val trimmed = url.trim().trimEnd('/')
-        if (trimmed.isEmpty()) return ""
-        if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) return ""
-        return trimmed
-    }
+    private fun normalize(url: String): String = ServerUrls.server(url)
 
     private companion object {
         const val KEY_SERVERS = "servers"

@@ -36,10 +36,11 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
 - `minSdk` 26, `compileSdk`/`targetSdk` 36.
 - `ACCESS_LOCAL_NETWORK` is intentionally **not** declared while targeting 36;
   it becomes mandatory at target 37.
-- Transports: LAN TCP/UDP first, then Bluetooth LE L2CAP when there is no
-  shared Wi-Fi. Both carry the same Noise-authenticated byte stream. A
-  Bluetooth session upgrades itself to the LAN when both devices share a
-  network; only one active path is kept.
+- Transports: LAN TCP/UDP and Wi-Fi Direct first, then Bluetooth LE L2CAP when
+  there is no shared network. All carry the same Noise-authenticated byte
+  stream. A Bluetooth session upgrades itself to the LAN when both devices
+  share a network; only one active path is kept. Iroh adds internet paths when
+  the user turns it on.
 - Discovery and opening the app never dial saved contacts. Connections start
   only on an explicit user or app request; a contact that is visible on the
   LAN is shown as "Nearby".
@@ -51,18 +52,22 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
 - Unknown requesters must solve a small SHA-256 proof of work, and requests
   are rate-limited per identity, per source host, and globally. Pending
   requests expire after 24 hours.
-- With Wi-Fi and Bluetooth both off there is no radio path; Mithaq never
-  routes through a cloud relay.
-- Iroh relays are off by default: when Iroh is on, Mithaq uses direct paths
-  (LAN, global IPv6 or a mapped port) unless the user enables a relay. Iroh's
-  own DNS/pkarr address discovery is disabled. STUN is opt-in and sends no key
-  or contact ID.
+- With Wi-Fi, Wi-Fi Direct and Bluetooth all off, and Iroh off too, there is no
+  radio or internet path. When Iroh is on, traffic uses direct paths unless the
+  user enables Relay.
+- Iroh relays are off by default. When Relay is on, Mithaq uses only the relay
+  servers the user selected. The built-in n0 list is ordered nearest to
+  Pakistan first (Singapore, Europe, US East, US West); Asia Pacific and Europe
+  start selected. Every server is individually selectable, and at least one
+  stays selected while Relay is on. Iroh homes on the lowest-latency relay it
+  can reach. Iroh's own DNS/pkarr address discovery is disabled. STUN is opt-in
+  and sends no key or contact ID. Custom relays must use `https://`.
 - Invite codes carry the Iroh ticket when Iroh is on, so a contact can be
   added across the internet without any rendezvous server.
-- Short pairing codes are optional and off by default. The rendezvous server
-  only swaps the ticket for a code and carries no messages. The ticket is
-  sealed with a fixed key built into the app: that hides it from the server's
-  logs and casual inspection, but it is obfuscation, not secrecy.
+- Short pairing codes are optional and off by default. They need Rendezvous and
+  Iroh, and Mithaq creates one only when another device has a way to reach this
+  phone (a selected relay or a public direct address). The rendezvous server
+  only swaps the ticket for a code and carries no messages.
 
 ## Documentation
 

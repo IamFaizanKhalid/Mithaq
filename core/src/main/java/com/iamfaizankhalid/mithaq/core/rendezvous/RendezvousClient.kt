@@ -21,7 +21,7 @@ import javax.crypto.spec.SecretKeySpec
  *   GET  /v1/pairs/{code}/status   -> {"status": "open"} or 404
  */
 class RendezvousClient(baseUrl: String) {
-    private val base = baseUrl.trim().trimEnd('/')
+    private val base = ServerUrls.server(baseUrl).ifEmpty { DEFAULT_SERVER }
 
     data class Offer(val code: String, val expiresAt: String)
 
