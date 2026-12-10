@@ -15,6 +15,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
@@ -46,6 +48,15 @@ class IrohTransport(
     @Volatile private var relayEnabled = false
     @Volatile private var relayUrls: List<String> = emptyList()
     @Volatile private var incomingCallback: ((IrohChannel) -> Unit)? = null
+    @Volatile private var externalAddrs: Set<String> = emptySet()
+    private val externalLock = Mutex()
+
+    /**
+     * Fires with the UDP port iroh actually bound, so a router mapping can be
+     * requested for that exact port. The port can change when the endpoint is
+     * recreated (for example when relays are enabled).
+     */
+    @Volatile var onBound: ((Int) -> Unit)? = null
 
     val isReady: Boolean get() = endpoint != null
 
@@ -81,6 +92,7 @@ class IrohTransport(
                 ready.complete(true)
                 log("iroh: endpoint ${bound.id()}")
                 acceptJob = scope.launch(Dispatchers.IO) { acceptLoop(bound, onIncoming) }
+                boundUdpPort(bound)?.let { port -> onBound?.invoke(port) }
             } catch (error: Throwable) {
                 ready.complete(false)
                 log("iroh: bind failed: ${error.message}")
@@ -123,6 +135,46 @@ class IrohTransport(
 
     fun endpointId(): String? = endpoint?.id()?.toString()
 
+    /** The UDP port iroh bound, or 0 while it is not running. */
+    fun boundUdpPort(): Int? = endpoint?.let(::boundUdpPort)
+
+    private fun boundUdpPort(bound: computer.iroh.Endpoint): Int? = runCatching {
+        bound.boundSockets().firstNotNullOfOrNull { socket ->
+            socket.substringAfterLast(':').trim().toIntOrNull()?.takeIf { it in 1..65535 }
+        }
+    }.getOrNull()
+
+    /**
+     * Publishes the router's external UDP endpoint so peers can dial it
+     * directly. Iroh merges this with the addresses it discovers itself, and
+     * the ticket only advertises what iroh reports.
+     */
+    fun setExternalAddress(host: String, port: Int) {
+        if (host.isBlank() || port !in 1..65535) return
+        val wanted = "$host:$port"
+        scope.launch(Dispatchers.IO) {
+            val bound = endpoint ?: return@launch
+            externalLock.withLock {
+                val stale = externalAddrs - wanted
+                stale.forEach { runCatching { bound.removeExternalAddr(it) } }
+                val added = runCatching { bound.addExternalAddr(wanted) }.isSuccess
+                externalAddrs = if (added) setOf(wanted) else externalAddrs - wanted
+                if (added && stale.isEmpty()) log("iroh: external address $wanted")
+            }
+        }
+    }
+
+    /** Drops a mapping this device published earlier. */
+    fun clearExternalAddress() {
+        scope.launch(Dispatchers.IO) {
+            val bound = endpoint ?: return@launch
+            externalLock.withLock {
+                externalAddrs.forEach { runCatching { bound.removeExternalAddr(it) } }
+                externalAddrs = emptySet()
+            }
+        }
+    }
+
     /**
      * Built-in n0 relays, nearest to Pakistan first: Singapore, Europe, US
      * East, US West. Iroh probes whatever set it is given; keeping the list in
@@ -162,6 +214,7 @@ class IrohTransport(
             acceptJob = null
             val old = endpoint
             endpoint = null
+            externalAddrs = emptySet()
             scope.launch(Dispatchers.IO) {
                 if (old != null) runCatching { old.close() }
                 if (callback != null) start(callback)
@@ -198,6 +251,7 @@ class IrohTransport(
         acceptJob = null
         val bound = endpoint
         endpoint = null
+        externalAddrs = emptySet()
         if (bound != null) scope.launch(Dispatchers.IO) { runCatching { bound.close() } }
     }
 

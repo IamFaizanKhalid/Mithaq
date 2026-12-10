@@ -356,6 +356,23 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         started = true
         contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         ensureRelaySelection()
+        // A mapped UDP port turns a relayed iroh session into a direct one.
+        // The mapping is requested for the exact port iroh binds, and the
+        // external address is published in the ticket so peers can dial it.
+        nat.onUdpMapping = { mapping ->
+            val host = mapping?.externalAddress
+            if (host != null && mapping.externalPort in 1..65535) {
+                iroh.setExternalAddress(host, mapping.externalPort)
+            } else {
+                iroh.clearExternalAddress()
+            }
+        }
+        iroh.onBound = { port ->
+            nat.startUdp(port)
+            nat.udpEndpoint()?.let { endpoint ->
+                iroh.setExternalAddress(endpoint.host, endpoint.port)
+            }
+        }
         syncRelays()
         connections.start()
         startTransportMonitor()
