@@ -148,6 +148,7 @@ import com.iamfaizankhalid.mithaq.core.ContactView
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.DiagCheck
 import com.iamfaizankhalid.mithaq.core.DiagStatus
+import com.iamfaizankhalid.mithaq.core.HotspotShare
 import com.iamfaizankhalid.mithaq.core.PathView
 import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
@@ -676,6 +677,9 @@ internal fun QrShareScreen(
     var pairing by remember { mutableStateOf(engine.currentPairingCode()) }
     var pairingError by remember { mutableStateOf<String?>(null) }
     var creating by remember { mutableStateOf(false) }
+    var hotspot by remember { mutableStateOf(engine.currentHotspotShare()) }
+    var hotspotBusy by remember { mutableStateOf(false) }
+    var hotspotError by remember { mutableStateOf<String?>(null) }
     val canPair = state.options.rendezvous && state.options.iroh
     val invite = engine.inviteCode()
 
@@ -702,6 +706,20 @@ internal fun QrShareScreen(
                     }
                 }
             creating = false
+        }
+    }
+
+    fun startSharing() {
+        if (hotspotBusy) return
+        hotspotBusy = true
+        hotspotError = null
+        scope.launch {
+            engine.startHotspot()
+                .onSuccess { hotspot = it }
+                .onFailure {
+                    hotspotError = it.message ?: "Could not start the hotspot"
+                }
+            hotspotBusy = false
         }
     }
 
@@ -893,6 +911,97 @@ internal fun QrShareScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text("Copy invite code")
+                        }
+                    }
+                }
+            }
+            item {
+                SectionLabel("No shared Wi-Fi?")
+                SettingsCard {
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        val share = hotspot
+                        when {
+                            !engine.hotspotSupported() -> Text(
+                                "This phone cannot share a hotspot. Use Bluetooth or a shared network instead.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            share == null -> {
+                                Text(
+                                    "Start a hotspot on this phone. The other device scans the code, " +
+                                        "joins automatically and sends a request. No internet is used.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                Button(onClick = ::startSharing, enabled = !hotspotBusy) {
+                                    Text(if (hotspotBusy) "Starting…" else "Share a hotspot")
+                                }
+                                hotspotError?.let { message ->
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                            else -> {
+                                Text(
+                                    "Hotspot",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    share.ssid,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                                share.password?.let { password ->
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        "Password $password",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                Spacer(Modifier.height(14.dp))
+                                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    QrCodeImage(share.code)
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    "Scan this on the other device. It joins the hotspot and adds this device.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    textAlign = TextAlign.Center,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    OutlinedButton(onClick = {
+                                        copy(share.code, "Hotspot code copied")
+                                    }) {
+                                        Icon(
+                                            painterResource(R.drawable.ic_copy),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Copy code")
+                                    }
+                                    TextButton(onClick = {
+                                        engine.stopHotspot()
+                                        hotspot = null
+                                    }) {
+                                        Text("Stop sharing")
+                                    }
+                                }
+                            }
                         }
                     }
                 }

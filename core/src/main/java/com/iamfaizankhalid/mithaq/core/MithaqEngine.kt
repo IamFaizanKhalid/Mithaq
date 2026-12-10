@@ -20,6 +20,9 @@ import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
+import com.iamfaizankhalid.mithaq.core.net.HotspotCode
+import com.iamfaizankhalid.mithaq.core.net.HotspotInvite
+import com.iamfaizankhalid.mithaq.core.net.LocalHotspot
 import com.iamfaizankhalid.mithaq.core.net.NatConfidence
 import com.iamfaizankhalid.mithaq.core.net.NatDiagnostics
 import com.iamfaizankhalid.mithaq.core.net.NatDiagnosticsService
@@ -113,6 +116,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         ::log,
     )
     private val nat = NatTraversal(appContext, ::log)
+    private val hotspot = LocalHotspot(appContext, ::log)
+    @Volatile
+    private var hotspotSharing = false
     private val stunStore = StunStore(appContext)
     private val natDiagnostics = NatDiagnosticsService()
     private val natRun = AtomicInteger(0)
@@ -393,6 +399,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         stopTransportMonitor()
         cancelNatAuto()
         discardNatResult()
+        hotspot.stop()
+        hotspotSharing = false
         nat.stop()
         connections.stop()
         started = false
@@ -1086,7 +1094,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * turned on nearby visibility, or they just created a pairing code and the
      * other side is expected to arrive over the internet.
      */
-    private fun isVisible(): Boolean = discoverable || pairingOpen()
+    private fun isVisible(): Boolean = discoverable || pairingOpen() || hotspotSharing
 
     private fun pairingOpen(): Boolean = pairingWindowUntil > System.currentTimeMillis()
 
@@ -1209,6 +1217,110 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }.onFailure { log("pairing: connect failed: ${it.message}") }
         contact
     }.onFailure { log("pairing: ${it.message}") }
+
+    // ---- Local hotspot ---------------------------------------------------------
+
+    fun hotspotSupported(): Boolean = hotspot.supported()
+
+    fun isSharingHotspot(): Boolean = hotspotSharing
+
+    /** Starts a local-only hotspot and returns the code another phone can scan. */
+    suspend fun startHotspot(): Result<HotspotShare> = runCatching {
+        if (!hotspot.supported()) throw IOException("This phone cannot share a hotspot")
+        val stationAddresses = hotspot.stationAddresses()
+        val credentials = hotspot.start()
+        val host = hotspot.hostAddress(stationAddresses).orEmpty()
+        hotspotSharing = true
+        val code = HotspotCode.encode(
+            HotspotInvite(
+                ssid = credentials.ssid,
+                password = credentials.password,
+                host = host,
+                port = transport.port,
+                contactId = identity.contactId,
+                publicKey = identity.publicKey,
+                displayName = displayName(),
+                deviceKind = localDeviceKind.id,
+            ),
+        )
+        log(
+            "hotspot: sharing ${credentials.ssid}" +
+                (if (host.isNotBlank()) " at $host:${transport.port}" else ""),
+        )
+        HotspotShare(credentials.ssid, credentials.password, code)
+    }.onFailure { log("hotspot: could not start: ${it.message}") }
+
+    fun stopHotspot() {
+        hotspot.stop()
+        hotspotSharing = false
+        log("hotspot: stopped sharing")
+        refresh()
+    }
+
+    /** Rebuilds the share card when the screen is reopened mid-share. */
+    fun currentHotspotShare(): HotspotShare? {
+        if (!hotspotSharing) return null
+        val credentials = hotspot.current ?: return null
+        val code = HotspotCode.encode(
+            HotspotInvite(
+                ssid = credentials.ssid,
+                password = credentials.password,
+                host = hotspot.hostAddress().orEmpty(),
+                port = transport.port,
+                contactId = identity.contactId,
+                publicKey = identity.publicKey,
+                displayName = displayName(),
+                deviceKind = localDeviceKind.id,
+            ),
+        )
+        return HotspotShare(credentials.ssid, credentials.password, code)
+    }
+
+    /**
+     * Joins the hotspot behind a scanned code, pins the host identity and
+     * sends the usual contact request. The process stays on the hotspot network
+     * long enough for the TCP dial to open.
+     */
+    suspend fun joinHotspot(code: String): Result<Contact> = runCatching {
+        val invite = HotspotCode.parse(code)
+            ?: throw IOException("That is not a Mithaq hotspot code")
+        if (invite.contactId == identity.contactId) {
+            throw IOException("That is this device's own code")
+        }
+        if (ContactId.fromPublicKey(invite.publicKey) != invite.contactId) {
+            throw IOException("That code belongs to an incompatible device")
+        }
+        if (!hotspot.join(invite.ssid, invite.password)) {
+            throw IOException("Could not join that hotspot")
+        }
+        val result = contacts.add(
+            invite.contactId,
+            invite.displayName,
+            invite.publicKey,
+            null,
+            approved = false,
+            pendingOutgoing = true,
+            deviceKind = invite.deviceKind,
+        )
+        val contact = when (result) {
+            is AddContactResult.Added -> result.contact
+            is AddContactResult.AlreadyExists -> result.contact
+            is AddContactResult.Invalid -> throw IOException(result.reason)
+        }
+        if (invite.host.isNotBlank() && invite.port in 1..65535) {
+            contacts.updateEndpoint(contact.contactId, Endpoint(invite.host, invite.port))
+        }
+        log("hotspot: joined ${invite.ssid}, asking ${contact.displayName}")
+        runCatching {
+            connections.ensureConnection(
+                contact.contactId,
+                allowUnapproved = true,
+                force = true,
+                announce = true,
+            )
+        }.onFailure { log("hotspot: connect failed: ${it.message}") }
+        contact
+    }.onFailure { log("hotspot: ${it.message}") }
 
     // ---- Rendezvous servers ----------------------------------------------------
 

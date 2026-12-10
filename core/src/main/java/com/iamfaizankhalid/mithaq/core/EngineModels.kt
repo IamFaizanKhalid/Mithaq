@@ -162,6 +162,13 @@ data class AppView(
 
 enum class PhotoSyncMode { OFF, PHONE_TO_MITHAQ, MITHAQ_TO_PHONE, BI_DIRECTIONAL }
 
+/** A locally shared hotspot and the QR payload that pairs with it. */
+data class HotspotShare(
+    val ssid: String,
+    val password: String?,
+    val code: String,
+)
+
 data class ConnectionOptions(
     val bluetooth: Boolean = true,
     val autoBluetooth: Boolean = false,

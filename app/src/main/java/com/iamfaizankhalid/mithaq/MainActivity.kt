@@ -568,6 +568,17 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     }
 
     fun applyCode(text: String) {
+        if (com.iamfaizankhalid.mithaq.core.net.HotspotCode.isHotspotCode(text)) {
+            scope.launch {
+                notify("Joining the hotspot…")
+                engine.joinHotspot(text)
+                    .onSuccess { contact ->
+                        notify("Joined and added ${contact.displayName}, asking them to allow the connection…")
+                    }
+                    .onFailure { notify(it.message ?: "Could not use that hotspot code") }
+            }
+            return
+        }
         when (val result = engine.addContact(text.trim())) {
             is AddContactResult.Added -> {
                 engine.requestConnection(result.contact.contactId)
