@@ -59,6 +59,11 @@ class LanDiscovery(
     @Volatile
     private var joinedGroups: List<Pair<InetAddress, NetworkInterface>> = emptyList()
 
+    @Volatile
+    private var mdnsSocket: MulticastSocket? = null
+
+    private var mdnsGroups: List<Pair<InetAddress, NetworkInterface>> = emptyList()
+
     private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
 
     @Volatile
@@ -121,6 +126,7 @@ class LanDiscovery(
             isDaemon = true
             start()
         }
+        startMdns()
         log("discovery: listening on UDP $DISCOVERY_PORT")
     }
 
@@ -132,6 +138,14 @@ class LanDiscovery(
             }
         }
         joinedGroups = emptyList()
+        mdnsGroups.forEach { (group, network) ->
+            runCatching {
+                mdnsSocket?.leaveGroup(InetSocketAddress(group, Mdns.PORT), network)
+            }
+        }
+        mdnsGroups = emptyList()
+        runCatching { mdnsSocket?.close() }
+        mdnsSocket = null
         runCatching { multicastLock?.release() }
         multicastLock = null
         runCatching { socket?.close() }
@@ -155,6 +169,12 @@ class LanDiscovery(
                 if (now >= nextProbe) {
                     runCatching {
                         datagram.send(DatagramPacket(packet, packet.size, address, DISCOVERY_PORT))
+                    }
+                    mdnsSocket?.let { mdns ->
+                        val query = Mdns.query()
+                        runCatching {
+                            mdns.send(DatagramPacket(query, query.size, address, Mdns.PORT))
+                        }
                     }
                     nextProbe = now + PROBE_INTERVAL_MS
                 }
@@ -184,6 +204,7 @@ class LanDiscovery(
     fun announce() {
         val datagram = socket ?: return
         sendProbe(datagram, probePacket(), emptyList())
+        sendMdnsQuery()
     }
 
     /**
@@ -207,6 +228,7 @@ class LanDiscovery(
                     targetContactId?.let { returnEndpoint(it) }?.let(::add)
                 }
                 sendProbe(datagram, packet, known)
+                sendMdnsQuery()
                 nextProbe = now + PROBE_INTERVAL_MS
             }
             delay(50)
@@ -340,30 +362,186 @@ class LanDiscovery(
                 ?: packet.address
             rememberReturn(contactId, mappedHost, mappedPort)
         }
-        val peer = DiscoveredPeer(
-            contactId = contactId,
-            displayName = json.optString("name", contactId),
-            endpoint = Endpoint(host, port),
-            lastSeenEpochMs = System.currentTimeMillis(),
-            publicKeyBase64 = key,
-            deviceKind = json.optString("kind"),
+        recordPeer(
+            DiscoveredPeer(
+                contactId = contactId,
+                displayName = json.optString("name", contactId),
+                endpoint = Endpoint(host, port),
+                lastSeenEpochMs = System.currentTimeMillis(),
+                publicKeyBase64 = key,
+                deviceKind = json.optString("kind"),
+            ),
         )
+    }
+
+    private fun recordPeer(peer: DiscoveredPeer) {
         val isNew = synchronized(discovered) {
-            val previous = discovered.put(contactId, peer)
+            val previous = discovered.put(peer.contactId, peer)
             previous == null || previous.endpoint != peer.endpoint
         }
-        if (contacts.get(contactId) != null) {
-            contacts.updateEndpoint(contactId, peer.endpoint)
-            contacts.setDeviceKind(contactId, peer.deviceKind)
+        if (contacts.get(peer.contactId) != null) {
+            contacts.updateEndpoint(peer.contactId, peer.endpoint)
+            contacts.setDeviceKind(peer.contactId, peer.deviceKind)
         }
         if (isNew) {
-            if (contacts.get(contactId) != null) {
+            if (contacts.get(peer.contactId) != null) {
                 log("discovery: found ${peer.displayName} at ${peer.endpoint.label()}")
             } else {
                 log("discovery: nearby ${peer.displayName} (${peer.contactId})")
             }
             onDiscovered()
         }
+    }
+
+    /**
+     * mDNS is a second discovery channel for access points that drop broadcast
+     * but pass multicast. It uses the same identity card as the UDP probe, so a
+     * peer found either way is authenticated identically by the handshake.
+     */
+    private fun startMdns() {
+        val datagram = runCatching {
+            MulticastSocket(null).apply {
+                reuseAddress = true
+                bind(InetSocketAddress(Mdns.PORT))
+                timeToLive = 255
+            }
+        }.getOrNull()
+        if (datagram == null) {
+            log("discovery: mDNS unavailable")
+            return
+        }
+        mdnsSocket = datagram
+        val v4 = runCatching { InetAddress.getByName(Mdns.GROUP_V4) }.getOrNull()
+        val v6 = runCatching { InetAddress.getByName(Mdns.GROUP_V6) }.getOrNull()
+        val joined = mutableListOf<Pair<InetAddress, NetworkInterface>>()
+        runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().forEach { network ->
+                if (!network.isUp || network.isLoopback || !network.supportsMulticast()) {
+                    return@forEach
+                }
+                v4?.let { group ->
+                    runCatching {
+                        datagram.joinGroup(InetSocketAddress(group, Mdns.PORT), network)
+                        joined += group to network
+                    }
+                }
+                if (v6 != null && network.inetAddresses.toList().any { it is Inet6Address }) {
+                    runCatching {
+                        datagram.joinGroup(InetSocketAddress(v6, Mdns.PORT), network)
+                        joined += v6 to network
+                    }
+                }
+            }
+        }
+        mdnsGroups = joined
+        Thread({ mdnsLoop(datagram) }, "mithaq-mdns").apply {
+            isDaemon = true
+            start()
+        }
+        if (joined.isNotEmpty()) log("discovery: mDNS on ${joined.size} interface(s)")
+    }
+
+    private fun sendMdnsQuery() {
+        val datagram = mdnsSocket ?: return
+        val packet = Mdns.query()
+        val destinations = LinkedHashMap<String, InetAddress>()
+        runCatching { InetAddress.getByName(Mdns.GROUP_V4) }
+            .getOrNull()
+            ?.let { destinations[it.hostAddress ?: ""] = it }
+        ipv6MdnsAddresses().forEach { destinations[it.hostAddress ?: ""] = it }
+        destinations.values.forEach { address ->
+            runCatching {
+                datagram.send(DatagramPacket(packet, packet.size, address, Mdns.PORT))
+            }
+        }
+    }
+
+    private fun mdnsLoop(datagram: MulticastSocket) {
+        val buffer = ByteArray(4096)
+        while (running && !datagram.isClosed) {
+            val packet = DatagramPacket(buffer, buffer.size)
+            val received = runCatching { datagram.receive(packet); true }.getOrDefault(false)
+            if (!received) continue
+            if (isMdnsQuery(packet)) {
+                sendMdnsAnswer(datagram)
+                continue
+            }
+            val peer = Mdns.parse(packet.data, packet.length) ?: continue
+            if (peer.contactId == identity.contactId) continue
+            if (!ContactId.isWellFormed(peer.contactId)) continue
+            val key = runCatching { Base64.decode(peer.publicKeyBase64, Base64.NO_WRAP) }
+                .getOrNull() ?: continue
+            if (key.size != 32 || ContactId.fromPublicKey(key) != peer.contactId) continue
+            val host = packet.address.hostAddress ?: continue
+            if (host == "0.0.0.0" || host == "::" || host == "::1" ||
+                host.startsWith("127.") || host.startsWith("0:")
+            ) continue
+            // A response heard over multicast can only reach this device, so
+            // the source address is the usable return path.
+            recordPeer(
+                DiscoveredPeer(
+                    contactId = peer.contactId,
+                    displayName = peer.displayName,
+                    endpoint = Endpoint(host, peer.port),
+                    lastSeenEpochMs = System.currentTimeMillis(),
+                    publicKeyBase64 = peer.publicKeyBase64,
+                    deviceKind = peer.deviceKind,
+                ),
+            )
+        }
+    }
+
+    private fun isMdnsQuery(packet: DatagramPacket): Boolean {
+        if (packet.length < 12) return false
+        val data = packet.data
+        val flags = ((data[2].toInt() and 0xff) shl 8) or (data[3].toInt() and 0xff)
+        if (flags and 0x8000 != 0) return false
+        val text = String(data, 12, packet.length - 12, Charsets.ISO_8859_1)
+        return text.contains("_mithaq") && text.contains("_tcp")
+    }
+
+    private fun sendMdnsAnswer(datagram: MulticastSocket) {
+        // A hidden device still answers the identity-aware UDP probe for
+        // known contacts; mDNS cannot carry the querier's identity, so it is
+        // only answered while nearby visibility is on.
+        if (!discoverable()) return
+        val txt = mapOf(
+            "id" to identity.contactId,
+            "name" to localDisplayName(),
+            "port" to tcpPort().toString(),
+            "kind" to localDeviceKind(),
+            "pk" to identity.identityKeyBase64(),
+        )
+        val payload = Mdns.answer(mdnsInstance(), txt)
+        val destinations = LinkedHashMap<String, InetAddress>()
+        runCatching { InetAddress.getByName(Mdns.GROUP_V4) }
+            .getOrNull()
+            ?.let { destinations[it.hostAddress ?: ""] = it }
+        destinations.values.forEach { address ->
+            runCatching {
+                datagram.send(DatagramPacket(payload, payload.size, address, Mdns.PORT))
+            }
+        }
+    }
+
+    private fun mdnsInstance(): String =
+        "Mithaq-${identity.contactId.take(8)}.${Mdns.SERVICE}"
+
+    private fun ipv6MdnsAddresses(): List<InetAddress> {
+        val group = runCatching { InetAddress.getByName(Mdns.GROUP_V6) }.getOrNull()
+            as? Inet6Address ?: return emptyList()
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback && it.supportsMulticast() }
+                .filter { network ->
+                    network.inetAddresses.toList().any { it is Inet6Address }
+                }
+                .mapNotNull { network ->
+                    runCatching {
+                        Inet6Address.getByAddress(null, group.address, network)
+                    }.getOrNull()
+                }
+        }.getOrDefault(emptyList())
     }
 
     private fun broadcastAddresses(): List<InetAddress> {

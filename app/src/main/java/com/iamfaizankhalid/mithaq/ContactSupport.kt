@@ -629,6 +629,13 @@ internal fun NearbySection(
                 }
             }
         }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Some Wi-Fi networks block direct device-to-device traffic. If the other " +
+                "device never appears, open Share on it and use its hotspot instead.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Spacer(Modifier.height(12.dp))
         OutlinedButton(
             onClick = onScanQr,
