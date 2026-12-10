@@ -95,6 +95,9 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     @Volatile private var nextAdvertiseAttemptAt = 0L
     private var advertiseFailures = 0
 
+    /** Coded-PHY scanning falls back per chip when extended scan is rejected. */
+    @Volatile private var longRangeScanRejected = false
+
     fun supported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
     fun enabled(): Boolean = supported() &&
@@ -164,14 +167,31 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         }
     }
 
+    /**
+     * Listing on coded PHY makes far-away devices visible; the standard 1M
+     * setting stays as a fallback for chips that reject extended scanning.
+     */
+    private fun scanSettings(): ScanSettings {
+        if (!longRangeScanRejected) {
+            runCatching {
+                return ScanSettings.Builder()
+                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .setLegacy(false)
+                    .setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+                    .build()
+            }
+        }
+        return ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+            .build()
+    }
+
     fun startScanning() {
         if (scanning || !enabled() || !canScan()) return
         val leScanner = runCatching { adapter?.bluetoothLeScanner }.getOrNull() ?: return
         scanner = leScanner
         scanning = true
-        val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
-            .build()
+        val settings = scanSettings()
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val data = result.scanRecord?.getManufacturerSpecificData(MANUFACTURER_ID)
@@ -210,6 +230,12 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             override fun onScanFailed(errorCode: Int) {
                 log("bluetooth: scan failed ($errorCode)")
                 scanning = false
+                // Some chips reject extended/coded scanning; retry with the
+                // ordinary 1M settings on the next burst.
+                if (!longRangeScanRejected) {
+                    longRangeScanRejected = true
+                    log("bluetooth: long-range scanning unavailable, using standard scan")
+                }
             }
         }
         scanCallback = callback
@@ -221,6 +247,7 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             .onFailure {
                 log("bluetooth: scan unavailable (${it.message})")
                 scanning = false
+                longRangeScanRejected = true
             }
     }
 
@@ -349,11 +376,12 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             if (now < nextAdvertiseAttemptAt) return
             val leAdvertiser = runCatching { adapter?.bluetoothLeAdvertiser }.getOrNull() ?: return
             advertiser = leAdvertiser
-            val settings = AdvertiseSettings.Builder()
+            val builder = AdvertiseSettings.Builder()
                 .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                 .setConnectable(true)
                 .setTimeout(0)
-                .build()
+            val settings = builder.build()
             val data = AdvertiseData.Builder()
                 .setIncludeDeviceName(false)
                 .addManufacturerData(MANUFACTURER_ID, advertisementData(psm))
@@ -377,8 +405,8 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
                     advertising = false
                     advertiseCallback = null
                     advertiseFailures++
-                    nextAdvertiseAttemptAt = System.currentTimeMillis() + ADVERTISE_RETRY_MS
                     runCatching { leAdvertiser.stopAdvertising(callback) }
+                    nextAdvertiseAttemptAt = System.currentTimeMillis() + ADVERTISE_RETRY_MS
                     if (advertiseFailures == 1 || advertiseFailures % 6 == 0) {
                         log("bluetooth: advertise failed ($errorCode)")
                     }
