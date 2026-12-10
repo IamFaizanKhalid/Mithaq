@@ -7,7 +7,9 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.net.MacAddress
 import android.net.NetworkInfo
+import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pDeviceList
@@ -353,10 +355,7 @@ class WifiP2pTransport(
                 groupPeer = null
                 groupPeerMac = null
             }
-            val config = WifiP2pConfig().apply {
-                this.deviceAddress = deviceAddress
-                groupOwnerIntent = if (preferGroupOwner) 15 else 0
-            }
+            val config = groupConfig(deviceAddress, preferGroupOwner)
             val waiter = CompletableDeferred<WifiP2pInfo?>()
             pendingGroup = waiter
             groupPeer = contactId
@@ -396,6 +395,42 @@ class WifiP2pTransport(
                 groupPeerMac = deviceAddress
             }
             info
+        }
+    }
+
+    /**
+     * Prefers a 5 GHz (or 6 GHz when the phone reports it) group so the data
+     * path avoids the crowded 2.4 GHz band. Anything older, or a phone without
+     * that band, keeps the framework's automatic choice.
+     */
+    private fun groupConfig(deviceAddress: String, preferGroupOwner: Boolean): WifiP2pConfig {
+        val intent = if (preferGroupOwner) 15 else 0
+        val wifi = context.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && wifi != null) {
+            val band = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
+                    runCatching { wifi.is6GHzBandSupported }.getOrDefault(false) ->
+                    WifiP2pConfig.GROUP_OWNER_BAND_6GHZ
+                runCatching { wifi.is5GHzBandSupported }.getOrDefault(false) ->
+                    WifiP2pConfig.GROUP_OWNER_BAND_5GHZ
+                else -> WifiP2pConfig.GROUP_OWNER_BAND_AUTO
+            }
+            if (band != WifiP2pConfig.GROUP_OWNER_BAND_AUTO) {
+                runCatching {
+                    val config = WifiP2pConfig.Builder()
+                        .setDeviceAddress(MacAddress.fromString(deviceAddress))
+                        .setGroupOperatingBand(band)
+                        .build()
+                    config.groupOwnerIntent = intent
+                    return config
+                }.onFailure {
+                    log("wifi direct: band preference ignored (${it.message})")
+                }
+            }
+        }
+        return WifiP2pConfig().apply {
+            this.deviceAddress = deviceAddress
+            groupOwnerIntent = intent
         }
     }
 

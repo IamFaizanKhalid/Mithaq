@@ -428,34 +428,86 @@ class LanDiscovery(
             return
         }
         mdnsSocket = datagram
+        mdnsGroups = joinMdnsInterfaces(datagram, emptyList())
+        Thread({ mdnsLoop(datagram) }, "mithaq-mdns").apply {
+            isDaemon = true
+            start()
+        }
+        if (mdnsGroups.isNotEmpty()) {
+            log("discovery: mDNS on ${mdnsGroups.size} interface(s)")
+        }
+    }
+
+    /**
+     * Joins mDNS on every multicast-capable interface. Called again when a new
+     * interface appears (a Wi-Fi Direct group, for example), so discovery works
+     * inside a group formed after startup.
+     */
+    private fun joinMdnsInterfaces(
+        datagram: MulticastSocket,
+        existing: List<Pair<InetAddress, NetworkInterface>>,
+    ): List<Pair<InetAddress, NetworkInterface>> {
         val v4 = runCatching { InetAddress.getByName(Mdns.GROUP_V4) }.getOrNull()
         val v6 = runCatching { InetAddress.getByName(Mdns.GROUP_V6) }.getOrNull()
-        val joined = mutableListOf<Pair<InetAddress, NetworkInterface>>()
+        val joined = existing.toMutableList()
+        fun joinedOn(group: InetAddress, network: NetworkInterface) =
+            joined.any { it.first == group && it.second.name == network.name }
         runCatching {
             NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().forEach { network ->
                 if (!network.isUp || network.isLoopback || !network.supportsMulticast()) {
                     return@forEach
                 }
                 v4?.let { group ->
-                    runCatching {
-                        datagram.joinGroup(InetSocketAddress(group, Mdns.PORT), network)
-                        joined += group to network
+                    if (!joinedOn(group, network)) {
+                        runCatching {
+                            datagram.joinGroup(InetSocketAddress(group, Mdns.PORT), network)
+                            joined += group to network
+                        }
                     }
                 }
                 if (v6 != null && network.inetAddresses.toList().any { it is Inet6Address }) {
-                    runCatching {
-                        datagram.joinGroup(InetSocketAddress(v6, Mdns.PORT), network)
-                        joined += v6 to network
+                    if (!joinedOn(v6, network)) {
+                        runCatching {
+                            datagram.joinGroup(InetSocketAddress(v6, Mdns.PORT), network)
+                            joined += v6 to network
+                        }
                     }
                 }
             }
         }
-        mdnsGroups = joined
-        Thread({ mdnsLoop(datagram) }, "mithaq-mdns").apply {
-            isDaemon = true
-            start()
+        return joined
+    }
+
+    /** Re-joins multicast on interfaces that appeared after startup. */
+    fun refreshInterfaces() {
+        if (!running) return
+        mdnsSocket?.let { mdnsGroups = joinMdnsInterfaces(it, mdnsGroups) }
+        socket?.let { probe -> joinedGroups = joinIpv6ProbeGroup(probe, joinedGroups) }
+        announce()
+    }
+
+    private fun joinIpv6ProbeGroup(
+        socket: MulticastSocket,
+        existing: List<Pair<InetAddress, NetworkInterface>>,
+    ): List<Pair<InetAddress, NetworkInterface>> {
+        val group = runCatching { InetAddress.getByName(IPV6_GROUP) }.getOrNull() ?: return existing
+        val joined = existing.toMutableList()
+        runCatching {
+            NetworkInterface.getNetworkInterfaces().toList().forEach { network ->
+                if (!network.isUp || network.isLoopback || !network.supportsMulticast()) {
+                    return@forEach
+                }
+                if (network.inetAddresses.toList().none { it is Inet6Address }) return@forEach
+                if (joined.any { it.first == group && it.second.name == network.name }) {
+                    return@forEach
+                }
+                runCatching {
+                    socket.joinGroup(InetSocketAddress(group, DISCOVERY_PORT), network)
+                    joined += group to network
+                }
+            }
         }
-        if (joined.isNotEmpty()) log("discovery: mDNS on ${joined.size} interface(s)")
+        return joined
     }
 
     private fun sendMdnsQuery() {
@@ -599,23 +651,9 @@ class LanDiscovery(
 
     /** Joins the probe group so answers and probes over IPv6 are received. */
     private fun joinIpv6Multicast(socket: MulticastSocket) {
-        val group = runCatching { InetAddress.getByName(IPV6_GROUP) }.getOrNull() ?: return
-        val joined = mutableListOf<Pair<InetAddress, NetworkInterface>>()
-        runCatching {
-            NetworkInterface.getNetworkInterfaces().toList().forEach { network ->
-                if (!network.isUp || network.isLoopback || !network.supportsMulticast()) {
-                    return@forEach
-                }
-                if (network.inetAddresses.toList().none { it is Inet6Address }) return@forEach
-                runCatching {
-                    socket.joinGroup(InetSocketAddress(group, DISCOVERY_PORT), network)
-                    joined += group to network
-                }
-            }
-        }
-        joinedGroups = joined
-        if (joined.isNotEmpty()) {
-            log("discovery: IPv6 multicast on ${joined.size} interface(s)")
+        joinedGroups = joinIpv6ProbeGroup(socket, joinedGroups)
+        if (joinedGroups.isNotEmpty()) {
+            log("discovery: IPv6 multicast on ${joinedGroups.size} interface(s)")
         }
     }
 

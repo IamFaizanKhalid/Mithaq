@@ -760,6 +760,9 @@ class ConnectionManager(
             timeoutMs = P2P_GROUP_WAIT_MS,
         ) ?: throw IOException("Wi-Fi Direct group did not form")
         if (!info.groupFormed) throw IOException("Wi-Fi Direct group did not form")
+        // The group interface appears only now. Joining multicast on it lets
+        // the two sides find each other when the chip drops group broadcast.
+        discovery.refreshInterfaces()
         if (info.isGroupOwner) {
             val deadline = System.currentTimeMillis() + P2P_INBOUND_WAIT_MS
             var nextProbeAt = System.currentTimeMillis() + 2_000
