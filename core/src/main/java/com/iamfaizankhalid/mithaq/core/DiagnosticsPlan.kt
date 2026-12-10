@@ -18,6 +18,7 @@ internal val DIAGNOSTIC_PLAN: List<Pair<String, String>> = listOf(
     "Network" to "Internet access",
     "Network" to "Wi-Fi radio",
     "Network" to "IPv6",
+    "Network" to "IPv6 inbound",
     "Network" to "Bluetooth radio",
     "Pairing" to "Pairing server",
     "Nearby" to "Discovery listener",

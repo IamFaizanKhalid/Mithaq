@@ -119,6 +119,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         ::log,
     )
     private val nat = NatTraversal(appContext, ::log)
+    private val pathHealth = com.iamfaizankhalid.mithaq.core.net.PathHealth()
     private val hotspot = LocalHotspot(appContext, ::log)
     @Volatile
     private var hotspotSharing = false
@@ -183,6 +184,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             appContext.getSystemService(android.bluetooth.BluetoothManager::class.java)
                 ?.adapter?.isEnabled == true
         },
+        pathHealth = pathHealth,
     )
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
@@ -1419,6 +1421,31 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             "IPv6",
             if (globalIpv6 != null) DiagStatus.PASS else DiagStatus.SKIP,
             globalIpv6 ?: "Not available — IPv4 only",
+        )
+        val ipv6State = globalIpv6?.let(pathHealth::state)
+            ?: com.iamfaizankhalid.mithaq.core.net.PathHealth.State.UNKNOWN
+        val ipv6Inbound = globalIpv6 != null && pathHealth.inboundVerified(globalIpv6)
+        add(
+            "Network",
+            "IPv6 inbound",
+            when {
+                globalIpv6 == null -> DiagStatus.SKIP
+                ipv6Inbound -> DiagStatus.PASS
+                ipv6State == com.iamfaizankhalid.mithaq.core.net.PathHealth.State.BLOCKED ->
+                    DiagStatus.WARN
+                ipv6State == com.iamfaizankhalid.mithaq.core.net.PathHealth.State.VERIFIED ->
+                    DiagStatus.WARN
+                else -> DiagStatus.SKIP
+            },
+            when {
+                globalIpv6 == null -> "Not available"
+                ipv6Inbound -> "Verified — a peer reached this address"
+                ipv6State == com.iamfaizankhalid.mithaq.core.net.PathHealth.State.BLOCKED ->
+                    "Repeated failures — may be filtered by the carrier"
+                ipv6State == com.iamfaizankhalid.mithaq.core.net.PathHealth.State.VERIFIED ->
+                    "A peer answered, inbound not yet seen"
+                else -> "Not verified yet — a real peer connection is needed"
+            },
         )
         // The test is itself an explicit user action, so an enabled STUN is
         // measured here. It runs in its own coroutine: the network and

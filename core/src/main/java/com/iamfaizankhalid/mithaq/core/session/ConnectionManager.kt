@@ -10,6 +10,7 @@ import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.net.PathHealth
 import com.iamfaizankhalid.mithaq.core.net.isGlobalIpv6Host
 import com.iamfaizankhalid.mithaq.core.noise.Noise
 import com.iamfaizankhalid.mithaq.core.noise.HandshakeRejected
@@ -84,6 +85,7 @@ class ConnectionManager(
     private val hasActiveStreams: (String) -> Boolean = { false },
     private val options: () -> ConnectionOptions = { ConnectionOptions() },
     private val bluetoothEnabled: () -> Boolean = { true },
+    private val pathHealth: PathHealth = PathHealth(),
 ) : PeerConnectionHost {
 
     private val sessions = ConcurrentHashMap<String, PeerConnection>()
@@ -495,11 +497,13 @@ class ConnectionManager(
             runCatching { discovery.probe(3_000, contact.contactId) }
                 .getOrDefault(emptyList())
                 .forEach { endpoints[it.endpoint.label()] = it.endpoint }
-            // A public IPv6 path needs no NAT, so try it before IPv4. The sort
-            // is stable, so the usual order stays for everything else.
-            val candidates = endpoints.values.sortedBy {
-                if (isGlobalIpv6Host(it.host)) 0 else 1
-            }
+            // A public IPv6 path needs no NAT, so try it before IPv4. Verified
+            // addresses come first, and ones that keep failing go last, so a
+            // carrier that blocks inbound IPv6 stops delaying every connect.
+            val candidates = endpoints.values.sortedWith(
+                compareBy<Endpoint> { pathHealth.rank(it.host) }
+                    .thenBy { if (isGlobalIpv6Host(it.host)) 0 else 1 },
+            )
             for (endpoint in candidates) {
                 try {
                     val overBluetooth = isBluetooth(endpoint.host)
@@ -511,6 +515,7 @@ class ConnectionManager(
                         dialAndHandshake(contact, endpoint)
                     }
                 } catch (error: Exception) {
+                    if (!isBluetooth(endpoint.host)) pathHealth.recordFailure(endpoint.host)
                     host.onLog("connect: ${contact.displayName} at ${endpoint.label()} failed: ${error.message}")
                 }
             }
@@ -660,7 +665,9 @@ class ConnectionManager(
             transportKind
         }
         val channel = transport.dial(endpoint, timeoutMs = 3_000)
-        return handshake(contact, channel, endpoint, kind)
+        val session = handshake(contact, channel, endpoint, kind)
+        pathHealth.recordSuccess(endpoint.host)
+        return session
     }
 
     /** Dials a saved internet address ticket and authenticates as usual. */
@@ -1154,6 +1161,11 @@ class ConnectionManager(
                     host = this@ConnectionManager,
                 )
                 adopt(session)
+                if (channel !is IrohChannel) {
+                    // A peer reached this address from outside, so the path is
+                    // proven in the inbound direction even when no dial worked.
+                    pathHealth.recordSuccess(remoteHost, inbound = true)
+                }
                 if (contact == null) {
                     scope.launch {
                         delay(CONTACT_REQUEST_TIMEOUT_MS)
