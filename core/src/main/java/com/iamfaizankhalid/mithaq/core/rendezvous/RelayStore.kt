@@ -91,6 +91,6 @@ class RelayStore(context: Context) {
     private companion object {
         const val KEY_SERVERS = "servers"
         const val KEY_DISABLED = "disabled"
-        const val KEY_ENABLED_DEFAULTS = "enabledDefaults"
+        const val KEY_ENABLED_DEFAULTS = "selectedDefaults"
     }
 }

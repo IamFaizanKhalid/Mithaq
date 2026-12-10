@@ -321,6 +321,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val iroh = IrohTransport(appContext, scope, ::log)
     private val relayStore = RelayStore(appContext)
     private val builtInRelays: List<String> by lazy { iroh.defaultRelayServers() }
+    /** Closest two regions, Asia Pacific and Europe, on until chosen. */
+    private val defaultRelayKeys: Set<String> by lazy {
+        builtInRelays.take(2).map { it.trim().trimEnd('/') }.toSet()
+    }
     private val servers = ServerStore(appContext)
     @Volatile
     private var pairingWindowUntil = 0L
@@ -818,11 +822,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun relayDefaultEnabled(url: String): Boolean {
         val key = relayKey(url)
         val selected = relayStore.enabledDefaults()
-        return if (selected == null) {
-            key == builtInRelays.firstOrNull()?.let(::relayKey)
-        } else {
-            key in selected
-        }
+        return if (selected == null) key in defaultRelayKeys else key in selected
     }
 
     fun setRelayDefaultEnabled(url: String, enabled: Boolean): Boolean {
@@ -885,7 +885,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     /** An enabled relay always has at least one server to use. */
     private fun ensureRelaySelection() {
         if (!options.relay || enabledRelayUrls().isNotEmpty()) return
-        builtInRelays.firstOrNull()?.let { relayStore.setEnabledDefaults(setOf(it)) }
+        relayStore.setEnabledDefaults(defaultRelayKeys)
     }
 
     /** Relay selected automatically by iroh, or null while iroh is not running. */
@@ -1848,8 +1848,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         if (next.relay && enabledRelayUrls().isEmpty()) {
             // Relay is on, so at least one server must be selectable. Fall back
-            // to the closest built-in region rather than binding with nothing.
-            builtInRelays.firstOrNull()?.let { relayStore.setEnabledDefaults(setOf(it)) }
+            // to the default regions rather than binding with nothing.
+            relayStore.setEnabledDefaults(defaultRelayKeys)
         }
         syncRelays(next.relay)
         if (next.iroh != previous.iroh) {
