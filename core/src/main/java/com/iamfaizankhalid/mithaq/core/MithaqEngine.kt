@@ -1374,8 +1374,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
-     * Runs the connection test: network, rendezvous, local
-     * discovery, P2P transports, permissions and local identity.
+     * Runs the connection test: network, pairing, nearby
+     * discovery, direct connections, reachability and this device.
      *
      * [onProgress] is called after each check with the full list, so the UI can
      * fill in rows as they finish instead of waiting for the last one.
@@ -1419,16 +1419,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 else -> DiagStatus.FAIL
             },
             when {
-                validated -> "Default network is validated"
-                hasInternet -> "Connected, waiting for validation"
-                else -> "No default network"
+                validated -> "Connected and validated"
+                hasInternet -> "Connected, not yet validated"
+                else -> "Offline"
             },
         )
         add(
             "Network",
             "Wi-Fi radio",
             if (wifiDirect.enabled()) DiagStatus.PASS else DiagStatus.SKIP,
-            if (wifiDirect.enabled()) "Enabled" else "Off",
+            if (wifiDirect.enabled()) "On" else "Off",
         )
         val globalIpv6 = localAddresses().firstOrNull {
             it.contains(':') && !it.startsWith("fe80", ignoreCase = true)
@@ -1437,7 +1437,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             "Network",
             "IPv6",
             if (globalIpv6 != null) DiagStatus.PASS else DiagStatus.SKIP,
-            globalIpv6 ?: "No global IPv6 address; direct paths rely on IPv4",
+            globalIpv6 ?: "Not available — IPv4 only",
         )
         // The test is itself an explicit user action, so an enabled STUN is
         // measured here. It runs in its own coroutine: the network and
@@ -1448,17 +1448,17 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
             val lastNat = lastNat
             add(
-                "NAT",
+                "Reachability",
                 "STUN",
                 if (options.stun) DiagStatus.PASS else DiagStatus.SKIP,
                 if (options.stun) {
-                    "Enabled · ${stunStore.selected().label()}"
+                    "On · ${stunStore.selected().label()}"
                 } else {
-                    "Disabled in settings; no STUN request has been sent"
+                    "Off — not measured"
                 },
             )
             add(
-                "NAT",
+                "Reachability",
                 "Public address",
                 when {
                     !options.stun -> DiagStatus.SKIP
@@ -1468,17 +1468,17 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     else -> DiagStatus.WARN
                 },
                 when {
-                    !options.stun -> "Not measured"
-                    lastNat == null -> "Run the NAT & STUN test to measure it"
+                    !options.stun -> "Not measured — STUN is off"
+                    lastNat == null -> "Not measured"
                     lastNat.publicAddress != null ->
                         "${lastNat.publicAddress}:${lastNat.publicPort}"
                     lastNat.error != null -> lastNat.error
-                    else -> "No public mapping was observed"
+                    else -> "No mapping observed"
                 },
             )
             add(
-                "NAT",
-                "NAT / CGNAT",
+                "Reachability",
+                "Network type",
                 when {
                     !options.stun || lastNat == null -> DiagStatus.SKIP
                     lastNat.natConfidence == NatConfidence.CONFIRMED -> DiagStatus.PASS
@@ -1492,7 +1492,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 },
             )
             add(
-                "NAT",
+                "Reachability",
                 "UDP reachability",
                 when {
                     !options.stun || lastNat == null -> DiagStatus.SKIP
@@ -1507,8 +1507,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 },
             )
             add(
-                "NAT",
-                "Mapping / filtering / hairpin",
+                "Reachability",
+                "Router behaviour",
                 if (!options.stun || lastNat == null) DiagStatus.SKIP else DiagStatus.PASS,
                 when {
                     !options.stun -> "Not tested"
@@ -1522,16 +1522,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     }
                 },
             )
-            add(
-                "NAT",
-                "Sources",
-                DiagStatus.SKIP,
-                if (lastNat == null) {
-                    "Local network inspection"
-                } else {
-                    lastNat.sources.joinToString(", ")
-                },
-            )
         }
         val btAdapter = runCatching {
             (appContext.getSystemService(Context.BLUETOOTH_SERVICE)
@@ -1541,10 +1531,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             "Network",
             "Bluetooth radio",
             if (btAdapter?.isEnabled == true) DiagStatus.PASS else DiagStatus.SKIP,
-            if (btAdapter == null) "Not supported" else if (btAdapter.isEnabled) "Enabled" else "Off",
+            if (btAdapter == null) "Not supported" else if (btAdapter.isEnabled) "On" else "Off",
         )
         add(
-            "Iroh",
+            "Direct connections",
             "Iroh endpoint",
             when {
                 !options.iroh -> DiagStatus.SKIP
@@ -1552,41 +1542,51 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 else -> DiagStatus.WARN
             },
             when {
-                !options.iroh -> "Disabled in settings"
-                iroh.isReady -> "Ready"
+                !options.iroh -> "Off — Iroh disabled"
+                iroh.isReady -> {
+                    val id = iroh.endpointId()?.take(8) ?: "unknown"
+                    val direct = iroh.directAddresses().size
+                    val relay = shortRelay(iroh.relayUrl())
+                    "$id… · $direct direct ${if (direct == 1) "address" else "addresses"}" +
+                        (if (relay != null) " · relay $relay" else " · no relay")
+                }
                 else -> "Not bound yet"
             },
         )
         add(
-            "Iroh",
+            "Direct connections",
             "Relay paths",
             if (!options.iroh) DiagStatus.SKIP else if (options.relay) DiagStatus.PASS else DiagStatus.WARN,
             when {
-                !options.iroh -> "Iroh disabled"
-                options.relay -> "Allowed as a last resort"
-                else -> "Blocked by settings"
+                !options.iroh -> "Off — Iroh is disabled"
+                options.relay -> "On — fallback only"
+                else -> "Off — direct only"
             },
         )
         add(
-            "LAN",
+            "Nearby",
             "Discovery listener",
             if (discovery.isRunning()) DiagStatus.PASS else DiagStatus.FAIL,
-            if (discovery.isRunning()) "Announcing to nearby devices" else "Not running",
+            if (discovery.isRunning()) {
+                "Listening on UDP ${com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery.DISCOVERY_PORT}"
+            } else {
+                "Not listening"
+            },
         )
         add(
-            "LAN",
+            "Nearby",
             "TCP listener",
             if (transport.port > 0) DiagStatus.PASS else DiagStatus.FAIL,
-            if (transport.port > 0) "Listening for nearby devices" else "Not listening",
+            if (transport.port > 0) "Listening on TCP ${transport.port}" else "Not listening",
         )
         add(
-            "LAN",
+            "Nearby",
             "Nearby visibility",
             if (discoverable) DiagStatus.PASS else DiagStatus.WARN,
             if (discoverable) "Visible to nearby devices" else "Hidden",
         )
         add(
-            "P2P",
+            "Direct connections",
             "Wi-Fi Direct",
             when {
                 !options.wifi || !options.wifiDirect -> DiagStatus.SKIP
@@ -1607,7 +1607,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             },
         )
         add(
-            "P2P",
+            "Direct connections",
             "Bluetooth",
             when {
                 !options.bluetooth -> DiagStatus.SKIP
@@ -1627,56 +1627,82 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             },
         )
         add(
-            "P2P",
+            "Direct connections",
             "Active links",
             if (connections.allLinks().isEmpty()) DiagStatus.SKIP else DiagStatus.PASS,
-            if (connections.allLinks().isEmpty()) "No live contact links" else
-                connections.allLinks().joinToString(", ") { link ->
-                    "${link.contactId.take(6)} ${link.transport.label}"
-                },
+            if (connections.allLinks().isEmpty()) {
+                "No live links"
+            } else {
+                val links = connections.allLinks()
+                val names = links.take(3).joinToString(" · ") { link ->
+                    contacts.get(link.contactId)?.displayName ?: link.contactId.take(6)
+                }
+                "${links.size} live · $names" + if (links.size > 3) " …" else ""
+            },
         )
         add(
-            "Local",
+            "This device",
             "Identity",
             if (identity.contactId.isNotBlank()) DiagStatus.PASS else DiagStatus.FAIL,
             identity.contactId,
         )
         add(
-            "Local",
+            "This device",
             "Contacts",
             DiagStatus.PASS,
-            "${contacts.all().count { it.approved }} approved · ${contacts.all().size} total",
+            "${contacts.all().count { it.approved }} approved of ${contacts.all().size}",
         )
         // The pairing probe is the slowest local check; await it last so every
         // other row has already reported.
         if (!options.rendezvous) {
-            add("Rendezvous", "Pairing server", DiagStatus.SKIP, "Disabled in settings")
+            add("Pairing", "Pairing server", DiagStatus.SKIP, "Off — code pairing unavailable")
         } else {
             val url = servers.selected()
-            val reachable = rendezvousProbe.await() == true
+            val elapsed = rendezvousProbe.await()
             add(
-                "Rendezvous",
+                "Pairing",
                 "Pairing server",
-                if (reachable) DiagStatus.PASS else DiagStatus.FAIL,
-                if (reachable) url else "No response from $url",
+                if (elapsed != null) DiagStatus.PASS else DiagStatus.FAIL,
+                if (elapsed != null) {
+                    "Reachable in $elapsed ms · ${shortHost(url)}"
+                } else {
+                    "No response within 4000 ms · ${shortHost(url)}"
+                },
             )
         }
         natJob.join()
         snapshot()
     }
 
-    private fun probe(url: String): Boolean = runCatching {
+    /** Round-trip time to the rendezvous endpoint, or null when it failed. */
+    private fun probe(url: String): Long? = runCatching {
         val connection = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
             connectTimeout = 4_000
             readTimeout = 4_000
             requestMethod = "GET"
         }
         try {
-            connection.responseCode in 200..499
+            val started = System.currentTimeMillis()
+            if (connection.responseCode in 200..499) {
+                System.currentTimeMillis() - started
+            } else {
+                null
+            }
         } finally {
             connection.disconnect()
         }
-    }.getOrDefault(false)
+    }.getOrNull()
+
+    /** Host part of a URL, without the scheme or a trailing slash. */
+    private fun shortHost(url: String): String =
+        runCatching { java.net.URI(url).host }.getOrNull() ?: url
+
+    /** Relay host without scheme or trailing slash, short enough for one line. */
+    private fun shortRelay(url: String?): String? = url
+        ?.substringAfter("://")
+        ?.substringBefore('/')
+        ?.trimEnd('.')
+        ?.takeIf { it.isNotBlank() }
 
     private fun blePermitted(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
@@ -2987,34 +3013,34 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
          * Keeping the list separate lets the screen draw all rows before the
          * slower checks (STUN, HTTP probe) finish.
          *
-         * Sections follow the Wisp connection test: Network, Rendezvous, LAN,
-         * P2P, then the Mithaq-only Iroh and NAT sections, with the app-local
-         * rows last. Wisp's Permissions section is absent because Android has
-         * no separate permission check to report.
+         * Sections follow the Wisp connection test, with plain names: Network,
+         * Pairing, Nearby, Direct connections (which absorbs Iroh), then the
+         * Mithaq-only Reachability section, and this device last. Wisp's
+         * Permissions section is absent because Android has nothing separate
+         * to report.
          */
         private val DIAGNOSTIC_PLAN: List<Pair<String, String>> = listOf(
             "Network" to "Internet access",
             "Network" to "Wi-Fi radio",
             "Network" to "IPv6",
             "Network" to "Bluetooth radio",
-            "Rendezvous" to "Pairing server",
-            "LAN" to "Discovery listener",
-            "LAN" to "TCP listener",
-            "LAN" to "Nearby visibility",
-            "P2P" to "Wi-Fi Direct",
-            "P2P" to "Bluetooth",
-            "P2P" to "Active links",
-            "Iroh" to "Iroh endpoint",
-            "Iroh" to "Relay paths",
+            "Pairing" to "Pairing server",
+            "Nearby" to "Discovery listener",
+            "Nearby" to "TCP listener",
+            "Nearby" to "Nearby visibility",
+            "Direct connections" to "Wi-Fi Direct",
+            "Direct connections" to "Bluetooth",
+            "Direct connections" to "Active links",
+            "Direct connections" to "Iroh endpoint",
+            "Direct connections" to "Relay paths",
             // Slow or network-dependent checks come last.
-            "NAT" to "STUN",
-            "NAT" to "Public address",
-            "NAT" to "NAT / CGNAT",
-            "NAT" to "UDP reachability",
-            "NAT" to "Mapping / filtering / hairpin",
-            "NAT" to "Sources",
-            "Local" to "Identity",
-            "Local" to "Contacts",
+            "Reachability" to "STUN",
+            "Reachability" to "Public address",
+            "Reachability" to "Network type",
+            "Reachability" to "UDP reachability",
+            "Reachability" to "Router behaviour",
+            "This device" to "Identity",
+            "This device" to "Contacts",
         )
         // A STUN result is reused only briefly; a stale public address must
         // never be advertised as if it were current.
