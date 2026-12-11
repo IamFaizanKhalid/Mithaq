@@ -41,6 +41,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -1660,14 +1661,23 @@ class ConnectionManager(
             else -> candidate.rank > current.rank
         }
 
-    private suspend fun upgradePath(initial: PeerConnection) {
+    private suspend fun upgradePath(initial: PeerConnection) = coroutineScope {
+        val contactId = initial.contactId
+        // Wi-Fi Aware setup takes seconds, so let it form in parallel with the
+        // mDNS probes instead of making the LAN upgrade wait for it.
+        val aware = launch { awareUpgrade(contactId) }
+        try {
+            lanUpgrade(initial)
+        } finally {
+            aware.cancel()
+        }
+    }
+
+    private suspend fun lanUpgrade(initial: PeerConnection) {
         val contactId = initial.contactId
         var current = initial
         var waitMs = 750L
         var probes = 0
-        var nextAwareAttemptAt = System.currentTimeMillis() + AWARE_FIRST_ATTEMPT_MS
-        var awareBackoffMs = AWARE_BACKOFF_MIN_MS
-        var awareFailures = 0
         while (true) {
             delay(waitMs)
             // The path may have been replaced while this loop slept or dialed.
@@ -1732,34 +1742,43 @@ class ConnectionManager(
                 continue
             }
 
-            // Wi-Fi Aware is silent on both phones, so it is safe to look for
-            // it while a slower path carries the session. It beats Bluetooth
-            // and any internet path, and is tried before Wi-Fi Direct, whose
-            // system invitation we only want to show when nothing else works.
-            val now = System.currentTimeMillis()
-            if (now >= nextAwareAttemptAt &&
-                options().wifi && options().wifiAware &&
-                (current.transport == PeerTransport.BLUETOOTH || current.transport.internet)
-            ) {
-                nextAwareAttemptAt = now + awareBackoffMs
-                val aware = runCatching { dialWifiAware(contact) }.getOrNull()
-                if (aware != null) {
-                    host.onLog("upgrade: ${contact.displayName} found on Wi-Fi Aware")
-                    return
-                }
-                awareFailures++
-                awareBackoffMs =
-                    (awareBackoffMs * 2).coerceAtMost(AWARE_BACKOFF_MAX_MS)
-                if (awareFailures == 1) {
-                    host.onLog(
-                        "upgrade: ${contact.displayName} not on Wi-Fi Aware; will keep checking",
-                    )
-                }
-            }
-
             if (probes == 1) {
                 host.onLog("upgrade: ${contact.displayName} not on Wi-Fi yet; will keep checking")
             }
+        }
+    }
+
+    /**
+     * Wi-Fi Aware is silent on both phones, so it is safe to look for it
+     * while a slower path carries the session. It beats Bluetooth and any
+     * internet path, and is tried before Wi-Fi Direct, whose system
+     * invitation we only want to show when nothing else works.
+     */
+    private suspend fun awareUpgrade(contactId: String) {
+        if (!wifiAware.supported()) return
+        var backoffMs = AWARE_BACKOFF_MIN_MS
+        var failures = 0
+        while (true) {
+            val active = sessions[contactId] ?: return
+            if (!active.isAlive()) return
+            if (active.transport != PeerTransport.BLUETOOTH && !active.transport.internet) {
+                return
+            }
+            if (!options().wifi || !options().wifiAware) return
+            val contact = contacts.get(contactId) ?: return
+            val aware = runCatching { dialWifiAware(contact) }.getOrNull()
+            if (aware != null) {
+                host.onLog("upgrade: ${contact.displayName} found on Wi-Fi Aware")
+                return
+            }
+            failures++
+            if (failures == 1) {
+                host.onLog(
+                    "upgrade: ${contact.displayName} not on Wi-Fi Aware; will keep checking",
+                )
+            }
+            delay(backoffMs)
+            backoffMs = (backoffMs * 2).coerceAtMost(AWARE_BACKOFF_MAX_MS)
         }
     }
 
@@ -2321,7 +2340,6 @@ class ConnectionManager(
         private const val NAN_DISCOVERY_WAIT_MS = 7_000L
         private const val NAN_PASSIVE_WAIT_MS = 4_000L
         private const val NAN_DIAL_WAIT_MS = 12_000L
-        private const val AWARE_FIRST_ATTEMPT_MS = 1_200L
         private const val AWARE_BACKOFF_MIN_MS = 60_000L
         private const val AWARE_BACKOFF_MAX_MS = 10 * 60_000L
     }
