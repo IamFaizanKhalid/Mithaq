@@ -43,12 +43,16 @@ interface IMithaqService {
     int requestReachability(String contactId);
     int getReachability(String contactId);
 
-    /** 0 = no live path, 1 = direct, 2 = relayed, for the current session. */
-    int getConnectionPath(String contactId);
-
     // Virtual streams. openStream and readStream may block; call them off the UI thread.
     int openStream(String contactId, String streamName);
     int writeStream(int streamId, in byte[] data);
     byte[] readStream(int streamId, int maxBytes, long timeoutMs);
     void closeStream(int streamId);
+
+    // New methods go at the end. Binder transaction codes follow declaration
+    // order, so inserting a method earlier silently reroutes calls from
+    // already-installed apps (for example writeStream landing in openStream).
+
+    /** 0 = no live path, 1 = direct, 2 = relayed, for the current session. */
+    int getConnectionPath(String contactId);
 }

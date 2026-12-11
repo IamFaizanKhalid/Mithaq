@@ -289,14 +289,20 @@ responder one DH. Mithaq therefore rejects it cheaply:
 - Approval is per app ID and is stored in Mithaq preferences. Apps are not
   granted access by merely binding to the service.
 
-## AIDL contract (API version 6)
+## AIDL contract (API version 1)
 
-`IMithaqService` exposes application registration/approval state, identity/
-profile, invite codes, contact add/remove/block/list, contact request approve/
-deny, on-demand scan/list, nearby visibility and one-tap add, reachability
-request/get, connection-path hint, and stream open/write/read/close. Lists and
-contact views are JSON arrays so the surface stays stable while fields are
-added. API version is 6.
+`IMithaqService` exposes application registration/approval state, identity,
+the contact list, reachability request/get, a connection-path hint, and stream
+open/write/read/close. The calling package identifies the application, so no
+app ID is trusted from the caller. Lists and contact views are JSON arrays so
+the surface stays stable while fields are added. API version is 1.
+
+Binder transaction IDs follow declaration order, so new methods go at the end
+of the interface. Inserting one earlier hands its slot to an existing call from
+an already-installed app: a stray `writeStream` then lands in `openStream`
+with a byte count where a contact ID belongs, and the stream silently fails.
+Installed clients are not rebuilt in lockstep, so this ordering is part of the
+ABI.
 
 `IMithaqCallback` delivers service state, incoming streams, stream closure,
 contact reachability changes and direct/relayed path changes. The path hint is
