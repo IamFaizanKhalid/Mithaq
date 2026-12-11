@@ -110,6 +110,25 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     /** Coded-PHY scanning falls back per chip when extended scan is rejected. */
     @Volatile private var longRangeScanRejected = false
 
+    /**
+     * Opt-in discovery range. Off means an ordinary power/1M advertisement and
+     * a balanced 1M scan; on adds high transmit power and coded-PHY scanning.
+     * It changes how far the device can be found, not transfer throughput.
+     */
+    @Volatile private var highPowerDiscovery = false
+
+    fun setHighPowerDiscovery(enabled: Boolean) {
+        if (highPowerDiscovery == enabled) return
+        highPowerDiscovery = enabled
+        if (running) {
+            // Apply the new power on the next burst instead of leaving the old
+            // advertisement live until some future restart.
+            stopScanningOnly()
+            stopAdvertisingOnly()
+            nextAdvertiseAttemptAt = 0
+        }
+    }
+
     fun supported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
     fun enabled(): Boolean = supported() &&
@@ -207,16 +226,31 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     }
 
     /**
-     * Listing on coded PHY makes far-away devices visible; the standard 1M
-     * setting stays as a fallback for chips that reject extended scanning.
+     * High-power discovery listens on every PHY, including coded PHY, so
+     * far-away devices are visible. The ordinary mode stays on the standard
+     * 1M PHY at a balanced duty cycle to save battery, but still accepts
+     * extended advertising reports. Chips that reject the extended scan fall
+     * back to a legacy scan.
      */
     private fun scanSettings(): ScanSettings {
         if (!longRangeScanRejected) {
             runCatching {
                 return ScanSettings.Builder()
-                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .setScanMode(
+                        if (highPowerDiscovery) {
+                            ScanSettings.SCAN_MODE_LOW_LATENCY
+                        } else {
+                            ScanSettings.SCAN_MODE_BALANCED
+                        },
+                    )
                     .setLegacy(false)
-                    .setPhy(ScanSettings.PHY_LE_ALL_SUPPORTED)
+                    .setPhy(
+                        if (highPowerDiscovery) {
+                            ScanSettings.PHY_LE_ALL_SUPPORTED
+                        } else {
+                            android.bluetooth.BluetoothDevice.PHY_LE_1M
+                        },
+                    )
                     .build()
             }
         }
@@ -475,8 +509,20 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
                 .setScannable(false)
                 .setPrimaryPhy(android.bluetooth.BluetoothDevice.PHY_LE_1M)
                 .setSecondaryPhy(secondary)
-                .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_HIGH)
-                .setInterval(AdvertisingSetParameters.INTERVAL_LOW)
+                .setTxPowerLevel(
+                    if (highPowerDiscovery) {
+                        AdvertisingSetParameters.TX_POWER_HIGH
+                    } else {
+                        AdvertisingSetParameters.TX_POWER_MEDIUM
+                    },
+                )
+                .setInterval(
+                    if (highPowerDiscovery) {
+                        AdvertisingSetParameters.INTERVAL_LOW
+                    } else {
+                        AdvertisingSetParameters.INTERVAL_MEDIUM
+                    },
+                )
                 .build()
         }.getOrNull() ?: run {
             startLegacyAdvertising(leAdvertiser, psm)
@@ -557,7 +603,13 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     ) {
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .setTxPowerLevel(
+                if (highPowerDiscovery) {
+                    AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
+                } else {
+                    AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM
+                },
+            )
             .setConnectable(true)
             .setTimeout(0)
             .build()

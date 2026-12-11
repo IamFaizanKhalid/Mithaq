@@ -97,6 +97,11 @@ class ConnectionManager(
 
     private val sessions = ConcurrentHashMap<String, PeerConnection>()
     private val wifiDirectDials = java.util.concurrent.atomic.AtomicInteger()
+    /**
+     * Wi-Fi Direct asks both phones for permission, so a failed attempt must
+     * not repeat on every automatic retry. An explicit Connect bypasses it.
+     */
+    private val p2pCooldownUntil = ConcurrentHashMap<String, Long>()
     /** One warm link per transport, kept ready for an instant path change. */
     private val standbys = ConcurrentHashMap<String, MutableMap<PeerTransport, PeerConnection>>()
     private val maintenanceJobs = ConcurrentHashMap<String, Job>()
@@ -633,11 +638,21 @@ class ConnectionManager(
                 // It is tried before Wi-Fi Direct for that reason.
                 winner = runCatching { dialWifiAware(contact) }.getOrNull()
             }
-            if (winner == null && options().wifi && options().wifiDirect) {
+            if (winner == null && options().wifi && options().wifiDirect &&
+                (announce || System.currentTimeMillis() >=
+                    (p2pCooldownUntil[contact.contactId] ?: 0L))
+            ) {
                 // Wi-Fi Direct makes Android show a system invitation on the
                 // peer, so only try it when no shared network, Bluetooth or
-                // internet path already worked.
+                // internet path already worked. A recent failure waits out a
+                // cooldown so automatic retries do not keep prompting.
                 winner = runCatching { dialWifiDirect(contact) }.getOrNull()
+                if (winner != null) {
+                    p2pCooldownUntil.remove(contact.contactId)
+                } else {
+                    p2pCooldownUntil[contact.contactId] =
+                        System.currentTimeMillis() + P2P_RETRY_COOLDOWN_MS
+                }
             }
             if (winner != null) {
                 // Do not leave the P2P stack (and its system prompt) running
@@ -1650,6 +1665,9 @@ class ConnectionManager(
         var current = initial
         var waitMs = 750L
         var probes = 0
+        var nextAwareAttemptAt = System.currentTimeMillis() + AWARE_FIRST_ATTEMPT_MS
+        var awareBackoffMs = AWARE_BACKOFF_MIN_MS
+        var awareFailures = 0
         while (true) {
             delay(waitMs)
             // The path may have been replaced while this loop slept or dialed.
@@ -1712,6 +1730,31 @@ class ConnectionManager(
                     )
                 }
                 continue
+            }
+
+            // Wi-Fi Aware is silent on both phones, so it is safe to look for
+            // it while a slower path carries the session. It beats Bluetooth
+            // and any internet path, and is tried before Wi-Fi Direct, whose
+            // system invitation we only want to show when nothing else works.
+            val now = System.currentTimeMillis()
+            if (now >= nextAwareAttemptAt &&
+                options().wifi && options().wifiAware &&
+                (current.transport == PeerTransport.BLUETOOTH || current.transport.internet)
+            ) {
+                nextAwareAttemptAt = now + awareBackoffMs
+                val aware = runCatching { dialWifiAware(contact) }.getOrNull()
+                if (aware != null) {
+                    host.onLog("upgrade: ${contact.displayName} found on Wi-Fi Aware")
+                    return
+                }
+                awareFailures++
+                awareBackoffMs =
+                    (awareBackoffMs * 2).coerceAtMost(AWARE_BACKOFF_MAX_MS)
+                if (awareFailures == 1) {
+                    host.onLog(
+                        "upgrade: ${contact.displayName} not on Wi-Fi Aware; will keep checking",
+                    )
+                }
             }
 
             if (probes == 1) {
@@ -2271,11 +2314,15 @@ class ConnectionManager(
         private const val LOCAL_PREFERENCE_MS = 1_500L
         private const val BLE_FRESHNESS_MS = 15_000L
         private const val P2P_PASSIVE_WAIT_MS = 5_000L
+        private const val P2P_RETRY_COOLDOWN_MS = 5 * 60_000L
         private const val P2P_DISCOVER_WAIT_MS = 10_000L
         private const val P2P_GROUP_WAIT_MS = 20_000L
         private const val P2P_INBOUND_WAIT_MS = 8_000L
         private const val NAN_DISCOVERY_WAIT_MS = 7_000L
         private const val NAN_PASSIVE_WAIT_MS = 4_000L
         private const val NAN_DIAL_WAIT_MS = 12_000L
+        private const val AWARE_FIRST_ATTEMPT_MS = 1_200L
+        private const val AWARE_BACKOFF_MIN_MS = 60_000L
+        private const val AWARE_BACKOFF_MAX_MS = 10 * 60_000L
     }
 }

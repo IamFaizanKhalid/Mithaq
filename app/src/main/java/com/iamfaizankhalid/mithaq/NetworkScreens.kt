@@ -212,6 +212,22 @@ internal fun BluetoothSettingsScreen(
                 }
             }
             item {
+                SectionLabel("Discovery")
+                SettingsCard {
+                    AutomationToggle(
+                        title = "Higher power discovery",
+                        subtitle = "Find devices further away; uses more battery",
+                        checked = state.options.bluetoothHighPower,
+                        enabled = state.options.bluetooth,
+                        onChange = {
+                            engine.setConnectionOptions(
+                                state.options.copy(bluetoothHighPower = it),
+                            )
+                        },
+                    )
+                }
+            }
+            item {
                 SectionLabel("Automation")
                 SettingsCard {
                     AutomationToggle(
@@ -265,7 +281,7 @@ internal fun WifiSettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     TransportToggle(
                         title = "Wi-Fi Direct",
-                        subtitle = "Used automatically when you are both nearby",
+                        subtitle = "Faster local transfers when nothing else connects",
                         enabled = state.options.wifiDirect,
                         onEnabled = {
                             engine.setConnectionOptions(state.options.copy(wifiDirect = it))

@@ -91,6 +91,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private var options: ConnectionOptions = ConnectionOptions(
         bluetooth = prefs.getBoolean(KEY_USE_BLUETOOTH, true),
         autoBluetooth = prefs.getBoolean(KEY_AUTO_BLUETOOTH, false),
+        bluetoothHighPower = prefs.getBoolean(KEY_BLUETOOTH_HIGH_POWER, false),
         wifi = prefs.getBoolean(KEY_USE_WIFI, true),
         autoWifi = prefs.getBoolean(KEY_AUTO_WIFI, false),
         wifiDirect = prefs.getBoolean(KEY_USE_WIFI_DIRECT, true),
@@ -113,6 +114,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         it.setLocalNameProvider { displayName() }
         it.setLocalTagProvider { BleTransport.tagFor(identity.publicKey) }
         it.setLocalKindProvider { localDeviceKind }
+        it.setHighPowerDiscovery(options.bluetoothHighPower)
     }
     private val wifiDirect = WifiP2pTransport(
         appContext,
@@ -1775,6 +1777,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 !ble.supported() -> "Not supported"
                 !ble.enabled() -> "Bluetooth is off"
                 !blePermitted() -> "Bluetooth permission missing"
+                ble.isRunning() && options.bluetoothHighPower -> "Ready · high power discovery"
                 ble.isRunning() -> "Ready"
                 else -> "Not started"
             },
@@ -1898,6 +1901,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         prefs.edit()
             .putBoolean(KEY_USE_BLUETOOTH, next.bluetooth)
             .putBoolean(KEY_AUTO_BLUETOOTH, next.autoBluetooth)
+            .putBoolean(KEY_BLUETOOTH_HIGH_POWER, next.bluetoothHighPower)
             .putBoolean(KEY_USE_WIFI, next.wifi)
             .putBoolean(KEY_AUTO_WIFI, next.autoWifi)
             .putBoolean(KEY_USE_WIFI_DIRECT, next.wifiDirect)
@@ -1916,6 +1920,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             discardNatResult()
         } else {
             scheduleNatAuto("settings")
+        }
+        if (next.bluetoothHighPower != previous.bluetoothHighPower) {
+            ble.setHighPowerDiscovery(next.bluetoothHighPower)
         }
         if (next.autoBluetooth && next.bluetooth && !ble.enabled()) {
             runCatching {
@@ -1966,7 +1973,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         connections.broadcastEndpointInfo()
         log(
-            "settings: bluetooth=${next.bluetooth} wifi=${next.wifi} " +
+            "settings: bluetooth=${next.bluetooth} " +
+                "bluetoothHighPower=${next.bluetoothHighPower} wifi=${next.wifi} " +
                 "wifiDirect=${next.wifiDirect} wifiAware=${next.wifiAware} " +
                 "rendezvous=${next.rendezvous} iroh=${next.iroh} relay=${next.relay} " +
                 "signaling=${next.signaling} tcpFallback=${next.tcpFallback} stun=${next.stun}",
@@ -3205,6 +3213,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_PHOTO_SYNC = "photo_sync"
         private const val KEY_USE_BLUETOOTH = "useBluetooth"
         private const val KEY_AUTO_BLUETOOTH = "autoBluetooth"
+        private const val KEY_BLUETOOTH_HIGH_POWER = "bluetoothHighPower"
         private const val KEY_USE_WIFI = "useWifi"
         private const val KEY_AUTO_WIFI = "autoWifi"
         private const val KEY_USE_WIFI_DIRECT = "useWifiDirect"

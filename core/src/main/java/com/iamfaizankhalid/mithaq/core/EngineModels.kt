@@ -185,6 +185,12 @@ data class HotspotShare(
 data class ConnectionOptions(
     val bluetooth: Boolean = true,
     val autoBluetooth: Boolean = false,
+    /**
+     * Listen with a high transmit power and long-range (coded) PHY scanning so
+     * nearby devices are found further away. Off by default because it costs
+     * battery; it changes discovery range, not transfer speed.
+     */
+    val bluetoothHighPower: Boolean = false,
     val wifi: Boolean = true,
     val autoWifi: Boolean = false,
     val wifiDirect: Boolean = true,
