@@ -96,6 +96,7 @@ class ConnectionManager(
 ) : PeerConnectionHost {
 
     private val sessions = ConcurrentHashMap<String, PeerConnection>()
+    private val wifiDirectDials = java.util.concurrent.atomic.AtomicInteger()
     /** One warm link per transport, kept ready for an instant path change. */
     private val standbys = ConcurrentHashMap<String, MutableMap<PeerTransport, PeerConnection>>()
     private val maintenanceJobs = ConcurrentHashMap<String, Job>()
@@ -641,7 +642,7 @@ class ConnectionManager(
             if (winner != null) {
                 // Do not leave the P2P stack (and its system prompt) running
                 // after another path won.
-                if (winner.transport != PeerTransport.WIFI_DIRECT) wifiDirect.stop()
+                if (winner.transport != PeerTransport.WIFI_DIRECT) stopWifiDirectIfIdle()
                 noteReachabilitySuccess(contact.contactId)
                 setReachability(contact.contactId, Reachability.REACHABLE)
                 return winner
@@ -649,7 +650,7 @@ class ConnectionManager(
         } finally {
             all.forEach { it.cancel() }
         }
-        wifiDirect.stop()
+        stopWifiDirectIfIdle()
         noteReachabilityFailure(contact.contactId)
         setReachability(contact.contactId, Reachability.UNREACHABLE)
         throw IOException("no reachable endpoint for ${contact.contactId}")
@@ -878,7 +879,29 @@ class ConnectionManager(
      * can exist at a time, so this is used for nearby peers without a shared
      * LAN.
      */
+    /** Wi-Fi Direct is shared by every contact, so stop it only when idle. */
+    private fun stopWifiDirectIfIdle() {
+        if (wifiDirectDials.get() > 0) return
+        val inUse = sessions.values.any {
+            it.isAlive() && it.transport == PeerTransport.WIFI_DIRECT
+        } || standbys.values.any { map ->
+            map.values.any { it.isAlive() && it.transport == PeerTransport.WIFI_DIRECT }
+        }
+        if (!inUse) wifiDirect.stop()
+    }
+
     private suspend fun dialWifiDirect(contact: Contact): PeerConnection {
+        // Another contact may be forming a P2P group at the same time; keep
+        // the shared transport alive until the last dial finishes.
+        wifiDirectDials.incrementAndGet()
+        return try {
+            dialWifiDirectNow(contact)
+        } finally {
+            wifiDirectDials.decrementAndGet()
+        }
+    }
+
+    private suspend fun dialWifiDirectNow(contact: Contact): PeerConnection {
         if (localHotspotActive()) {
             throw IOException("A local hotspot is sharing the Wi-Fi radio")
         }
