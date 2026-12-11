@@ -34,10 +34,10 @@ object MithaqSdk {
     const val REACHABILITY_CONNECTING: Int = 2
     const val REACHABILITY_REACHABLE: Int = 3
 
-    /** 0 = no live path, 1 = direct (local or Iroh), 2 = through a relay. */
-    const val PATH_UNKNOWN: Int = 0
-    const val PATH_DIRECT: Int = 1
-    const val PATH_RELAYED: Int = 2
+    /** 0 = no live connection, 1 = direct (local or Iroh), 2 = through a relay. */
+    const val CONNECTION_TYPE_NONE: Int = 0
+    const val CONNECTION_TYPE_DIRECT: Int = 1
+    const val CONNECTION_TYPE_RELAYED: Int = 2
 
     const val STREAM_UNKNOWN: Int = -1
     const val STREAM_CLOSED: Int = -2
@@ -53,10 +53,10 @@ interface MithaqEvents {
     fun onContactChanged(contactId: String, reachability: Int) = Unit
 
     /**
-     * The live path changed. React to this instead of caching the value from
-     * registration: Iroh can move between relayed and direct mid-session.
+     * The connection type changed. React to this instead of caching the value
+     * from registration: Iroh can move between relayed and direct mid-session.
      */
-    fun onConnectionPathChanged(contactId: String, path: Int) = Unit
+    fun onConnectionTypeChanged(contactId: String, type: Int) = Unit
 }
 
 /** Opens Mithaq on its Apps tab so the user can approve this application. */
@@ -110,8 +110,8 @@ class MithaqClient(
             events.onContactChanged(contactId.orEmpty(), reachability)
         }
 
-        override fun onConnectionPathChanged(contactId: String?, path: Int) {
-            events.onConnectionPathChanged(contactId.orEmpty(), path)
+        override fun onConnectionTypeChanged(contactId: String?, type: Int) {
+            events.onConnectionTypeChanged(contactId.orEmpty(), type)
         }
     }
 

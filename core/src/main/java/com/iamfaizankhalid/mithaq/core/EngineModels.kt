@@ -62,11 +62,12 @@ import java.util.concurrent.ConcurrentHashMap
 
 
 /**
- * The current path of a contact as an app needs to see it. Local links and a
- * direct Iroh path are both "direct"; only a relay hop is "relayed".
+ * How an app's live session is carried. Local links and a direct Iroh path are
+ * both "direct"; only a relay hop is "relayed". NONE means there is no live
+ * session, so there is no type to report yet.
  */
-object AppLinkPath {
-    const val UNKNOWN = 0
+object AppConnectionType {
+    const val NONE = 0
     const val DIRECT = 1
     const val RELAYED = 2
 }
@@ -79,7 +80,7 @@ interface MithaqAppCallback {
     fun onContactChanged(contactId: String, reachability: Int)
 
     /** Fires when a live contact switches between direct and relayed. */
-    fun onConnectionPathChanged(contactId: String, path: Int)
+    fun onConnectionTypeChanged(contactId: String, type: Int)
 }
 
 data class ContactView(

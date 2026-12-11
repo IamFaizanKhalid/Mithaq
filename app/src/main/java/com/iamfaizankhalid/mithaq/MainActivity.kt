@@ -183,6 +183,18 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
+    override fun onResume() {
+        super.onResume()
+        // Somebody opening Mithaq is usually about to exchange a contact, so
+        // make peers visible now rather than on the next background burst.
+        runCatching { MithaqEngine.get(applicationContext).setUiVisible(true) }
+    }
+
+    override fun onPause() {
+        runCatching { MithaqEngine.get(applicationContext).setUiVisible(false) }
+        super.onPause()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

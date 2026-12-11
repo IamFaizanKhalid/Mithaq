@@ -94,6 +94,8 @@ class ConnectionManager(
     private val localHotspotActive: () -> Boolean = { false },
     private val networkCandidates: () -> List<NetworkCandidates.Candidate> = { emptyList() },
     private val pathHealth: PathHealth = PathHealth(),
+    /** Screen/interaction state: background work stays cheap while the phone sleeps. */
+    private val isInteractive: () -> Boolean = { true },
 ) : PeerConnectionHost {
 
     private val sessions = ConcurrentHashMap<String, PeerConnection>()
@@ -712,6 +714,9 @@ class ConnectionManager(
      * sighting may be stale, so actively scan for a fresh one.
      */
     private suspend fun dialBluetoothFallback(contact: Contact): PeerConnection {
+        // A sighting may be stale or absent; scan fast for this attempt instead
+        // of waiting for the next idle burst.
+        ble.requestScanBoost(20_000)
         if (!ble.isRunning()) {
             ble.stop()
             ble.start { channel -> handleInboundBle(channel) }
@@ -1557,6 +1562,19 @@ class ConnectionManager(
     ): Boolean = standbys[contactId]?.values?.any { it.isAlive() && predicate(it) } == true
 
     /**
+     * Closes the warm relay links we opened ourselves; the active session is
+     * never in this map. An inbound standby is left alone: closing it just
+     * makes the peer redial, which costs more than keeping it.
+     */
+    private fun dropInternetStandbys(contactId: String) {
+        val map = standbys[contactId] ?: return
+        map.values.filter { it.transport.internet && it.initiatedLocally }.forEach {
+            map.remove(it.transport)
+            runCatching { it.close("idle") }
+        }
+    }
+
+    /**
      * Keeps a local and an internet backup warm for as long as the contact is
      * in use. Without this a Bluetooth-only session has no relay path ready
      * when the user walks away; with it the switch is immediate.
@@ -1576,16 +1594,22 @@ class ConnectionManager(
                     while (true) {
                         val active = sessions[contactId]?.takeIf { it.isAlive() } ?: break
                         val contact = contacts.get(contactId) ?: break
-                        var waitMs = 15_000L
+                        val interactive = isInteractive()
+                        // A warm relay standby is only worth its radio time
+                        // while the phone is in use. When it sleeps, an
+                        // on-demand dial rebuilds the path quickly enough.
+                        if (!interactive) dropInternetStandbys(contactId)
+                        var waitMs = if (interactive) 15_000L else 60_000L
                         val ticket = contact.irohTicket
                         val now = System.currentTimeMillis()
-                        val wantsInternet = !active.transport.internet && ticket != null &&
+                        val wantsInternet = interactive &&
+                            !active.transport.internet && ticket != null &&
                             !hasStandby(contactId) { it.transport.internet }
                         // A relay link can be upgraded to a direct iroh link
                         // once the peer advertises an address we can reach.
                         // Retry with backoff; a working direct link stops the
                         // loop because the IROH standby then exists.
-                        val wantsDirect = options().signaling &&
+                        val wantsDirect = interactive && options().signaling &&
                             active.transport == PeerTransport.RELAY &&
                             ticket != null &&
                             now >= nextDirectAt &&
@@ -1603,8 +1627,13 @@ class ConnectionManager(
                         } else {
                             internetBackoffMs = 2_000L
                         }
-                        if (!active.transport.internet &&
-                            active.transport != PeerTransport.BLUETOOTH &&
+                        // Bluetooth is free and faster than a relay hop, so a
+                        // relay-only session looks for a local link. A direct
+                        // Iroh path is left alone: it may be faster than BLE.
+                        val wantsBluetooth = active.transport == PeerTransport.RELAY ||
+                            (active.transport != PeerTransport.BLUETOOTH &&
+                                !active.transport.internet)
+                        if (wantsBluetooth &&
                             bluetoothEnabled() &&
                             now >= nextBluetoothAt &&
                             !hasStandby(contactId) { it.transport == PeerTransport.BLUETOOTH }
@@ -1691,7 +1720,9 @@ class ConnectionManager(
                 waitMs = 750L
                 probes = 0
             }
-            waitMs = (waitMs * 2).coerceAtMost(60_000L)
+            waitMs = (waitMs * 2).coerceAtMost(
+                if (isInteractive()) 60_000L else 5 * 60_000L,
+            )
             val contact = contacts.get(contactId) ?: return
 
             val found = runCatching { discovery.probe(2_000, contactId) }
@@ -1765,6 +1796,12 @@ class ConnectionManager(
                 return
             }
             if (!options().wifi || !options().wifiAware) return
+            if (!isInteractive()) {
+                // NAN setup is radio-heavy; there is no one waiting on a
+                // screen-off upgrade. Resume within a minute of waking.
+                delay(60_000L)
+                continue
+            }
             val contact = contacts.get(contactId) ?: return
             val aware = runCatching { dialWifiAware(contact) }.getOrNull()
             if (aware != null) {

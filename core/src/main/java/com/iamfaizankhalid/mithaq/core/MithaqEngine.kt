@@ -1,6 +1,7 @@
 package com.iamfaizankhalid.mithaq.core
 
 import android.content.Context
+import android.os.PowerManager
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
@@ -47,6 +48,7 @@ import com.iamfaizankhalid.mithaq.core.transport.RelayPolicy
 import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
 import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -205,12 +207,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         localHotspotActive = { hotspot.isSharing() },
         networkCandidates = { networkCandidates.current() },
         pathHealth = pathHealth,
+        isInteractive = {
+            (appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                ?.isInteractive ?: true
+        },
     )
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
     /** Last path value each contact reported to apps, to emit only changes. */
-    private val appPaths = ConcurrentHashMap<String, Int>()
+    private val appConnectionTypes = ConcurrentHashMap<String, Int>()
     private var pathWatchJob: Job? = null
+    /** Wakes the path watcher when a session appears, instead of polling blind. */
+    private val pathWatchSignal = Channel<Unit>(Channel.CONFLATED)
     private val appLastActive = ConcurrentHashMap<String, Long>()
     private val appStreamsOpened = ConcurrentHashMap<String, AtomicInteger>()
     private val appBytesSent = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
@@ -2173,34 +2181,43 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         personIdOf(contactId)?.let { rejectPerson(it) }
     }
 
-    /** Current path hint for an app: direct, relayed, or no live session. */
-    fun connectionPath(contactId: String): Int {
+    /** How an app's live session is carried: direct, relayed, or none. */
+    fun connectionType(contactId: String): Int {
         val kind = connections.activePath(contactId)?.kind
-            ?: return AppLinkPath.UNKNOWN
-        return if (kind == "relay") AppLinkPath.RELAYED else AppLinkPath.DIRECT
+            ?: return AppConnectionType.NONE
+        return if (kind == "relay") AppConnectionType.RELAYED else AppConnectionType.DIRECT
     }
 
-    private fun notifyAppPath(contactId: String) {
-        val path = connectionPath(contactId)
-        val previous = appPaths.put(contactId, path)
-        if (previous == path) return
+    private fun notifyAppConnectionType(contactId: String) {
+        val type = connectionType(contactId)
+        val previous = appConnectionTypes.put(contactId, type)
+        if (previous == type) return
         callbacks.values.forEach { app ->
-            runCatching { app.callback.onConnectionPathChanged(contactId, path) }
+            runCatching { app.callback.onConnectionTypeChanged(contactId, type) }
         }
     }
 
     /**
      * Iroh can move from relay to a direct path inside one connection, without
-     * closing the session, so session events alone would miss the switch.
+     * closing the session, so session events alone would miss the switch. The
+     * loop sleeps while there is no session and polls only while one exists;
+     * otherwise an app that stays bound would keep a timer running for nothing.
      */
     private fun ensurePathWatcher() {
-        if (pathWatchJob?.isActive == true) return
+        if (pathWatchJob?.isActive == true) {
+            pathWatchSignal.trySend(Unit)
+            return
+        }
         pathWatchJob = scope.launch {
             while (callbacks.isNotEmpty()) {
-                delay(1_500)
+                if (connections.allSessions().isEmpty()) {
+                    pathWatchSignal.receive()
+                    continue
+                }
+                delay(5_000L)
                 val active = connections.allSessions().mapTo(HashSet()) { it.contactId }
-                active.forEach(::notifyAppPath)
-                appPaths.keys.filterNot(active::contains).forEach(::notifyAppPath)
+                active.forEach(::notifyAppConnectionType)
+                appConnectionTypes.keys.filterNot(active::contains).forEach(::notifyAppConnectionType)
             }
             pathWatchJob = null
         }
@@ -2216,7 +2233,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     .put("contactId", contact.contactId)
                     .put("displayName", contact.displayName)
                     .put("reachability", connections.currentReachability(contact.contactId))
-                    .put("path", connectionPath(contact.contactId))
+                    .put("connectionType", connectionType(contact.contactId))
                     .put("endpoint", (activeEndpoint ?: contact.lastEndpoint)?.label() ?: JSONObject.NULL)
                     .put("nearby", contact.contactId in discoveredIds)
                     .put("blocked", contact.blocked)
@@ -2248,6 +2265,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     // ---- On-demand discovery and reachability ----------------------------------
+
+    /**
+     * The Mithaq window became visible or hidden. Discovery is fast only while
+     * somebody can actually see the nearby list; a dial boosts it separately.
+     */
+    fun setUiVisible(visible: Boolean) {
+        ble.setUiVisible(visible)
+    }
 
     fun scan(timeoutMs: Long) {
         scope.launch {
@@ -2319,9 +2344,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 // Seed the new app with whatever is already connected.
                 connections.allSessions().forEach { session ->
                     runCatching {
-                        callback.onConnectionPathChanged(
+                        callback.onConnectionTypeChanged(
                             session.contactId,
-                            connectionPath(session.contactId),
+                            connectionType(session.contactId),
                         )
                     }
                 }
@@ -2831,7 +2856,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (incoming.isNotEmpty()) scheduleInboundExpiry(contactId)
         if (outgoing.isNotEmpty()) scheduleRebind(contactId)
         refresh()
-        notifyAppPath(contactId)
+        notifyAppConnectionType(contactId)
     }
 
     override fun onConnectionClosed(connection: PeerConnection, reason: String) {
@@ -2872,7 +2897,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             )
         }
         refresh()
-        notifyAppPath(contactId)
+        notifyAppConnectionType(contactId)
     }
 
     /**
@@ -3001,7 +3026,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     override fun onReachability(contactId: String, code: Int) {
         refresh()
-        notifyAppPath(contactId)
+        // A new session may have just become active; let a parked watcher wake.
+        ensurePathWatcher()
+        pathWatchSignal.trySend(Unit)
+        notifyAppConnectionType(contactId)
         callbacks.values.forEach { app ->
             runCatching { app.callback.onContactChanged(contactId, code) }
         }

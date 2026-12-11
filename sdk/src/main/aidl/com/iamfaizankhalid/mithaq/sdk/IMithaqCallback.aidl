@@ -14,6 +14,6 @@ oneway interface IMithaqCallback {
     /** 0 = unknown, 1 = unreachable, 2 = connecting, 3 = reachable. */
     void onContactChanged(String contactId, int reachability);
 
-    /** 0 = no live path, 1 = direct, 2 = relayed. Paths can change mid-session. */
-    void onConnectionPathChanged(String contactId, int path);
+    /** 0 = no live connection, 1 = direct, 2 = relayed. The type can change mid-session. */
+    void onConnectionTypeChanged(String contactId, int type);
 }

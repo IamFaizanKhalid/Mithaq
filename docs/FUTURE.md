@@ -144,7 +144,7 @@ when the user changes a toggle or the active path changes.
   stays inside Mithaq.
 - Add a stream-open result code (for example `BLOCKED_BY_POLICY`) so the app
   can explain the failure.
-- `getConnectionPath` and `onConnectionPathChanged` remain direct/relayed only;
+- `getConnectionType` and `onConnectionTypeChanged` remain direct/relayed only;
   they do not need to say Wi-Fi, mobile, Bluetooth or Wi-Fi Direct.
 - Existing apps remain allowed everywhere by default.
 - Possible later addition: a per-app **No relay** toggle for privacy-sensitive

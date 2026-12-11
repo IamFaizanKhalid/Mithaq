@@ -53,6 +53,6 @@ interface IMithaqService {
     // order, so inserting a method earlier silently reroutes calls from
     // already-installed apps (for example writeStream landing in openStream).
 
-    /** 0 = no live path, 1 = direct, 2 = relayed, for the current session. */
-    int getConnectionPath(String contactId);
+    /** 0 = no live connection, 1 = direct, 2 = relayed, for the current session. */
+    int getConnectionType(String contactId);
 }

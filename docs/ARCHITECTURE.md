@@ -121,12 +121,16 @@ process-wide singleton shared by the UI and the bound service.
 - Each device opens an insecure LE L2CAP CoC listener and an insecure RFCOMM
   service, advertises its current PSM (or 0 when only RFCOMM is open) plus an
   8-byte tag of its identity key and its display name, and scans in short
-  bursts so incoming connections stay reliable.
+  bursts so incoming connections stay reliable. Scanning is fast while the
+  Mithaq window is visible or a dial is in progress; otherwise it runs for a
+  couple of seconds a minute, which keeps a sleeping phone quiet.
 - Advertising uses extended advertising where the chip supports it, so the
   whole display name fits and data moves over the 2M secondary PHY; the
-  legacy 31-byte advertisement remains the fallback. Scanning asks for coded
-  PHY so distant devices stay visible, and falls back to a standard 1M scan
-  when the chip rejects extended scanning. TX power stays high.
+  legacy 31-byte advertisement remains the fallback. The default is a medium
+  TX power with a balanced 1M scan; **Higher power discovery** raises TX power
+  and asks for coded PHY so distant devices stay visible, falling back to 1M
+  when the chip rejects extended scanning. A sleeping phone advertises on a
+  long interval and switches back when the screen is on.
 - Dialing tries L2CAP first and falls back to the fixed RFCOMM service UUID
   when the CoC fails or was never advertised.
 - Both sides exchange a signed-by-key identity card (`MTHQ-BT1` frame) before
@@ -292,7 +296,7 @@ responder one DH. Mithaq therefore rejects it cheaply:
 ## AIDL contract (API version 1)
 
 `IMithaqService` exposes application registration/approval state, identity,
-the contact list, reachability request/get, a connection-path hint, and stream
+the contact list, reachability request/get, a connection-type hint, and stream
 open/write/read/close. The calling package identifies the application, so no
 app ID is trusted from the caller. Lists and contact views are JSON arrays so
 the surface stays stable while fields are added. API version is 1.
@@ -305,10 +309,10 @@ Installed clients are not rebuilt in lockstep, so this ordering is part of the
 ABI.
 
 `IMithaqCallback` delivers service state, incoming streams, stream closure,
-contact reachability changes and direct/relayed path changes. The path hint is
-deliberately small: `0` unknown, `1` direct (local Wi-Fi, Wi-Fi Direct,
-Bluetooth or direct Iroh), `2` relayed. It says nothing about encryption, and a
-path can change mid-session, so apps must react to the callback rather than
+contact reachability changes and direct/relayed type changes. The hint is
+deliberately small: `0` none, `1` direct (local Wi-Fi, Wi-Fi Direct,
+Bluetooth or direct Iroh), `2` relayed. It says nothing about encryption, and the
+type can change mid-session, so apps must react to the callback rather than
 cache the value. Callbacks run on binder threads and must not block.
 
 ## M1 status

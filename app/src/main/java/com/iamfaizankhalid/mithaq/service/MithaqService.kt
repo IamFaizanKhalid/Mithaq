@@ -5,7 +5,7 @@ import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
 import android.os.RemoteException
-import com.iamfaizankhalid.mithaq.core.AppLinkPath
+import com.iamfaizankhalid.mithaq.core.AppConnectionType
 import com.iamfaizankhalid.mithaq.core.MithaqAppCallback
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback
@@ -71,10 +71,10 @@ class MithaqService : Service() {
     private inline fun <T> gated(denied: T, block: () -> T): T =
         if (callingApproved()) block() else denied
 
-    private fun sdkPath(path: Int): Int = when (path) {
-        AppLinkPath.DIRECT -> MithaqSdk.PATH_DIRECT
-        AppLinkPath.RELAYED -> MithaqSdk.PATH_RELAYED
-        else -> MithaqSdk.PATH_UNKNOWN
+    private fun sdkConnectionType(type: Int): Int = when (type) {
+        AppConnectionType.DIRECT -> MithaqSdk.CONNECTION_TYPE_DIRECT
+        AppConnectionType.RELAYED -> MithaqSdk.CONNECTION_TYPE_RELAYED
+        else -> MithaqSdk.CONNECTION_TYPE_NONE
     }
 
     private fun ownsStream(streamId: Int): Boolean {
@@ -138,9 +138,9 @@ class MithaqService : Service() {
                         deliver(appId, callback) { it.onContactChanged(contactId, reachability) }
                     }
 
-                    override fun onConnectionPathChanged(contactId: String, path: Int) {
+                    override fun onConnectionTypeChanged(contactId: String, type: Int) {
                         deliver(appId, callback) {
-                            it.onConnectionPathChanged(contactId, sdkPath(path))
+                            it.onConnectionTypeChanged(contactId, sdkConnectionType(type))
                         }
                     }
                 },
@@ -178,9 +178,9 @@ class MithaqService : Service() {
                 engine.reachability(contactId.orEmpty())
             }
 
-        override fun getConnectionPath(contactId: String?): Int =
-            gated(MithaqSdk.PATH_UNKNOWN) {
-                sdkPath(engine.connectionPath(contactId.orEmpty()))
+        override fun getConnectionType(contactId: String?): Int =
+            gated(MithaqSdk.CONNECTION_TYPE_NONE) {
+                sdkConnectionType(engine.connectionType(contactId.orEmpty()))
             }
 
         override fun openStream(

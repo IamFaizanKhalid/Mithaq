@@ -19,6 +19,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
+import android.os.PowerManager
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import java.io.InputStream
@@ -84,7 +85,18 @@ data class BlePeer(
 class BleTransport(private val context: Context, private val log: (String) -> Unit) {
     private val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     private val adapter: BluetoothAdapter? get() = manager?.adapter
+    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val peers = LinkedHashMap<String, BlePeer>()
+
+    /**
+     * Discovery only needs to be fast while somebody is actually looking at
+     * Mithaq (adding a contact) or while a dial is in progress. A screen that
+     * is merely on, with another app in front, is background.
+     */
+    @Volatile private var uiVisible = false
+    @Volatile private var scanBoostUntil = 0L
+    /** Idle advertising uses a long interval and LOW_POWER mode to save radio time. */
+    @Volatile private var advertiseLowPower = false
 
     @Volatile private var server: android.bluetooth.BluetoothServerSocket? = null
     @Volatile private var rfcommServer: BluetoothServerSocket? = null
@@ -131,6 +143,25 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
 
     fun supported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
+    /** The Mithaq window is in front; make peers appear immediately. */
+    fun setUiVisible(visible: Boolean) {
+        if (uiVisible == visible) return
+        uiVisible = visible
+        if (visible) requestScanBoost(30_000L)
+    }
+
+    /** Ask for a short burst of fast scanning while a connection is attempted. */
+    fun requestScanBoost(durationMs: Long = 15_000L) {
+        val until = System.currentTimeMillis() + durationMs
+        if (until > scanBoostUntil) scanBoostUntil = until
+        // A sleeping scan loop may be minutes away from its next burst.
+        runCatching { startScanning(active = true) }
+    }
+
+    private fun userActive(): Boolean =
+        System.currentTimeMillis() < scanBoostUntil ||
+            (uiVisible && (powerManager?.isInteractive ?: true))
+
     fun enabled(): Boolean = supported() &&
         runCatching { adapter?.isEnabled == true }.getOrDefault(false)
 
@@ -174,6 +205,15 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         // for incoming connections.
         Thread({
             while (running) {
+                // The advertisement is registered once and kept alive; tearing
+                // it down every scan cycle made some controllers (Xiaomi) fail
+                // with TOO_MANY_ADVERTISERS and left the device invisible.
+                // Only a change between active and idle restarts it.
+                if (advertising && advertiseLowPower == userActive()) {
+                    stopAdvertisingOnly()
+                    // Give the controller a moment so the restart is accepted.
+                    runCatching { Thread.sleep(400) }
+                }
                 if (!advertising) startAdvertising(advertisedPsm)
                 runCatching { Thread.sleep(2_000) }
             }
@@ -182,15 +222,19 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             start()
         }
         Thread({
-            // The advertisement is registered once and kept alive; tearing it
-            // down every scan cycle made some controllers (Xiaomi) fail with
-            // TOO_MANY_ADVERTISERS and left the device invisible to peers.
+            // Discovery is bursty on purpose. While the phone is in use (or a
+            // dial just started) scan half the time for quick sighting; while
+            // it sleeps scan a couple of seconds a minute. Incoming connections
+            // still arrive through the advertisement, so sleeping does not make
+            // the device unreachable.
             while (running) {
-                startScanning()
-                runCatching { Thread.sleep(5_000) }
+                val active = userActive()
+                startScanning(active)
+                runCatching { Thread.sleep(if (active) 5_000L else 2_000L) }
                 stopScanningOnly()
                 val jitter = java.util.concurrent.ThreadLocalRandom.current().nextInt(0, 3_000)
-                runCatching { Thread.sleep(4_000L + jitter) }
+                val pause = if (active) 4_000L + jitter else 55_000L + jitter * 2
+                runCatching { Thread.sleep(pause) }
             }
         }, "mithaq-ble-scan").apply {
             isDaemon = true
@@ -232,15 +276,15 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
      * extended advertising reports. Chips that reject the extended scan fall
      * back to a legacy scan.
      */
-    private fun scanSettings(): ScanSettings {
+    private fun scanSettings(active: Boolean): ScanSettings {
         if (!longRangeScanRejected) {
             runCatching {
                 return ScanSettings.Builder()
                     .setScanMode(
-                        if (highPowerDiscovery) {
-                            ScanSettings.SCAN_MODE_LOW_LATENCY
-                        } else {
-                            ScanSettings.SCAN_MODE_BALANCED
+                        when {
+                            !active -> ScanSettings.SCAN_MODE_LOW_POWER
+                            highPowerDiscovery -> ScanSettings.SCAN_MODE_LOW_LATENCY
+                            else -> ScanSettings.SCAN_MODE_BALANCED
                         },
                     )
                     .setLegacy(false)
@@ -259,12 +303,12 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             .build()
     }
 
-    fun startScanning() {
+    fun startScanning(active: Boolean = userActive()) {
         if (scanning || !enabled() || !canScan()) return
         val leScanner = runCatching { adapter?.bluetoothLeScanner }.getOrNull() ?: return
         scanner = leScanner
         scanning = true
-        val settings = scanSettings()
+        val settings = scanSettings(active)
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val data = result.scanRecord?.getManufacturerSpecificData(MANUFACTURER_ID)
@@ -471,6 +515,7 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         if (!canAdvertise()) return
         synchronized(advertiseLock) {
             if (advertising) return
+            advertiseLowPower = !userActive()
             val now = System.currentTimeMillis()
             if (now < nextAdvertiseAttemptAt) return
             val leAdvertiser = runCatching { adapter?.bluetoothLeAdvertiser }.getOrNull() ?: return
@@ -517,10 +562,10 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
                     },
                 )
                 .setInterval(
-                    if (highPowerDiscovery) {
-                        AdvertisingSetParameters.INTERVAL_LOW
-                    } else {
-                        AdvertisingSetParameters.INTERVAL_MEDIUM
+                    when {
+                        advertiseLowPower -> AdvertisingSetParameters.INTERVAL_HIGH
+                        highPowerDiscovery -> AdvertisingSetParameters.INTERVAL_LOW
+                        else -> AdvertisingSetParameters.INTERVAL_MEDIUM
                     },
                 )
                 .build()
@@ -602,7 +647,13 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         psm: Int,
     ) {
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            .setAdvertiseMode(
+                if (advertiseLowPower) {
+                    AdvertiseSettings.ADVERTISE_MODE_LOW_POWER
+                } else {
+                    AdvertiseSettings.ADVERTISE_MODE_BALANCED
+                },
+            )
             .setTxPowerLevel(
                 if (highPowerDiscovery) {
                     AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
