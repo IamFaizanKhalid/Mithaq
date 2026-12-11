@@ -1,4 +1,4 @@
-// Mithaq SDK, API version 2.
+// Mithaq SDK, API version 1.
 package com.iamfaizankhalid.mithaq.sdk;
 
 /** Events delivered from Mithaq to a registered application. */
