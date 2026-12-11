@@ -30,4 +30,6 @@ dependencies {
     implementation(libs.noise.java)
     implementation(libs.iroh)
     testImplementation(libs.junit)
+    // Unit tests run on the JVM, where android.jar only has a stub org.json.
+    testImplementation("org.json:json:20240303")
 }

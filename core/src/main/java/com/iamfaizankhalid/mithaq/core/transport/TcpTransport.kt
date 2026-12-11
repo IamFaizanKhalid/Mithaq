@@ -3,6 +3,7 @@ package com.iamfaizankhalid.mithaq.core.transport
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -37,34 +38,43 @@ class TcpChannel(private val socket: Socket) : DuplexChannel {
  */
 class TcpTransport {
     @Volatile
-    private var serverSocket: ServerSocket? = null
+    private var serverSockets: List<ServerSocket> = emptyList()
+
+    /** True when an IPv6 wildcard socket is listening, so a global IPv6 works. */
+    @Volatile
+    var listensOnIpv6: Boolean = false
+        private set
 
     @Volatile
     var port: Int = 0
         private set
 
     fun start(accept: (TcpChannel) -> Unit) {
-        val socket = tryBind(DEFAULT_PORT)
-        serverSocket = socket
-        port = socket.localPort
-        Thread({
-            while (!socket.isClosed) {
-                val client = runCatching { socket.accept() }.getOrNull() ?: break
-                runCatching {
-                    client.tcpNoDelay = true
-                    client.soTimeout = HANDSHAKE_TIMEOUT_MS
+        listensOnIpv6 = false
+        val sockets = bindAll()
+        serverSockets = sockets
+        port = sockets.firstOrNull()?.localPort ?: 0
+        sockets.forEach { socket ->
+            Thread({
+                while (!socket.isClosed) {
+                    val client = runCatching { socket.accept() }.getOrNull() ?: break
+                    runCatching {
+                        client.tcpNoDelay = true
+                        client.soTimeout = HANDSHAKE_TIMEOUT_MS
+                    }
+                    accept(TcpChannel(client))
                 }
-                accept(TcpChannel(client))
+            }, "mithaq-tcp-accept").apply {
+                isDaemon = true
+                start()
             }
-        }, "mithaq-tcp-accept").apply {
-            isDaemon = true
-            start()
         }
     }
 
     fun stop() {
-        runCatching { serverSocket?.close() }
-        serverSocket = null
+        serverSockets.forEach { runCatching { it.close() } }
+        serverSockets = emptyList()
+        listensOnIpv6 = false
     }
 
     fun dial(
@@ -79,18 +89,37 @@ class TcpTransport {
         return TcpChannel(socket)
     }
 
-    private fun tryBind(desired: Int): ServerSocket {
-        return runCatching {
-            ServerSocket().apply {
-                reuseAddress = true
-                bind(InetSocketAddress(desired))
-            }
-        }.getOrElse {
-            ServerSocket().apply {
-                reuseAddress = true
-                bind(InetSocketAddress(0))
-            }
+    /**
+     * Binds an IPv6 wildcard first, then an IPv4 one on the same port when the
+     * v6 socket is v6-only. On a dual-stack kernel the second bind fails and
+     * the single socket already accepts IPv4 peers. This is decided by actual
+     * binds because Android SELinux hides /proc/sys from apps.
+     */
+    private fun bindAll(): List<ServerSocket> {
+        val preferred = bindWildcard(InetAddress.getByName("::"), DEFAULT_PORT)
+            ?: bindWildcard(null, DEFAULT_PORT)
+        if (preferred == null) {
+            return listOfNotNull(bindWildcard(null, 0)?.socket)
         }
+        val sockets = mutableListOf(preferred.socket)
+        listensOnIpv6 = preferred.ipv6
+        // A second socket is only needed on a v6-only kernel; on dual-stack the
+        // same port is already taken and this quietly fails.
+        bindWildcard(InetAddress.getByName("0.0.0.0"), preferred.socket.localPort)
+            ?.let { sockets += it.socket }
+        return sockets
+    }
+
+    private data class Bound(val socket: ServerSocket, val ipv6: Boolean)
+
+    private fun bindWildcard(address: InetAddress?, desired: Int): Bound? {
+        fun attempt(port: Int): Bound? = runCatching {
+            val socket = ServerSocket()
+            socket.reuseAddress = true
+            socket.bind(InetSocketAddress(address, port))
+            Bound(socket, address != null && address is java.net.Inet6Address)
+        }.getOrNull()
+        return attempt(desired) ?: if (desired != 0) attempt(0) else null
     }
 
     companion object {
