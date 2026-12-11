@@ -29,11 +29,18 @@ class NetworkCandidates(
         for (network in networks) {
             val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: continue
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
             val kind = kindOf(caps) ?: continue
-            // Keep one network per kind: two Wi-Fi networks at once are rare,
-            // and the default network is already tried without a binding.
-            result.putIfAbsent(kind, Candidate(kind, network.socketFactory))
+            // A cellular network can be validated and still lack INTERNET
+            // (an IMS-only PDN, or mobile data behind an always-on VPN). It
+            // still has a default IPv6 route, so keep it as a dial option;
+            // the attempt fails fast when the carrier does not route it.
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && kind != "cellular") {
+                continue
+            }
+            // One candidate per physical network. Two cellular PDNs can both
+            // be up (one IMS-only, one carrying data), and only the data one
+            // has a usable default route.
+            result.putIfAbsent("$kind-${network.networkHandle}", Candidate(kind, network.socketFactory))
         }
         return result.values.toList()
     }
