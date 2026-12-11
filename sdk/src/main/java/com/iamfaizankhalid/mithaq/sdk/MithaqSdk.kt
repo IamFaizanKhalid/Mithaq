@@ -16,7 +16,7 @@ import android.os.Looper
  */
 object MithaqSdk {
     /** Bumped only when the AIDL contract changes incompatibly. */
-    const val API_VERSION: Int = 6
+    const val API_VERSION: Int = 1
 
     const val SERVICE_ACTION: String = "com.iamfaizankhalid.mithaq.SERVICE"
     const val SERVICE_PACKAGE: String = "com.iamfaizankhalid.mithaq"

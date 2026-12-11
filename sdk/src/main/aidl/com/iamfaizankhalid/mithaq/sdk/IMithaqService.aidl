@@ -1,4 +1,4 @@
-// Mithaq SDK, API version 5.
+// Mithaq SDK, API version 1.
 package com.iamfaizankhalid.mithaq.sdk;
 
 import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback;
