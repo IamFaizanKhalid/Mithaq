@@ -97,6 +97,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         rendezvous = prefs.getBoolean(KEY_USE_RENDEZVOUS, true),
         iroh = prefs.getBoolean(KEY_USE_IROH, true),
         relay = prefs.getBoolean(KEY_USE_RELAY, true),
+        signaling = prefs.getBoolean(KEY_USE_SIGNALING, true),
+        wifiAware = prefs.getBoolean(KEY_USE_WIFI_AWARE, true),
+        tcpFallback = prefs.getBoolean(KEY_USE_TCP_FALLBACK, true),
         stun = prefs.getBoolean(KEY_USE_STUN, true),
     )
 
@@ -229,6 +232,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val remoteApps = ConcurrentHashMap<String, List<String>>()
     private val logLines = ArrayDeque<String>()
     private val logLock = Any()
+    @Volatile
+    private var tcpEndpointsCache: Triple<Long, Int, List<String>>? = null
+    @Volatile
+    private var lastTicketTcp: List<String> = emptyList()
 
     init {
         // App identity is now the caller's package. Approvals stored under the
@@ -655,6 +662,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             label.substringBeforeLast(':').ifEmpty { label }
         }
 
+    /** Direct addresses advertised inside an Iroh ticket, in order. */
+    private fun ticketAddresses(ticket: String?): List<String> = runCatching {
+        val array = JSONObject(ticket ?: return emptyList()).optJSONArray("addrs")
+            ?: return emptyList()
+        (0 until array.length()).mapNotNull { array.optString(it).takeIf(String::isNotBlank) }
+    }.getOrDefault(emptyList())
+
     fun relayServers(): List<String> = relayStore.servers()
 
     /** Built-in n0 relays, nearest to Pakistan first. */
@@ -681,7 +695,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .toMutableSet()
         if (enabled == (key in selected)) return false
         // A running relay must keep at least one server selected.
-        if (!enabled && options.relay && enabledRelayUrls().size <= 1) return false
+        if (!enabled && (options.relay || options.signaling) && enabledRelayUrls().size <= 1) return false
         if (enabled) selected += key else selected -= key
         relayStore.setEnabledDefaults(selected)
         syncRelays()
@@ -691,7 +705,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
 
     fun setRelayServerEnabled(url: String, enabled: Boolean): Boolean {
-        if (!enabled && options.relay && enabledRelayUrls().size <= 1) return false
+        if (!enabled && (options.relay || options.signaling) && enabledRelayUrls().size <= 1) return false
         if (!relayStore.setEnabled(url, enabled)) return false
         syncRelays()
         refresh()
@@ -725,13 +739,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return (defaults + relayStore.enabledServers()).distinct()
     }
 
-    private fun syncRelays(enabled: Boolean = options.relay) {
+    private fun syncRelays(enabled: Boolean = options.relay || options.signaling) {
         iroh.syncRelays(enabled, enabledRelayUrls())
     }
 
     /** An enabled relay always has at least one server to use. */
     private fun ensureRelaySelection() {
-        if (!options.relay || enabledRelayUrls().isNotEmpty()) return
+        if ((!options.relay && !options.signaling) || enabledRelayUrls().isNotEmpty()) return
         relayStore.setEnabledDefaults(defaultRelayKeys)
     }
 
@@ -1136,7 +1150,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private fun localIrohTicket(): String? {
         val base = iroh.ticket() ?: return null
         return runCatching {
-            org.json.JSONObject(base)
+            val tcp = publicTcpEndpoints()
+            val withTcp = com.iamfaizankhalid.mithaq.core.net.TcpFallback.attach(base, tcp)
+            // Never route this through the engine log: the snapshot contains
+            // the invite code, so logging here would rebuild the snapshot and
+            // call this function again.
+            if (tcp != lastTicketTcp) {
+                lastTicketTcp = tcp
+                android.util.Log.d("Mithaq", "ticket: tcp=$tcp")
+            }
+            org.json.JSONObject(withTcp)
                 .put("v", 1)
                 .put("cid", identity.contactId)
                 .put("pk", Base64.encodeToString(identity.publicKey, Base64.NO_WRAP))
@@ -1144,6 +1167,33 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 .put("kind", localDeviceKind.id)
                 .toString()
         }.getOrNull()
+    }
+
+    /**
+     * Public addresses where the plain Mithaq TCP listener can be dialled:
+     * the router's mapped IPv4 port (when PCP, NAT-PMP or UPnP succeeded) and
+     * every globally routable IPv6 address, which needs no mapping. These ride
+     * inside the ticket so a peer can fall back to TCP when UDP is blocked.
+     */
+    fun publicTcpEndpoints(): List<String> {
+        val port = transport.port
+        if (port <= 0) return emptyList()
+        val now = System.currentTimeMillis()
+        tcpEndpointsCache?.let { (at, cachedPort, cached) ->
+            if (cachedPort == port && now - at < TCP_ENDPOINTS_TTL_MS) return cached
+        }
+        val result = LinkedHashSet<String>()
+        nat.externalEndpoint()?.takeIf { isPublicHost(it.host) }?.let {
+            result += com.iamfaizankhalid.mithaq.core.net.TcpFallback.label(it.host, port)
+        }
+        if (transport.listensOnIpv6) {
+            globalIpv6Addresses().forEach {
+                result += com.iamfaizankhalid.mithaq.core.net.TcpFallback.label(it, port)
+            }
+        }
+        val list = result.toList()
+        tcpEndpointsCache = Triple(now, port, list)
+        return list
     }
 
     // ---- Internet pairing ------------------------------------------------------
@@ -1596,13 +1646,53 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         add(
             "Direct connections",
             "Relay paths",
-            if (!options.iroh) DiagStatus.SKIP else if (options.relay) DiagStatus.PASS else DiagStatus.WARN,
+            when {
+                !options.iroh -> DiagStatus.SKIP
+                options.relay -> DiagStatus.PASS
+                options.signaling -> DiagStatus.PASS
+                else -> DiagStatus.WARN
+            },
             when {
                 !options.iroh -> "Off — Iroh is disabled"
                 options.relay -> "On — fallback only"
+                options.signaling -> "Signaling only — no relay traffic"
                 else -> "Off — direct only"
             },
         )
+        run {
+            val links = connections.allLinks()
+            val remote = links.mapNotNull { contacts.get(it.contactId)?.irohTicket }
+            val remoteAddrs = remote.flatMap(::ticketAddresses)
+            val localAddrs = if (options.iroh) iroh.directAddresses() else emptyList()
+            val reason = com.iamfaizankhalid.mithaq.core.net.explainRelay(
+                com.iamfaizankhalid.mithaq.core.net.RelayFacts(
+                    irohEnabled = options.iroh,
+                    relayEnabled = options.relay,
+                    signalingEnabled = options.signaling,
+                    liveLinks = links.size,
+                    relayedLinks = links.count {
+                        it.transport == com.iamfaizankhalid.mithaq.core.session.PeerTransport.RELAY
+                    },
+                    localHasPublicAddress = localAddrs.any { isPublicHost(hostOfLabel(it)) } ||
+                        nat.externalEndpoint()?.let { isPublicHost(it.host) } == true,
+                    localDirectAddresses = localAddrs.size,
+                    remoteHasPublicAddress = remoteAddrs.any { isPublicHost(hostOfLabel(it)) },
+                    remoteAddresses = remoteAddrs.size,
+                    ipv6Available = globalIpv6Addresses().isNotEmpty(),
+                ),
+            )
+            add(
+                "Direct connections",
+                "Why relayed",
+                when (reason.outcome) {
+                    com.iamfaizankhalid.mithaq.core.net.RelayOutcome.OFF -> DiagStatus.SKIP
+                    com.iamfaizankhalid.mithaq.core.net.RelayOutcome.UNKNOWN -> DiagStatus.SKIP
+                    com.iamfaizankhalid.mithaq.core.net.RelayOutcome.DIRECT -> DiagStatus.PASS
+                    com.iamfaizankhalid.mithaq.core.net.RelayOutcome.RELAYED -> DiagStatus.PASS
+                },
+                reason.summary,
+            )
+        }
         add(
             "Nearby",
             "Discovery listener",
@@ -1650,7 +1740,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             "Direct connections",
             "Wi-Fi Aware",
             when {
-                !options.wifi -> DiagStatus.SKIP
+                !options.wifi || !options.wifiAware -> DiagStatus.SKIP
                 !wifiAware.supported() -> DiagStatus.SKIP
                 !wifiAware.enabled() -> DiagStatus.WARN
                 !wifiAware.permitted() -> DiagStatus.FAIL
@@ -1658,7 +1748,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 else -> DiagStatus.WARN
             },
             when {
-                !options.wifi -> "Disabled in settings"
+                !options.wifi -> "Wi-Fi is off in settings"
+                !options.wifiAware -> "Disabled in settings"
                 !wifiAware.supported() -> "Not supported"
                 !wifiAware.enabled() -> "Wi-Fi is off"
                 !wifiAware.permitted() -> "Nearby Wi-Fi permission missing"
@@ -1811,6 +1902,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .putBoolean(KEY_USE_RENDEZVOUS, next.rendezvous)
             .putBoolean(KEY_USE_IROH, next.iroh)
             .putBoolean(KEY_USE_RELAY, next.relay)
+            .putBoolean(KEY_USE_SIGNALING, next.signaling)
+            .putBoolean(KEY_USE_WIFI_AWARE, next.wifiAware)
+            .putBoolean(KEY_USE_TCP_FALLBACK, next.tcpFallback)
             .putBoolean(KEY_USE_STUN, next.stun)
             .apply()
         // Switching STUN on starts automatic measuring; switching it off stops
@@ -1842,7 +1936,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.BLUETOOTH -> next.bluetooth
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.WIFI_DIRECT ->
                     next.wifi && next.wifiDirect
-                com.iamfaizankhalid.mithaq.core.session.PeerTransport.WIFI_AWARE -> next.wifi
+                com.iamfaizankhalid.mithaq.core.session.PeerTransport.WIFI_AWARE -> next.wifi && next.wifiAware
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.WI_FI -> next.wifi
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.IROH -> next.iroh
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.RELAY -> next.iroh && next.relay
@@ -1854,7 +1948,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             // to the default regions rather than binding with nothing.
             relayStore.setEnabledDefaults(defaultRelayKeys)
         }
-        syncRelays(next.relay)
+        if (next.wifi != previous.wifi || next.wifiAware != previous.wifiAware) {
+            connections.setWifiAwareEnabled(next.wifi && next.wifiAware)
+        }
+        syncRelays(next.relay || next.signaling)
         if (next.iroh != previous.iroh) {
             connections.setIrohEnabled(next.iroh)
             if (next.iroh) {
@@ -1868,8 +1965,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         connections.broadcastEndpointInfo()
         log(
             "settings: bluetooth=${next.bluetooth} wifi=${next.wifi} " +
-                "wifiDirect=${next.wifiDirect} rendezvous=${next.rendezvous} " +
-                "iroh=${next.iroh} relay=${next.relay} stun=${next.stun}",
+                "wifiDirect=${next.wifiDirect} wifiAware=${next.wifiAware} " +
+                "rendezvous=${next.rendezvous} iroh=${next.iroh} relay=${next.relay} " +
+                "signaling=${next.signaling} tcpFallback=${next.tcpFallback} stun=${next.stun}",
         )
         refresh()
     }
@@ -3098,6 +3196,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // A STUN result is reused only briefly; a stale public address must
         // never be advertised as if it were current.
         private const val STUN_PUBLIC_TTL_MS = 10L * 60_000
+        // Enumerating interfaces on every snapshot rebuild is wasteful; the
+        // ticket only needs a fresh list every so often.
+        private const val TCP_ENDPOINTS_TTL_MS = 10_000L
         private const val KEY_DISCOVERABLE = "discoverable"
         private const val KEY_PHOTO_SYNC = "photo_sync"
         private const val KEY_USE_BLUETOOTH = "useBluetooth"
@@ -3108,6 +3209,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_USE_RENDEZVOUS = "useRendezvous"
         private const val KEY_USE_IROH = "useIroh"
         private const val KEY_USE_RELAY = "useRelay"
+        private const val KEY_USE_SIGNALING = "useSignaling"
+        private const val KEY_USE_WIFI_AWARE = "useWifiAware"
+        private const val KEY_USE_TCP_FALLBACK = "useTcpFallback"
         private const val KEY_USE_STUN = "useStun"
         private val IPV4 = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
         private const val PAIRING_WINDOW_MS = 6 * 60_000L

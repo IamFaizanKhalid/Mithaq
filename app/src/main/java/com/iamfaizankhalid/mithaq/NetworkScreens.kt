@@ -272,6 +272,16 @@ internal fun WifiSettingsScreen(
                         },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    TransportToggle(
+                        title = "Wi-Fi Aware",
+                        subtitle = "Connect nearby without a network or hotspot",
+                        enabled = state.options.wifiAware,
+                        available = state.options.wifi,
+                        onEnabled = {
+                            engine.setConnectionOptions(state.options.copy(wifiAware = it))
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     InfoRow("IP address", engine.localAddress())
                 }
             }
@@ -337,6 +347,16 @@ internal fun IrohSettingsScreen(
                         subtitle = "Direct connection across networks",
                         enabled = state.options.iroh,
                         onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    TransportToggle(
+                        title = "TCP fallback",
+                        subtitle = "Try the public address over TCP when Iroh cannot connect",
+                        enabled = state.options.tcpFallback,
+                        available = state.options.iroh,
+                        onEnabled = {
+                            engine.setConnectionOptions(state.options.copy(tcpFallback = it))
+                        },
                     )
                 }
             }
@@ -482,13 +502,39 @@ internal fun IrohSettingsScreen(
                         onEnabled = { engine.setConnectionOptions(state.options.copy(relay = it)) },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    TransportToggle(
+                        title = "Signaling",
+                        subtitle = if (state.options.relay) {
+                            "Use the relay to introduce a direct path"
+                        } else {
+                            "Use the relay only to introduce a direct path"
+                        },
+                        enabled = state.options.signaling,
+                        available = state.options.iroh,
+                        onEnabled = {
+                            engine.setConnectionOptions(state.options.copy(signaling = it))
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     LongInfoRow("Active relay", engine.relayServer() ?: "None")
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Text(
-                        "Relays are on by default as a fallback; Iroh still prefers " +
-                            "direct paths. When on, the selected relays coordinate a path " +
-                            "and carry traffic as a last resort. Mithaq traffic stays " +
-                            "end-to-end encrypted either way.",
+                        when {
+                            state.options.relay ->
+                                "Relays are on by default as a fallback; Iroh still prefers " +
+                                    "direct paths. When on, the selected relays coordinate a path " +
+                                    "and carry traffic as a last resort. Mithaq traffic stays " +
+                                    "end-to-end encrypted either way."
+                            state.options.signaling ->
+                                "Relay traffic is off. The selected relays only introduce the " +
+                                    "two devices so they can try a direct path; if no direct " +
+                                    "path opens, the connection is not made. Mithaq traffic " +
+                                    "stays end-to-end encrypted either way."
+                            else ->
+                                "Relay and signaling are off. Only direct addresses are used, " +
+                                    "so two devices behind strict carrier NAT may not reach " +
+                                    "each other."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(16.dp),
@@ -496,7 +542,8 @@ internal fun IrohSettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     val enabledRelays = defaultChecks.count { it.value } +
                         relayChecks.count { it.value }
-                    val canUncheck = !state.options.relay || enabledRelays > 1
+                    val canUncheck = (!state.options.relay && !state.options.signaling) ||
+                        enabledRelays > 1
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -580,9 +627,9 @@ internal fun IrohSettingsScreen(
                             }
                         }
                     }
-                    if (state.options.relay) {
+                    if (state.options.relay || state.options.signaling) {
                         Text(
-                            "At least one relay stays selected while Relay is on.",
+                            "At least one relay stays selected while Relay or Signaling is on.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),

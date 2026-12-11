@@ -12,6 +12,7 @@ import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.net.NetworkCandidates
 import com.iamfaizankhalid.mithaq.core.net.PathHealth
+import com.iamfaizankhalid.mithaq.core.net.TcpFallback
 import com.iamfaizankhalid.mithaq.core.net.isGlobalIpv6Host
 import com.iamfaizankhalid.mithaq.core.net.isPublicHost
 import com.iamfaizankhalid.mithaq.core.noise.Noise
@@ -133,7 +134,7 @@ class ConnectionManager(
         discovery.start()
         ble.start { channel -> handleInboundBle(channel) }
         wifiDirect.start()
-        if (options().wifi) wifiAware.start()
+        if (options().wifi && options().wifiAware) wifiAware.start()
         if (options().iroh) iroh.start { channel -> handleInbound(channel) }
         // A queued request outlives the process: keep trying after a restart.
         contacts.all()
@@ -161,6 +162,15 @@ class ConnectionManager(
     fun setDiscoverable(visible: Boolean) {
         wifiDirect.setDiscoverable(visible)
         wifiAware.setDiscoverable(visible)
+    }
+
+    /** Starts or stops Wi-Fi Aware when its own switch changes. */
+    fun setWifiAwareEnabled(enabled: Boolean) {
+        if (enabled && options().wifi) {
+            if (!stopped && !wifiAware.isRunning()) wifiAware.start()
+        } else {
+            wifiAware.stop()
+        }
     }
 
     fun stop() {
@@ -589,7 +599,18 @@ class ConnectionManager(
         } else {
             emptyList()
         }
-        val all = localAttempts + internetAttempts
+        val tcpFallbackAttempts = if (options().tcpFallback) {
+            listOf(
+                scope.async {
+                    // A fallback, not a race: give Iroh the first few seconds.
+                    delay(TCP_FALLBACK_DELAY_MS)
+                    dialTcpFallback(contact)
+                },
+            )
+        } else {
+            emptyList()
+        }
+        val all = localAttempts + internetAttempts + tcpFallbackAttempts
         try {
             var winner = awaitFirst(all)
             host.onLog("connect: ${contact.displayName} branches done, winner=${winner?.transport?.label}")
@@ -599,7 +620,7 @@ class ConnectionManager(
                 }
                 if (nearby != null) winner = nearby
             }
-            if (winner == null && options().wifi) {
+            if (winner == null && options().wifi && options().wifiAware) {
                 // Wi-Fi Aware is silent: no system invitation, no shared AP.
                 // It is tried before Wi-Fi Direct for that reason.
                 winner = runCatching { dialWifiAware(contact) }.getOrNull()
@@ -733,6 +754,31 @@ class ConnectionManager(
         return handshake(contact, channel, channel.remoteEndpoint, kind)
     }
 
+    /**
+     * Tries the peer's published public address over plain TCP. This is the
+     * path a carrier that blocks UDP/QUIC leaves open, and it needs no relay.
+     * Every physical network is tried because the default route is not always
+     * the one that can reach the address.
+     */
+    private suspend fun dialTcpFallback(contact: Contact): PeerConnection {
+        val endpoints = TcpFallback.endpoints(contact.irohTicket)
+        if (endpoints.isEmpty()) throw IOException("no public TCP address")
+        var last: Exception? = null
+        val factories = networkCandidates().map { it.factory }
+        for (endpoint in endpoints) {
+            for (factory in listOf<javax.net.SocketFactory?>(null) + factories) {
+                try {
+                    host.onLog("tcp fallback: ${contact.displayName} at ${endpoint.label()}")
+                    return dialAndHandshake(contact, endpoint, socketFactory = factory)
+                } catch (error: Exception) {
+                    last = error
+                }
+            }
+            pathHealth.recordFailure(endpoint.host)
+        }
+        throw IOException("public TCP address did not answer", last)
+    }
+
     private suspend fun handshake(
         contact: Contact,
         channel: DuplexChannel,
@@ -778,6 +824,7 @@ class ConnectionManager(
         if (!wifiAware.supported()) throw IOException("Wi-Fi Aware is not supported")
         if (!wifiAware.permitted()) throw IOException("Nearby Wi-Fi permission is missing")
         if (!wifiAware.enabled()) throw IOException("Wi-Fi is off")
+        if (!options().wifiAware) throw IOException("Wi-Fi Aware is disabled in settings")
         if (!discoverable()) throw IOException("This device is hidden")
         if (localHotspotActive()) throw IOException("A local hotspot is sharing the Wi-Fi radio")
         if (!wifiAware.isRunning()) wifiAware.start()
@@ -1480,7 +1527,8 @@ class ConnectionManager(
                         // once the peer advertises an address we can reach.
                         // Retry with backoff; a working direct link stops the
                         // loop because the IROH standby then exists.
-                        val wantsDirect = active.transport == PeerTransport.RELAY &&
+                        val wantsDirect = options().signaling &&
+                            active.transport == PeerTransport.RELAY &&
                             ticket != null &&
                             now >= nextDirectAt &&
                             !hasStandby(contactId) { it.transport == PeerTransport.IROH }
@@ -1948,7 +1996,17 @@ class ConnectionManager(
         if (contact == null) {
             pendingIroh[connection.contactId] = ticket
         } else {
+            val changed = contact.irohTicket != ticket
             contacts.setIroh(connection.contactId, ticket)
+            if (changed) {
+                val tcp = com.iamfaizankhalid.mithaq.core.net.TcpFallback.endpoints(ticket)
+                if (tcp.isNotEmpty()) {
+                    host.onLog(
+                        "endpoint: ${contact.displayName} offers ${tcp.size} public TCP " +
+                            if (tcp.size == 1) "address" else "addresses",
+                    )
+                }
+            }
             // A relay session is often established before the peer's fresh
             // direct addresses are known. Now that they are, try a direct
             // iroh link and promote it over the relay if it succeeds.
@@ -2172,6 +2230,7 @@ class ConnectionManager(
         private val MAC = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
         private val BT_MAGIC = "MTHQ-BT1".toByteArray(Charsets.US_ASCII)
         private const val MAX_ENDPOINT_BYTES = 4 * 1024
+        private const val TCP_FALLBACK_DELAY_MS = 2_500L
         private const val MAX_INBOUND_HANDSHAKES = 6
         private const val MAX_INBOUND_PER_HOST = 3
         private const val CONTACT_REQUEST_TIMEOUT_MS = 12_000L

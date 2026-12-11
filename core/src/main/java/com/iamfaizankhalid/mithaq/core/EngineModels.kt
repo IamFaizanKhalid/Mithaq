@@ -197,6 +197,23 @@ data class ConnectionOptions(
      * global IPv6 or a mapped port).
      */
     val relay: Boolean = true,
+    /**
+     * When Relay traffic is off, a relay may still introduce the two devices
+     * so they can try a direct path. Turning this off removes relay contact
+     * entirely and leaves direct addresses only.
+     */
+    val signaling: Boolean = true,
+    /**
+     * Wi-Fi Aware connects two nearby devices without a shared network or a
+     * system invitation. It is a separate radio mode, so it has its own
+     * switch rather than riding on the plain Wi-Fi one.
+     */
+    val wifiAware: Boolean = true,
+    /**
+     * When Iroh cannot open a path, try the peer's published public address
+     * over plain TCP. This is the fallback for networks that block UDP.
+     */
+    val tcpFallback: Boolean = true,
     /** STUN is on by default; turning it off stops all probes immediately. */
     val stun: Boolean = true,
 )

@@ -31,6 +31,7 @@ internal val DIAGNOSTIC_PLAN: List<Pair<String, String>> = listOf(
     "Direct connections" to "Active links",
     "Direct connections" to "Iroh endpoint",
     "Direct connections" to "Relay paths",
+    "Direct connections" to "Why relayed",
     // Slow or network-dependent checks come last.
     "Reachability" to "STUN",
     "Reachability" to "Public address",
