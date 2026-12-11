@@ -268,7 +268,9 @@ class IrohTransport(
                     val conn = accepting.connect()
                     val bi = conn.acceptBi()
                     onIncoming(IrohChannel(conn, bi, scope, log))
-                }.onFailure { log("iroh: inbound failed: ${it.message}") }
+                }.onFailure {
+                    log("iroh: inbound failed: ${it.javaClass.simpleName}: ${it.message}")
+                }
             }
         }
     }

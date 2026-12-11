@@ -464,6 +464,9 @@ class ConnectionManager(
     fun allSessions(): List<PeerConnection> = sessions.values.filter { it.isAlive() }
 
     /** Every live link for every contact, active and warm backup. */
+    /** The link carrying app data for each contact right now. */
+    fun activeLinks(): List<PeerConnection> = sessions.values.filter { it.isAlive() }
+
     fun allLinks(): List<PeerConnection> {
         val result = mutableListOf<PeerConnection>()
         sessions.values.filterTo(result) { it.isAlive() }

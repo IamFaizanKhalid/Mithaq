@@ -1660,7 +1660,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             },
         )
         run {
-            val links = connections.allLinks()
+            // Base the explanation on the path that is carrying data. A relay
+            // kept warm as a backup does not make the active link relayed.
+            val links = connections.activeLinks()
             val remote = links.mapNotNull { contacts.get(it.contactId)?.irohTicket }
             val remoteAddrs = remote.flatMap(::ticketAddresses)
             val localAddrs = if (options.iroh) iroh.directAddresses() else emptyList()
