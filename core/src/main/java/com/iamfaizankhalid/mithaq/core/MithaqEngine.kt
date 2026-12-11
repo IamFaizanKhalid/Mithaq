@@ -1724,7 +1724,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 !wifiDirect.enabled() -> DiagStatus.WARN
                 !wifiDirect.permitted() -> DiagStatus.FAIL
                 wifiDirect.isRunning() -> DiagStatus.PASS
-                else -> DiagStatus.WARN
+                else -> DiagStatus.SKIP
             },
             when {
                 !options.wifi || !options.wifiDirect -> "Disabled in settings"
@@ -1733,7 +1733,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 !wifiDirect.permitted() -> "Nearby Wi-Fi permission missing"
                 wifiDirect.groupSummary()?.let { true } == true -> wifiDirect.groupSummary()!!
                 wifiDirect.isRunning() -> "Ready"
-                else -> "Not started"
+                else -> "Starts when needed"
             },
         )
         add(

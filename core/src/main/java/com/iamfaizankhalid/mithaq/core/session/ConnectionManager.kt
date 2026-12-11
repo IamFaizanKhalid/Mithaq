@@ -133,7 +133,9 @@ class ConnectionManager(
         transport.start { channel -> handleInbound(channel) }
         discovery.start()
         ble.start { channel -> handleInboundBle(channel) }
-        wifiDirect.start()
+        // Wi-Fi Direct is started on demand. Publishing at launch makes some
+        // phones show a system "turn off Wi-Fi Direct / Sharing" prompt, even
+        // when a shared network or Bluetooth already works.
         if (options().wifi && options().wifiAware) wifiAware.start()
         if (options().iroh) iroh.start { channel -> handleInbound(channel) }
         // A queued request outlives the process: keep trying after a restart.
@@ -156,11 +158,13 @@ class ConnectionManager(
             ble.stop()
             ble.start { channel -> handleInboundBle(channel) }
         }
-        wifiDirect.start()
     }
 
     fun setDiscoverable(visible: Boolean) {
-        wifiDirect.setDiscoverable(visible)
+        // Only forward the change to Wi-Fi Direct when it is already running;
+        // enabling it here would surface a system prompt just because the app
+        // became visible.
+        if (wifiDirect.isRunning()) wifiDirect.setDiscoverable(visible)
         wifiAware.setDiscoverable(visible)
     }
 
@@ -632,6 +636,9 @@ class ConnectionManager(
                 winner = runCatching { dialWifiDirect(contact) }.getOrNull()
             }
             if (winner != null) {
+                // Do not leave the P2P stack (and its system prompt) running
+                // after another path won.
+                if (winner.transport != PeerTransport.WIFI_DIRECT) wifiDirect.stop()
                 noteReachabilitySuccess(contact.contactId)
                 setReachability(contact.contactId, Reachability.REACHABLE)
                 return winner
@@ -639,6 +646,7 @@ class ConnectionManager(
         } finally {
             all.forEach { it.cancel() }
         }
+        wifiDirect.stop()
         noteReachabilityFailure(contact.contactId)
         setReachability(contact.contactId, Reachability.UNREACHABLE)
         throw IOException("no reachable endpoint for ${contact.contactId}")
@@ -766,11 +774,19 @@ class ConnectionManager(
         var last: Exception? = null
         val factories = networkCandidates().map { it.factory }
         for (endpoint in endpoints) {
+            var explained = false
             for (factory in listOf<javax.net.SocketFactory?>(null) + factories) {
                 try {
                     host.onLog("tcp fallback: ${contact.displayName} at ${endpoint.label()}")
                     return dialAndHandshake(contact, endpoint, socketFactory = factory)
                 } catch (error: Exception) {
+                    if (!explained) {
+                        explained = true
+                        host.onLog(
+                            "tcp fallback: ${endpoint.label()} failed: " +
+                                (error.message ?: error.javaClass.simpleName),
+                        )
+                    }
                     last = error
                 }
             }
@@ -1608,7 +1624,6 @@ class ConnectionManager(
         var current = initial
         var waitMs = 750L
         var probes = 0
-        var directLogged = false
         while (true) {
             delay(waitMs)
             // The path may have been replaced while this loop slept or dialed.
@@ -1621,7 +1636,6 @@ class ConnectionManager(
                 current = active
                 waitMs = 750L
                 probes = 0
-                directLogged = false
             }
             waitMs = (waitMs * 2).coerceAtMost(60_000L)
             val contact = contacts.get(contactId) ?: return
@@ -1670,28 +1684,6 @@ class ConnectionManager(
                         "upgrade: ${contact.displayName} ${foundKind.label} attempt failed: " +
                             error.message,
                     )
-                }
-                continue
-            }
-
-            if (current.transport == PeerTransport.BLUETOOTH || current.transport.internet) {
-                try {
-                    val direct = dialWifiDirect(contact)
-                    if (direct.transport == PeerTransport.WIFI_DIRECT &&
-                        sessions[contactId] === direct
-                    ) {
-                        host.onLog("upgrade: ${contact.displayName} switched to Wi-Fi Direct")
-                        current = direct
-                        waitMs = 5_000L
-                    }
-                } catch (error: Exception) {
-                    if (!directLogged) {
-                        directLogged = true
-                        host.onLog(
-                            "upgrade: ${contact.displayName} Wi-Fi Direct unavailable: " +
-                                error.message,
-                        )
-                    }
                 }
                 continue
             }
