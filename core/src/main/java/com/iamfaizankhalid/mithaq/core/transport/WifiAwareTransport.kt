@@ -211,7 +211,7 @@ class WifiAwareTransport(
             }
 
             override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray?) {
-                respond(peerHandle, message, publishSession)
+                respond(message, publishSession)
             }
         }
         runCatching { aware.publish(config, listener, main) }
@@ -243,7 +243,7 @@ class WifiAwareTransport(
             }
 
             override fun onMessageReceived(peerHandle: PeerHandle, message: ByteArray?) {
-                respond(peerHandle, message, subscribeSession)
+                respond(message, subscribeSession)
             }
         }
         runCatching { aware.subscribe(config, listener, main) }
@@ -266,18 +266,19 @@ class WifiAwareTransport(
      * data path. Its own requestNetwork below would otherwise wait for a path
      * nobody accepted.
      */
-    private fun respond(handle: PeerHandle, bytes: ByteArray?, active: DiscoverySession?) {
+    private fun respond(bytes: ByteArray?, active: DiscoverySession?) {
         val request = NanCodec.parseDialMessage(bytes) ?: return
         if (request.contactId == localContactId) return
-        val discovery = active ?: return
+        // A data path is accepted by the publisher. The subscriber that sent
+        // the dial message is the initiator and dials our TCP port next.
+        val publish = active as? PublishDiscoverySession ?: return
         val psk = runCatching {
             NanPsk.derive(localContactId, request.contactId)
         }.getOrNull() ?: return
         scope.launch {
             runCatching {
-                val path = requestPath(
-                    discovery,
-                    handle,
+                val path = requestResponderPath(
+                    publish,
                     psk,
                     RESPONDER_WAIT_MS,
                 ) ?: return@runCatching
@@ -321,7 +322,7 @@ class WifiAwareTransport(
                 localPort().coerceIn(1, 65535),
             ))
         }
-        val path = requestPath(
+        val path = requestInitiatorPath(
             peer.session,
             peer.handle,
             psk,
@@ -348,7 +349,8 @@ class WifiAwareTransport(
         TcpChannel(socket)
     }
 
-    private suspend fun requestPath(
+    /** The subscriber's half of the data path, keyed by the discovered peer. */
+    private suspend fun requestInitiatorPath(
         discovery: DiscoverySession,
         handle: PeerHandle,
         psk: String,
@@ -357,32 +359,52 @@ class WifiAwareTransport(
         val specifier = WifiAwareNetworkSpecifier.Builder(discovery, handle)
             .setPskPassphrase(psk)
             .build()
+        requestNetwork(specifier)
+    }
+
+    /**
+     * The publisher's half. The framework matches it with the subscriber's
+     * pending request through the shared passphrase, so no peer handle or
+     * port is part of this specifier.
+     */
+    private suspend fun requestResponderPath(
+        publish: PublishDiscoverySession,
+        psk: String,
+        timeoutMs: Long,
+    ): NanPath? = withTimeoutOrNull(timeoutMs) {
+        val specifier = WifiAwareNetworkSpecifier.Builder(publish)
+            .setPskPassphrase(psk)
+            .build()
+        requestNetwork(specifier)
+    }
+
+    private suspend fun requestNetwork(
+        specifier: WifiAwareNetworkSpecifier,
+    ): NanPath? = suspendCancellableCoroutine { continuation ->
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
             .setNetworkSpecifier(specifier)
             .build()
-        suspendCancellableCoroutine<NanPath?> { continuation ->
-            lateinit var callback: ConnectivityManager.NetworkCallback
-            callback = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    if (continuation.isActive) continuation.resume(NanPath(network, callback))
-                }
+        lateinit var callback: ConnectivityManager.NetworkCallback
+        callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (continuation.isActive) continuation.resume(NanPath(network, callback))
+            }
 
-                override fun onUnavailable() {
-                    if (continuation.isActive) continuation.resume(null)
-                }
-            }
-            val accepted = runCatching {
-                connectivity?.requestNetwork(request, callback, main)
-                true
-            }.getOrDefault(false)
-            if (!accepted) {
+            override fun onUnavailable() {
                 if (continuation.isActive) continuation.resume(null)
-                return@suspendCancellableCoroutine
             }
-            continuation.invokeOnCancellation {
-                runCatching { connectivity?.unregisterNetworkCallback(callback) }
-            }
+        }
+        val accepted = runCatching {
+            connectivity?.requestNetwork(request, callback, main)
+            true
+        }.getOrDefault(false)
+        if (!accepted) {
+            if (continuation.isActive) continuation.resume(null)
+            return@suspendCancellableCoroutine
+        }
+        continuation.invokeOnCancellation {
+            runCatching { connectivity?.unregisterNetworkCallback(callback) }
         }
     }
 

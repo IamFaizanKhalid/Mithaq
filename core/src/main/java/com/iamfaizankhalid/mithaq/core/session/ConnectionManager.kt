@@ -783,9 +783,16 @@ class ConnectionManager(
         if (!wifiAware.isRunning()) wifiAware.start()
         if (!wifiAware.isRunning()) throw IOException("Wi-Fi Aware is not available")
         if (identity.contactId >= contact.contactId) {
-            // The other side dials. A simultaneous attempt would race two data
-            // paths for one contact.
-            throw IOException("Wi-Fi Aware is waiting for the other side")
+            // Prefer the lower ContactID as the initiator. If it is not
+            // dialing, this side takes over after a short wait, because NAN
+            // has no group owner to hand the path to.
+            val passiveUntil = System.currentTimeMillis() + NAN_PASSIVE_WAIT_MS
+            while (System.currentTimeMillis() < passiveUntil) {
+                sessions[contact.contactId]
+                    ?.takeIf { it.isAlive() && it.transport == PeerTransport.WIFI_AWARE }
+                    ?.let { return it }
+                delay(200)
+            }
         }
         val peer = wifiAware.discover(
             contact.contactId,
@@ -2191,6 +2198,7 @@ class ConnectionManager(
         private const val P2P_GROUP_WAIT_MS = 20_000L
         private const val P2P_INBOUND_WAIT_MS = 8_000L
         private const val NAN_DISCOVERY_WAIT_MS = 7_000L
+        private const val NAN_PASSIVE_WAIT_MS = 4_000L
         private const val NAN_DIAL_WAIT_MS = 12_000L
     }
 }
