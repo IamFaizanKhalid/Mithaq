@@ -1432,7 +1432,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 "No usable network"
             } else {
                 networkCandidates.current().joinToString(" + ") { route ->
-                    route.kind.replaceFirstChar { it.uppercase() }
+                    when (route.kind) {
+                        "wifi" -> "Wi-Fi"
+                        "cellular" -> "Mobile data"
+                        "ethernet" -> "Ethernet"
+                        else -> route.kind.replaceFirstChar { it.uppercase() }
+                    }
                 } + " · public addresses are tried on each"
             },
         )
