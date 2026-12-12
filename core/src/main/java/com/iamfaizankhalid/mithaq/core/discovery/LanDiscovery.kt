@@ -613,18 +613,44 @@ class LanDiscovery(
         }.getOrDefault(emptyList())
     }
 
+    @Volatile
+    private var loggedBroadcasts: String? = null
+
     private fun broadcastAddresses(): List<InetAddress> {
         val addresses = LinkedHashSet<InetAddress>()
-        runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()?.let(addresses::add)
         runCatching {
             NetworkInterface.getNetworkInterfaces().toList().forEach { network ->
-                if (!network.isUp || network.isLoopback) return@forEach
+                if (!network.isUp || network.isLoopback || network.isPointToPoint) {
+                    return@forEach
+                }
+                // A VPN tunnel (tun/ppp) or a cellular PDN (rmnet) is not a
+                // LAN. Broadcasting into it makes the VPN report a new
+                // connection for every probe and never reaches a nearby peer.
+                val name = network.name.lowercase()
+                if (name.startsWith("tun") || name.startsWith("tap") ||
+                    name.startsWith("ppp") || name.startsWith("rmnet") ||
+                    name.startsWith("ccmni") || name.startsWith("clat")
+                ) {
+                    return@forEach
+                }
                 network.interfaceAddresses.forEach { address ->
+                    // Directed broadcasts keep the probe on the interface
+                    // that owns the subnet. The limited 255.255.255.255
+                    // address follows the default route, which is the VPN
+                    // tunnel whenever one is active.
                     address.broadcast?.let(addresses::add)
                 }
             }
         }
-        return addresses.toList()
+        val list = addresses.toList()
+        // One line per interface change: enough to prove a VPN tunnel is not
+        // receiving every probe without filling the log on each interval.
+        val signature = list.joinToString(",") { it.hostAddress ?: "" }
+        if (signature != loggedBroadcasts) {
+            loggedBroadcasts = signature
+            log("discovery: probe broadcasts $signature")
+        }
+        return list
     }
 
     /**
