@@ -227,3 +227,181 @@ Two devices:
 - Both off, peer reachable over Bluetooth and Wi-Fi Direct.
 - Iroh path migration from Wi-Fi to cellular mid-stream.
 - VPN on one side (Tab S5e uses Rethink DNS).
+
+## My devices
+
+**Status:** not implemented. Idea captured 2026-12.
+
+### Goal
+
+Let one person group their own devices (phone, tablet, second phone) as a
+trusted set, visible to each other and optionally to apps. Contacts stay as
+they are; a device in **My devices** is your hardware, not a person you talk
+to.
+
+Distinct from a **person**: a person is a local grouping of devices you talk
+to and is never shared. My devices is a shared membership that every member
+sees. Devices in My devices are hidden from the Contacts list and shown in
+Settings → Identity → My devices, with the current device pinned and not
+removable.
+
+### Add flow
+
+Pairing stays exactly as today. Classification is the only new step.
+
+On the requesting device (A), right after the request is sent:
+
+- show the existing destination picker with **My devices** pinned at the top,
+  then existing contacts, then **Create new contact** (name only).
+- the request is already sent, so backing out changes nothing: the device
+  stays a normal pending contact, as it does today.
+
+On the approving device (B), the allow dialog gains the same destination
+selector, defaulting to **New contact**.
+
+The canonical action also lives in the device screen ("Move to My devices"), so
+an existing contact can be reclassified later. Both paths call the same
+operation.
+
+### Membership is mutual
+
+Ownership must be accepted by both sides, otherwise a contact could claim your
+device. Whichever side proposes, the other accepts:
+
+- both pick My devices during the same request/approval → accepted, no extra
+  prompt;
+- one side proposes, the other accepts the connection but not ownership →
+  remains a normal contact;
+- one side picks My devices after the connection exists → send an ownership
+  invite; the other gets one prompt.
+
+### Roster
+
+One random `groupId` per identity, created at the first My-devices pairing. A
+signed roster is the member list plus what a member needs to reach the others:
+
+```
+{contactId, publicKey, name, deviceKind, ticket, epoch, signature}
+```
+
+Any member-to-member session exchanges the roster. Merge is union by
+`contactId`, newest epoch wins per mutable field. When B adds C, B sends the
+roster to A and C; C learns A's identity and ticket and can connect directly
+without re-pairing. No server is involved.
+
+Roster entries carry the public key and current ticket so members that never
+paired directly can still reach each other. Refresh tickets in the roster as
+they change.
+
+### Removal and tombstones
+
+Removing a device from My devices **revokes membership and reverts it to a
+normal contact**; it is not deleted. The contact record keeps tickets and
+reachability, and its person/photo/phone link is preserved if other devices
+remain.
+
+Deletion does not propagate on its own, so a removal is recorded as a signed
+**tombstone** with an epoch and merged by the same "newest wins" rule. Without
+it, an offline member's old roster would resurrect the removed device. The
+tombstone can be compacted once no member still lists the device.
+
+Removal policy for the first version: any current member may remove another
+member. Recoverable and simple; revisit if a stolen device becomes a concern.
+
+### App permissions
+
+Since the SDK is not published, change the original contract instead of adding
+a V2: fold a permission list into `registerApplication` and bump the declared
+API version.
+
+- `CONTACTS` gates `listContacts()`.
+- `MY_DEVICES` gates `listMyDevices()`, returning the current device plus
+  members with their reachability and connection type.
+- The approval prompt lists requested permissions.
+- A re-register that requests a new permission triggers a fresh "wants new
+  permission" prompt; ungranted APIs return empty.
+- App details lets each permission be removed individually.
+
+`listContacts()` must not include My-device members unless `MY_DEVICES` is
+granted, so a contacts-only app never sees your hardware.
+
+### Suggested implementation order
+
+1. Data model (`ownerGroupId`, `ownerSinceEpochMs`), list filters, Identity
+   "My devices" section with only the current device.
+2. Add-flow pickers on both sides, mutual handshake, reclassify and remove.
+3. Roster frames, signed epoch merge and tombstones, so 3+ devices agree.
+4. Permission model and `listMyDevices()`.
+
+Steps 1–2 deliver the visible feature on two phones; step 3 makes it correct
+for three; step 4 opens it to apps.
+
+### Deferred: contact sync between own devices
+
+Later task, not part of the first version. Members would replicate their
+contact book over the same authenticated roster channel:
+
+- sync: contact id and public key (verified hash), display name/alias, person
+  grouping, blocked state, added time, app list;
+- do not sync: tickets/endpoints (per-device network facts), pending or
+  rejected requests, `removedByPeer`, phone-contact ids, avatars;
+- per-field last-write-wins with a monotonic counter, signed tombstones for
+  deletions;
+- person grouping travels as name + member set; local person ids are
+  regenerated and never shared.
+
+Keep the roster entries carrying public key + ticket so contact sync can be
+added later without reworking membership.
+
+### Caveats and risks
+
+- **Trust concentration.** A linked own device can see your group and, after
+  contact sync, your whole contact book. Require the app to be unlocked to add
+  or remove a device. Show members clearly.
+- **Offline revocation.** A removed device that stays offline keeps thinking it
+  is a member until it reconnects. Stop syncing to it immediately and
+  re-validate on every session.
+- **Inviter removed early.** If the device that added C is removed while C is
+  offline, C may not learn the full roster until it talks to another member.
+- **Group merge.** If two independent groups meet, require an explicit user
+  confirmation; do not silently union them.
+- **Clock skew.** Prefer a per-device monotonic counter alongside any
+  timestamp used for last-write-wins.
+- **Hidden, not deleted.** A My device still exists as a contact internally so
+  transports and tickets keep working. "Remove contact" stays a separate,
+  explicit action.
+
+### Open questions
+
+- Should adding or removing a My device require biometric/PIN unlock every
+  time, or only when the app lock is on?
+- Is one group per identity enough, or do we need separate groups (for
+  example work vs personal devices)?
+- Should own devices auto-connect by default, or stay manual like contacts?
+- Should the current device's My-devices entry show anything beyond its name
+  and identity?
+
+### Testing plan (when implemented)
+
+Two devices:
+
+- Add as a normal contact, then move to My devices from both sides; confirm it
+  leaves the contact list on both and requires one mutual acceptance.
+- Back out of the picker; confirm the pending contact is unchanged.
+- Remove from My devices; confirm it returns to Contacts on both and stays
+  reachable.
+
+Three devices:
+
+- A adds C while B is online; confirm B and C both learn the full roster.
+- A adds C while B is offline; confirm B catches up on its next session.
+- Remove C while B is offline; confirm B applies the tombstone and does not
+  resurrect C.
+- Confirm no device needs the inviter to stay online to reach the others.
+
+Permissions:
+
+- Contacts-only app cannot see My devices; granting `MY_DEVICES` exposes them
+  and revoking it hides them immediately.
+- App requesting a new permission is prompted again.
+- Removed permission returns empty instead of throwing.
