@@ -145,7 +145,8 @@ enum class PeerTransport(val rank: Int, val label: String, val internet: Boolean
     WIFI_AWARE(2, "Wi-Fi Aware"),
     WI_FI(3, "Wi-Fi"),
     IROH(4, "Iroh", internet = true),
-    RELAY(5, "Relay", internet = true),
+    TCP(5, "TCP", internet = true),
+    RELAY(6, "Relay", internet = true),
 }
 
 class PeerConnection(

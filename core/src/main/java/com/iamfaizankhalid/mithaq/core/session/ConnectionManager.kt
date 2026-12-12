@@ -145,7 +145,15 @@ class ConnectionManager(
         // Wi-Fi Direct is started on demand. Publishing at launch makes some
         // phones show a system "turn off Wi-Fi Direct / Sharing" prompt, even
         // when a shared network or Bluetooth already works.
-        if (options().wifi && options().wifiAware) wifiAware.start()
+        // Wi-Fi Aware and Wi-Fi Direct compete for the same radio on Samsung
+        // phones: starting P2P dismisses Wi-Fi Aware, and the Aware restart
+        // then tears the group down mid-negotiation. When both are enabled,
+        // P2P is the nearby upgrade that carries data, so Aware stays off.
+        if (options().wifi && options().wifiAware &&
+            !(options().wifiDirect && wifiDirect.supported())
+        ) {
+            wifiAware.start()
+        }
         if (options().iroh) iroh.start { channel -> handleInbound(channel) }
         // A queued request outlives the process: keep trying after a restart.
         contacts.all()
@@ -179,7 +187,9 @@ class ConnectionManager(
 
     /** Starts or stops Wi-Fi Aware when its own switch changes. */
     fun setWifiAwareEnabled(enabled: Boolean) {
-        if (enabled && options().wifi) {
+        if (enabled && options().wifi &&
+            !(options().wifiDirect && wifiDirect.supported())
+        ) {
             if (!stopped && !wifiAware.isRunning()) wifiAware.start()
         } else {
             wifiAware.stop()
@@ -520,8 +530,16 @@ class ConnectionManager(
         host.onLog("connect: begin ${contact.displayName}")
         if (announce) setReachability(contact.contactId, Reachability.CONNECTING)
         val known = LinkedHashMap<String, Endpoint>()
-        contact.lastEndpoint?.let { known[it.label()] = it }
-        discovery.returnEndpoints(contact.contactId).forEach { known[it.label()] = it }
+        contact.lastEndpoint?.takeIf(::endpointAllowed)?.let { known[it.label()] = it }
+        discovery.returnEndpoints(contact.contactId)
+            .filter(::endpointAllowed)
+            .forEach { known[it.label()] = it }
+        // The probe stops at the first answer, which may be the fragile IPv6
+        // link-local address while the peer is also reachable on IPv4. Keep
+        // every address heard during this or an earlier round.
+        discovery.known()
+            .filter { it.contactId == contact.contactId && endpointAllowed(it.endpoint) }
+            .forEach { known[it.endpoint.label()] = it.endpoint }
 
         // Everything runs at once: a slow probe or a stale local address must
         // not delay the internet path, and whichever transport answers first
@@ -531,14 +549,12 @@ class ConnectionManager(
             val endpoints = LinkedHashMap(known)
             runCatching { discovery.probe(3_000, contact.contactId) }
                 .getOrDefault(emptyList())
+                .filter { endpointAllowed(it.endpoint) }
                 .forEach { endpoints[it.endpoint.label()] = it.endpoint }
-            // A public IPv6 path needs no NAT, so try it before IPv4. Verified
-            // addresses come first, and ones that keep failing go last, so a
-            // carrier that blocks inbound IPv6 stops delaying every connect.
-            val candidates = endpoints.values.sortedWith(
-                compareBy<Endpoint> { pathHealth.rank(it.host) }
-                    .thenBy { if (isGlobalIpv6Host(it.host)) 0 else 1 },
-            )
+            discovery.known()
+                .filter { it.contactId == contact.contactId && endpointAllowed(it.endpoint) }
+                .forEach { endpoints[it.endpoint.label()] = it.endpoint }
+            val candidates = endpoints.values.sortedWith(endpointOrder())
             for (endpoint in candidates) {
                 val overBluetooth = isBluetooth(endpoint.host)
                 if (overBluetooth && !options().bluetooth) continue
@@ -658,9 +674,10 @@ class ConnectionManager(
                 }
             }
             if (winner != null) {
-                // Do not leave the P2P stack (and its system prompt) running
-                // after another path won.
-                if (winner.transport != PeerTransport.WIFI_DIRECT) stopWifiDirectIfIdle()
+                // Start Wi-Fi Direct only on demand, but once the user has
+                // approved the interface keep it alive. Stopping it after
+                // Bluetooth wins makes the next upgrade ask for approval all
+                // over again.
                 noteReachabilitySuccess(contact.contactId)
                 setReachability(contact.contactId, Reachability.REACHABLE)
                 return winner
@@ -668,7 +685,6 @@ class ConnectionManager(
         } finally {
             all.forEach { it.cancel() }
         }
-        stopWifiDirectIfIdle()
         noteReachabilityFailure(contact.contactId)
         setReachability(contact.contactId, Reachability.UNREACHABLE)
         throw IOException("no reachable endpoint for ${contact.contactId}")
@@ -803,7 +819,12 @@ class ConnectionManager(
             for (factory in listOf<javax.net.SocketFactory?>(null) + factories) {
                 try {
                     host.onLog("tcp fallback: ${contact.displayName} at ${endpoint.label()}")
-                    return dialAndHandshake(contact, endpoint, socketFactory = factory)
+                    return dialAndHandshake(
+                        contact,
+                        endpoint,
+                        transportKind = PeerTransport.TCP,
+                        socketFactory = factory,
+                    )
                 } catch (error: Exception) {
                     if (!explained) {
                         explained = true
@@ -862,6 +883,9 @@ class ConnectionManager(
      * path, then the ordinary Noise handshake runs over the NAN IPv6 link.
      */
     private suspend fun dialWifiAware(contact: Contact): PeerConnection {
+        if (options().wifiDirect && wifiDirect.supported()) {
+            throw IOException("Wi-Fi Direct is preferred")
+        }
         if (!wifiAware.supported()) throw IOException("Wi-Fi Aware is not supported")
         if (!wifiAware.permitted()) throw IOException("Nearby Wi-Fi permission is missing")
         if (!wifiAware.enabled()) throw IOException("Wi-Fi is off")
@@ -900,15 +924,21 @@ class ConnectionManager(
      * can exist at a time, so this is used for nearby peers without a shared
      * LAN.
      */
-    /** Wi-Fi Direct is shared by every contact, so stop it only when idle. */
-    private fun stopWifiDirectIfIdle() {
-        if (wifiDirectDials.get() > 0) return
-        val inUse = sessions.values.any {
-            it.isAlive() && it.transport == PeerTransport.WIFI_DIRECT
-        } || standbys.values.any { map ->
-            map.values.any { it.isAlive() && it.transport == PeerTransport.WIFI_DIRECT }
+    /**
+     * Both ends of an upgrade have to be visible over Wi-Fi Direct. Starting
+     * it only on the side that dials leaves the other phone undiscoverable.
+     */
+    private fun ensureWifiDirectStarted(name: String) {
+        if (wifiDirect.isRunning()) return
+        if (!wifiDirect.supported() || !wifiDirect.enabled() || !wifiDirect.permitted()) return
+        // Free the radio first: an Aware publication left running makes the
+        // system refuse the P2P interface, or tears it down after approval.
+        if (wifiAware.isRunning()) {
+            host.onLog("upgrade: $name pausing Wi-Fi Aware for Wi-Fi Direct")
+            wifiAware.stop()
         }
-        if (!inUse) wifiDirect.stop()
+        host.onLog("upgrade: $name making Wi-Fi Direct visible")
+        runCatching { wifiDirect.start() }
     }
 
     private suspend fun dialWifiDirect(contact: Contact): PeerConnection {
@@ -1268,6 +1298,74 @@ class ConnectionManager(
 
     private fun isBluetooth(host: String): Boolean = MAC.matches(host)
 
+    /**
+     * True for an address that is not part of a local subnet, so an inbound
+     * TCP connection from it came through the internet (the TCP fallback),
+     * not from the Wi-Fi LAN.
+     */
+    private fun isPublicHost(host: String): Boolean {
+        val address = runCatching {
+            java.net.InetAddress.getByName(host.substringBefore('%'))
+        }.getOrNull() ?: return false
+        return !(address.isSiteLocalAddress || address.isLinkLocalAddress ||
+            address.isLoopbackAddress || address.isAnyLocalAddress)
+    }
+
+    /**
+     * An address that belongs to this device is never a peer. Peer endpoint
+     * lists can contain the local address of a VPN tunnel, which on these
+     * phones is the same 10.111.222.1 on both sides; dialing it only loops
+     * back into the tunnel.
+     */
+    private fun endpointAllowed(endpoint: Endpoint): Boolean {
+        if (isBluetooth(endpoint.host)) return true
+        if (WifiP2pTransport.isP2pRemote(endpoint.host)) return true
+        return endpoint.host.substringBefore('%') !in localHostAddresses()
+    }
+
+    @Volatile
+    private var localAddressesAt = 0L
+
+    @Volatile
+    private var localAddressCache: Set<String> = emptySet()
+
+    private fun localHostAddresses(): Set<String> {
+        val now = System.currentTimeMillis()
+        if (now - localAddressesAt < 5_000L) return localAddressCache
+        val addresses = runCatching {
+            java.net.NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { network -> network.interfaceAddresses }
+                .mapNotNull { it.address?.hostAddress?.substringBefore('%') }
+                .toSet()
+        }.getOrDefault(emptySet())
+        localAddressCache = addresses
+        localAddressesAt = now
+        return addresses
+    }
+
+    /**
+     * Local IPv4 first, then a P2P address, then global IPv6. A link-local
+     * address is last: Android stores it with a scope suffix, and a failed
+     * dial to it must not hide the peer's IPv4 address on the same interface.
+     */
+    private fun endpointOrder(): Comparator<Endpoint> =
+        compareBy<Endpoint> { pathHealth.rank(it.host) }
+            .thenBy { endpointRank(it) }
+
+    private fun endpointRank(endpoint: Endpoint): Int {
+        if (isBluetooth(endpoint.host)) return 4
+        if (WifiP2pTransport.isP2pRemote(endpoint.host)) return 1
+        val address = runCatching { java.net.InetAddress.getByName(endpoint.host) }.getOrNull()
+            ?: return 4
+        return when {
+            address.isLinkLocalAddress -> 5
+            address is java.net.Inet6Address -> 2
+            address.isSiteLocalAddress -> 0
+            else -> 3
+        }
+    }
+
     private fun handleInbound(channel: DuplexChannel) {
         val irohChannel = channel as? IrohChannel
         if (irohChannel != null) {
@@ -1342,6 +1440,7 @@ class ConnectionManager(
                         channel is IrohChannel ->
                             if (channel.relayed) PeerTransport.RELAY else PeerTransport.IROH
                         WifiP2pTransport.isP2pRemote(remoteHost) -> PeerTransport.WIFI_DIRECT
+                        isPublicHost(remoteHost) -> PeerTransport.TCP
                         else -> PeerTransport.WI_FI
                     },
                     remotePublicKey = result.remoteStatic,
@@ -1477,6 +1576,11 @@ class ConnectionManager(
                 "session: connected to ${session.contactId} over " +
                     "${session.transport.label} (${session.remoteApps.size} apps)",
             )
+            if (session.transport == PeerTransport.WIFI_DIRECT) {
+                // Remember which P2P device belongs to this contact so a
+                // later upgrade does not have to guess by device name.
+                wifiDirect.peerMac()?.let { wifiDirect.rememberPeer(session.contactId, it) }
+            }
             if (replaced?.isAlive() == true) {
                 host.onLog(
                     "session: ${replaced!!.transport.label} kept as backup for " +
@@ -1725,36 +1829,37 @@ class ConnectionManager(
             )
             val contact = contacts.get(contactId) ?: return
 
-            val found = runCatching { discovery.probe(2_000, contactId) }
-                .getOrDefault(emptyList())
-                .filter { it.contactId == contactId && it.endpoint.port > 0 }
-                .maxByOrNull {
-                    // The probe runs on every interface, including the P2P
-                    // one. Prefer a real shared-LAN address when both exist.
-                    if (WifiP2pTransport.isP2pRemote(it.endpoint.host)) 1 else 2
+            // The probe returns at the first answer. Keep every address heard
+            // for this contact (both families, shared LAN and P2P) so a stale
+            // or link-local address cannot hide the usable one.
+            runCatching { discovery.probe(2_000, contactId) }
+            val endpoints = LinkedHashMap<String, Endpoint>()
+            discovery.known()
+                .filter {
+                    it.contactId == contactId && it.endpoint.port > 0 &&
+                        endpointAllowed(it.endpoint)
                 }
+                .forEach { endpoints[it.endpoint.label()] = it.endpoint }
+            discovery.returnEndpoints(contactId)
+                .filter(::endpointAllowed)
+                .forEach { endpoints[it.label()] = it }
             probes++
-            if (found != null) {
-                if (!current.isAlive() || sessions[contactId] !== current) {
-                    continue
-                }
-                val foundKind = if (WifiP2pTransport.isP2pRemote(found.endpoint.host)) {
+
+            for (endpoint in endpoints.values.sortedWith(endpointOrder())) {
+                if (!current.isAlive() || sessions[contactId] !== current) break
+                val foundKind = if (WifiP2pTransport.isP2pRemote(endpoint.host)) {
                     PeerTransport.WIFI_DIRECT
                 } else {
                     PeerTransport.WI_FI
                 }
-                if (!isBetterTransport(foundKind, current.transport)) {
-                    // Already on this path (or a better one); the probe will
-                    // keep reporting it, so do not dial it again.
-                    continue
-                }
-                contacts.updateEndpoint(contactId, found.endpoint)
+                if (!isBetterTransport(foundKind, current.transport)) continue
+                contacts.updateEndpoint(contactId, endpoint)
                 host.onLog(
                     "upgrade: ${contact.displayName} found on " +
-                        "${foundKind.label} at ${found.endpoint.host}",
+                        "${foundKind.label} at ${endpoint.host}",
                 )
                 try {
-                    val upgraded = dialAndHandshake(contact, found.endpoint)
+                    val upgraded = dialAndHandshake(contact, endpoint)
                     if (isBetterTransport(upgraded.transport, current.transport) &&
                         sessions[contactId] === upgraded
                     ) {
@@ -1770,11 +1875,48 @@ class ConnectionManager(
                             error.message,
                     )
                 }
-                continue
             }
 
             if (probes == 1) {
                 host.onLog("upgrade: ${contact.displayName} not on Wi-Fi yet; will keep checking")
+            }
+
+            // No shared LAN answered. A Bluetooth link proves the peer is
+            // nearby, so Wi-Fi Direct can still give a faster path. Both
+            // sides must have the P2P interface up: the old code started it
+            // only on the dialing side, so the other phone was invisible and
+            // every attempt failed. The cooldown keeps a rejected system
+            // prompt from turning into a dialog every second.
+            val now = System.currentTimeMillis()
+            val nearby = current.transport == PeerTransport.BLUETOOTH ||
+                (current.transport.internet &&
+                    ble.freshest(
+                        BleTransport.tagFor(contact.publicKey),
+                        BLE_FRESHNESS_MS,
+                    ) != null)
+            if (nearby && options().wifi && options().wifiDirect &&
+                isInteractive() && discoverable()
+            ) {
+                ensureWifiDirectStarted(contact.displayName)
+                if (now >= (p2pCooldownUntil[contactId] ?: 0L)) {
+                    host.onLog("upgrade: ${contact.displayName} trying Wi-Fi Direct")
+                    val direct = runCatching { dialWifiDirect(contact) }.getOrNull()
+                    if (direct != null) {
+                        p2pCooldownUntil.remove(contactId)
+                        if (direct.isAlive() && sessions[contactId] === direct &&
+                            isBetterTransport(direct.transport, current.transport)
+                        ) {
+                            host.onLog(
+                                "upgrade: ${contact.displayName} switched to " +
+                                    direct.transport.label,
+                            )
+                            return
+                        }
+                    } else {
+                        p2pCooldownUntil[contactId] =
+                            System.currentTimeMillis() + P2P_UPGRADE_RETRY_COOLDOWN_MS
+                    }
+                }
             }
         }
     }
@@ -1786,6 +1928,9 @@ class ConnectionManager(
      * invitation we only want to show when nothing else works.
      */
     private suspend fun awareUpgrade(contactId: String) {
+        // Wi-Fi Direct is the preferred nearby path when it is enabled; the
+        // two radios cannot stay up together on these phones.
+        if (options().wifiDirect && wifiDirect.supported()) return
         if (!wifiAware.supported()) return
         var backoffMs = AWARE_BACKOFF_MIN_MS
         var failures = 0
@@ -2245,6 +2390,15 @@ class ConnectionManager(
         // A backup that carried no streams is a no-op; a promoted link is
         // found immediately by the rebind loop.
         host.onConnectionClosed(connection, reason)
+        if (connection.transport == PeerTransport.WIFI_DIRECT) {
+            // A P2P group outlives its client: when the link dies the phone
+            // stays group owner and the framework then rejects a new group
+            // ("group did not form"). Release it once no P2P link is left.
+            val p2pAlive = allSessions().any {
+                it.transport == PeerTransport.WIFI_DIRECT && it.isAlive()
+            }
+            if (!p2pAlive) wifiDirect.releaseGroup("P2P link closed")
+        }
         if (wasActive) {
             val replacement = promoted
             if (replacement != null) {
@@ -2308,6 +2462,12 @@ class ConnectionManager(
     /** A radio that a path depends on went away; drop those paths now. */
     fun onWifiLost() {
         closeSessionsOn { it.transport == PeerTransport.WI_FI || it.transport == PeerTransport.WIFI_DIRECT }
+        // The P2P channel dies with the radio. Clear it now so turning Wi-Fi
+        // back on starts a fresh channel instead of reusing a dead one.
+        wifiDirect.stop()
+        // A failure from before the radio restarted says nothing about the
+        // new link, so let the next upgrade attempt run immediately.
+        p2pCooldownUntil.clear()
     }
 
     fun onBluetoothLost() {
@@ -2316,6 +2476,9 @@ class ConnectionManager(
 
     override fun onNetworkAvailable() {
         host.onNetworkAvailable()
+        // A new interface means a new chance at Wi-Fi Direct, so a cooldown
+        // from the previous network no longer applies.
+        p2pCooldownUntil.clear()
         // A network just appeared (mobile data, Wi-Fi, or a new route). Try to
         // fill the missing backup immediately instead of waiting for the
         // periodic maintenance tick.
@@ -2371,7 +2534,14 @@ class ConnectionManager(
         private const val BLE_FRESHNESS_MS = 15_000L
         private const val P2P_PASSIVE_WAIT_MS = 5_000L
         private const val P2P_RETRY_COOLDOWN_MS = 5 * 60_000L
-        private const val P2P_DISCOVER_WAIT_MS = 10_000L
+        // An upgrade that finds no peer retries sooner than a rejected system
+        // prompt, but never on every loop tick. The transport itself backs off
+        // after a refusal, so this only needs to stop rapid re-dials.
+        private const val P2P_UPGRADE_RETRY_COOLDOWN_MS = 30_000L
+        // The two phones start their upgrade loops at slightly different
+        // times, and the first pass may include the one-time system approval
+        // dialog. A short window made them miss each other by a second.
+        private const val P2P_DISCOVER_WAIT_MS = 30_000L
         private const val P2P_GROUP_WAIT_MS = 20_000L
         private const val P2P_INBOUND_WAIT_MS = 8_000L
         private const val NAN_DISCOVERY_WAIT_MS = 7_000L

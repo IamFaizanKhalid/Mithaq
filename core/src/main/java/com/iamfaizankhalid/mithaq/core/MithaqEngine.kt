@@ -1956,6 +1956,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.WIFI_AWARE -> next.wifi && next.wifiAware
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.WI_FI -> next.wifi
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.IROH -> next.iroh
+                com.iamfaizankhalid.mithaq.core.session.PeerTransport.TCP -> next.iroh
                 com.iamfaizankhalid.mithaq.core.session.PeerTransport.RELAY -> next.iroh && next.relay
             }
             if (!allowed) runCatching { link.close("disabled in connection settings") }
