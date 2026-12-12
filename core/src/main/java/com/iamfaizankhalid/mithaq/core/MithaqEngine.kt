@@ -2231,10 +2231,23 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val discoveredIds = discovery.known().mapTo(HashSet()) { it.contactId }
         contacts.all().forEach { contact ->
             val activeEndpoint = connections.activeEndpoint(contact.contactId)
+            // The person name can change after the device was linked, so read
+            // the current value from the person store instead of the snapshot
+            // saved on the contact.
+            val personId = contact.personId.ifBlank { contact.contactId }
+            val personName = persons.get(personId)?.name
+                ?.ifBlank { contact.personName }
+                ?: contact.personName.ifBlank { contact.displayName }
             array.put(
                 JSONObject()
                     .put("contactId", contact.contactId)
                     .put("displayName", contact.displayName)
+                    // The peer's own device name, kept separate from any local
+                    // person-level name the user has linked to this device.
+                    .put("personId", contact.personId)
+                    .put("personName", personName)
+                    .put("deviceKind", contact.deviceKind)
+                    .put("removedByPeer", contact.removedByPeer)
                     .put("reachability", connections.currentReachability(contact.contactId))
                     .put("connectionType", connectionType(contact.contactId))
                     .put("endpoint", (activeEndpoint ?: contact.lastEndpoint)?.label() ?: JSONObject.NULL)
