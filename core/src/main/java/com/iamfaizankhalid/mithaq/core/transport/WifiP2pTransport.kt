@@ -82,9 +82,25 @@ class WifiP2pTransport(
     @Volatile
     private var publishing = false
 
+    /**
+     * When the system refused to create the P2P interface, usually because
+     * the user dismissed the "sharing" conflict dialog. Issuing another call
+     * reopens that dialog, so automatic retries wait this out.
+     */
+    @Volatile
+    private var setupRetryAt = 0L
+
     private val groupLock = Mutex()
     private val discovered = ConcurrentHashMap<String, PeerService>()
     private val names = ConcurrentHashMap<String, String>()
+
+    /**
+     * Peer P2P addresses learned from earlier groups. The P2P device name is
+     * the phone's own name, which need not match the contact alias at all, so
+     * remembering the address once a group has formed is the only reliable
+     * way to find the same phone again.
+     */
+    private val knownAddresses = ConcurrentHashMap<String, String>()
 
     private data class PeerService(val contactId: String, val atEpochMs: Long)
 
@@ -99,10 +115,20 @@ class WifiP2pTransport(
             ?.isWifiEnabled == true
     }.getOrDefault(false)
 
-    fun isRunning(): Boolean = running
+    // A channel can die without a callback on some Samsung builds. Until a
+    // fresh channel is opened the transport cannot do anything, so do not
+    // report it as running.
+    fun isRunning(): Boolean = running && channel != null
 
     /** MAC of the peer in the current group, when one is formed. */
     fun peerMac(): String? = groupPeerMac
+
+    /** Remembers which P2P device belongs to a contact after a group forms. */
+    fun rememberPeer(contactId: String, address: String) {
+        if (contactId.isNotBlank() && address.isNotBlank()) {
+            knownAddresses[contactId] = address
+        }
+    }
 
     /** Owner/client role and group owner address, for diagnostics. */
     fun groupSummary(): String? {
@@ -153,7 +179,10 @@ class WifiP2pTransport(
 
     @Synchronized
     fun start() {
-        if (running) return
+        // A previous channel can die after the user rejects the system prompt.
+        // Treat "running without a channel" as stopped so the next attempt can
+        // open a fresh one instead of silently failing forever.
+        if (running && channel != null) return
         if (!supported()) {
             log("wifi direct: not supported")
             return
@@ -174,6 +203,18 @@ class WifiP2pTransport(
         val ch = runCatching {
             m.initialize(context, Looper.getMainLooper()) {
                 log("wifi direct: channel disconnected")
+                // A dead channel must not look like a running transport: the
+                // next dial would reuse it and fail without ever prompting.
+                running = false
+                published = false
+                publishing = false
+                setupRetryAt = 0L
+                pendingGroup?.complete(null)
+                pendingGroup = null
+                groupInfo = null
+                groupPeer = null
+                groupPeerMac = null
+                channel = null
             }
         }.onFailure {
             log("wifi direct: channel failed (${it.javaClass.simpleName}: ${it.message})")
@@ -212,6 +253,10 @@ class WifiP2pTransport(
 
     private fun publishService(m: WifiP2pManager, ch: WifiP2pManager.Channel) {
         if (published || publishing) return
+        // One request at a time. Each P2P API call can raise (and thereby
+        // dismiss) the system interface-approval dialog, so a burst of calls
+        // looks like the user refused and leaves P2P disabled.
+        if (System.currentTimeMillis() < setupRetryAt) return
         val service = WifiP2pDnsSdServiceInfo.newInstance(
             localContactId,
             SERVICE_TYPE,
@@ -225,6 +270,7 @@ class WifiP2pTransport(
                 object : WifiP2pManager.ActionListener {
                     override fun onSuccess() {
                         publishing = false
+                        setupRetryAt = 0L
                         if (discoverable()) {
                             published = true
                         } else {
@@ -242,6 +288,10 @@ class WifiP2pTransport(
                         // retries this call anyway.
                         if (reason != WifiP2pManager.BUSY) {
                             log("wifi direct: add local service failed ($reason)")
+                            // The system declined to create the interface
+                            // (usually a dismissed sharing-conflict dialog).
+                            // Asking again immediately just reopens it.
+                            setupRetryAt = System.currentTimeMillis() + SETUP_RETRY_MS
                         }
                     }
                 },
@@ -257,6 +307,9 @@ class WifiP2pTransport(
         running = false
         published = false
         publishing = false
+        // The radio was released deliberately (Wi-Fi off, settings change),
+        // so the next start may ask the system again.
+        setupRetryAt = 0L
         pendingGroup?.complete(null)
         pendingGroup = null
         groupInfo = null
@@ -278,6 +331,7 @@ class WifiP2pTransport(
         channel = null
         discovered.clear()
         names.clear()
+        knownAddresses.clear()
     }
 
     /**
@@ -292,36 +346,115 @@ class WifiP2pTransport(
             if (!running) return@withContext null
             val m = manager ?: return@withContext null
             val ch = channel ?: return@withContext null
+            knownAddresses[contactId]?.let { return@withContext it }
             cachedDevice(contactId)?.let { return@withContext it }
+            val deadline = System.currentTimeMillis() + timeoutMs
+            // The first P2P call makes the system ask to create the interface
+            // (and, on Samsung, to pause the "sharing" feature). That dialog
+            // must be the only pending P2P request, so wait for its answer
+            // here without issuing anything else.
+            if (!published) {
+                // A recent refusal is still cooling down. Do not put another
+                // dialog in front of the user on every upgrade tick.
+                if (System.currentTimeMillis() < setupRetryAt) return@withContext null
+                publishService(m, ch)
+                val approveUntil = minOf(deadline, System.currentTimeMillis() + SETUP_WAIT_MS)
+                log("wifi direct: waiting for system approval")
+                while (running && channel != null && !published &&
+                    System.currentTimeMillis() < approveUntil &&
+                    System.currentTimeMillis() >= setupRetryAt
+                ) {
+                    delay(250)
+                }
+                if (!published) {
+                    if (System.currentTimeMillis() < setupRetryAt) {
+                        log("wifi direct: setup not approved; backing off")
+                    }
+                    return@withContext null
+                }
+            }
             log("wifi direct: searching for $contactId")
             discoverFailureLogged = false
             val peers = java.util.concurrent.atomic.AtomicReference<WifiP2pDeviceList?>()
+            // One discovery round per search. Peer polling is enough to see
+            // the other phone arrive later; re-issuing discovery every second
+            // used to recreate the interface and re-prompt.
+            requestDiscovery(m, ch)
+            // One discoverPeers run lasts for the whole window. Restarting it
+            // every few seconds resets the scan, so a phone that appears a
+            // moment later was never reported.
             m.discoverPeers(ch, action("discover peers"))
-            val deadline = System.currentTimeMillis() + timeoutMs
-            var nextDiscoverAt = 0L
-            while (running && System.currentTimeMillis() < deadline) {
+            var nextPeerPollAt = 0L
+            val seen = LinkedHashSet<String>()
+            while (running && channel != null && System.currentTimeMillis() < deadline) {
                 val now = System.currentTimeMillis()
-                if (now >= nextDiscoverAt) {
-                    // addLocalService can answer BUSY while P2P is still
-                    // starting; retry it instead of staying invisible.
-                    publishService(m, ch)
-                    requestDiscovery(m, ch)
+                if (now >= nextPeerPollAt) {
                     m.requestPeers(ch) { peers.set(it) }
-                    nextDiscoverAt = now + 1_000
+                    nextPeerPollAt = now + 1_000
                 }
                 delay(250)
                 cachedDevice(contactId)?.let { return@withContext it }
                 // Samsung's DNS-SD service discovery often never answers,
                 // but peer discovery does. The P2P device name is the phone
                 // name, so use it as a hint; Noise still proves the identity.
-                peers.get()?.deviceList?.firstOrNull { device ->
-                    val name = device.deviceName ?: return@firstOrNull false
-                    name.contains(contactId) ||
-                        (expectedName != null && name.equals(expectedName, ignoreCase = true))
-                }?.deviceAddress?.let { return@withContext it }
+                val devices = peers.get()?.deviceList.orEmpty()
+                devices.forEach { device ->
+                    device.deviceName?.takeIf { it.isNotBlank() }?.let(seen::add)
+                }
+                exactDevice(devices, contactId, expectedName)?.let { return@withContext it }
+                uniqueModelMatch(devices, expectedName)?.let { return@withContext it }
+            }
+            if (seen.isNotEmpty()) {
+                log("wifi direct: no match for $contactId among ${seen.joinToString(" | ")}")
             }
             null
         }
+
+    /**
+     * The P2P device name is the phone's own name, while a contact alias can
+     * be the model ("Galaxy A07" versus "Faizan's A07"). Prefer an exact or
+     * substring match, then fall back to the model word shared by both.
+     */
+    private fun exactDevice(
+        devices: Collection<WifiP2pDevice>,
+        contactId: String,
+        expectedName: String?,
+    ): String? {
+        val expected = expectedName?.trim()?.takeIf { it.isNotEmpty() }
+        return devices.firstOrNull { device ->
+            val name = device.deviceName?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@firstOrNull false
+            name.contains(contactId) ||
+                (expected != null && (
+                    name.equals(expected, ignoreCase = true) ||
+                        name.contains(expected, ignoreCase = true) ||
+                        expected.contains(name, ignoreCase = true)
+                    ))
+        }?.deviceAddress
+    }
+
+    /**
+     * Two phones of the same model are indistinguishable by name, so only
+     * accept the model match when it is unique. Noise still proves identity
+     * after the group forms.
+     */
+    private fun uniqueModelMatch(
+        devices: Collection<WifiP2pDevice>,
+        expectedName: String?,
+    ): String? {
+        val model = modelToken(expectedName) ?: return null
+        return devices
+            .filter { modelToken(it.deviceName) == model }
+            .singleOrNull()
+            ?.deviceAddress
+    }
+
+    private fun modelToken(name: String?): String? = name
+        ?.lowercase()
+        ?.replace(Regex("[^a-z0-9]+"), " ")
+        ?.trim()
+        ?.substringAfterLast(' ')
+        ?.takeIf { it.isNotEmpty() }
 
     /**
      * P2P device addresses can be randomised and a stale cached address makes
@@ -340,6 +473,7 @@ class WifiP2pTransport(
     }
 
     private fun forgetDevice(contactId: String) {
+        knownAddresses.remove(contactId)
         discovered.forEach { (address, service) ->
             if (service.contactId == contactId) discovered.remove(address, service)
         }
@@ -559,6 +693,13 @@ class WifiP2pTransport(
                                     pendingGroup?.complete(info)
                                 }
                             }
+                            // As group owner there is no connect() call, so the
+                            // client's MAC only comes from the group record.
+                            m.requestGroupInfo(ch) { group ->
+                                group?.clientList?.firstOrNull()?.deviceAddress?.let {
+                                    groupPeerMac = it
+                                }
+                            }
                         } else if (groupInfo != null) {
                             // A disconnect only cancels a wait if a group was
                             // actually up. The framework also broadcasts
@@ -601,6 +742,10 @@ class WifiP2pTransport(
     companion object {
         private const val SERVICE_TYPE = "_mithaq._tcp"
         private const val SERVICE_TTL_MS = 3 * 60 * 1_000L
+        /** How long a search waits for the user to answer the setup dialog. */
+        private const val SETUP_WAIT_MS = 20_000L
+        /** Quiet period after the system refuses to create the interface. */
+        private const val SETUP_RETRY_MS = 60_000L
 
         /**
          * Android normally gives the P2P interface an address in this subnet.
@@ -608,8 +753,24 @@ class WifiP2pTransport(
          */
         fun isP2pRemote(host: String): Boolean {
             if (host.startsWith("192.168.49.")) return true
+            // A link-local IPv6 answer carries the interface that received it
+            // ("fe80::…%p2p-wlan0-0"). That is a P2P path even though the
+            // address family and subnet checks below only understand IPv4.
+            if (host.contains("%p2p", ignoreCase = true)) return true
             val target = runCatching { InetAddress.getByName(host) }.getOrNull()
                 ?: return false
+            if (target is java.net.Inet6Address) {
+                val scope = target.scopedInterface ?: target.scopeId
+                return when (scope) {
+                    is NetworkInterface -> scope.name.startsWith("p2p", ignoreCase = true)
+                    is String -> scope.startsWith("p2p", ignoreCase = true)
+                    is Int -> runCatching { NetworkInterface.getByIndex(scope) }
+                        .getOrNull()
+                        ?.name
+                        ?.startsWith("p2p", ignoreCase = true) == true
+                    else -> false
+                }
+            }
             val remote = target.address
             if (remote.size != 4) return false
             val interfaces = runCatching {
