@@ -405,3 +405,111 @@ Permissions:
   and revoking it hides them immediately.
 - App requesting a new permission is prompted again.
 - Removed permission returns empty instead of throwing.
+
+## MithaqDrop (nearby sharing)
+
+**Status:** not implemented. Idea captured 2026-12.
+
+### Goal
+
+Share a Mithaq identity with a phone that is physically close, the way
+NameDrop shares a contact card: hold the phones near each other, both confirm,
+and the device is added. The payload is the Mithaq identity (name, contact ID,
+ticket), with an optional "also save to phone contacts".
+
+### Trigger: BLE signal strength only
+
+- Proximity is estimated from Bluetooth LE RSSI. No NFC in the first version;
+  NFC tap is a separate future task.
+- **Active only while Mithaq is open, on any screen.** There is no dedicated
+  share screen and no background trigger: being anywhere in the app counts.
+- Enabling MithaqDrop also enables **Bluetooth** and **Turn on automatically**
+  (`bluetooth = true`, `autoBluetooth = true`), because the feature is
+  meaningless without the radio. Disabling MithaqDrop leaves those settings
+  as they are rather than silently turning Bluetooth back off.
+- No new background service. The existing foreground service keeps the
+  advertisement alive; the app only needs to scan faster while it is open.
+
+### Roles
+
+- **Initiator:** the phone with Mithaq open. It scans with the existing scan
+  boost, watches RSSI, and shows the share sheet when a peer stays strong for
+  a short window.
+- **Peer:** does not need to scan. It already advertises in the background and
+  accepts inbound connections. It receives the share offer through the
+  existing request path: an overlay while unlocked, a notification otherwise.
+- Both sides confirm. The peer must be unlocked before anything is added; a
+  locked phone gets no share screen.
+
+### Flow
+
+1. Both phones are near each other; Mithaq is open on the initiating phone.
+2. Strong RSSI for ~1-2 s (debounced) marks the closest peer.
+3. Initiator shows: peer name, device kind, and a short matching code, with
+   Share and Cancel.
+4. The peer receives the offer and sees the same name/code for confirmation.
+5. On both confirm, exchange identity and ticket over the existing transport
+   and add the contact. Optionally attach the Mithaq identity to a phone
+   contact.
+6. If either side cancels or the window expires, nothing changes.
+
+### What already exists
+
+- A foreground service started at boot that keeps a connectable BLE
+  advertisement alive, low power when the UI is not visible.
+- Bursty background scanning, with a fast scan boost while the Mithaq window
+  is in front.
+- The inbound request overlay/notification path.
+- Identity, tickets and the add-contact flow.
+- QR/invite codes as an always-available fallback.
+
+### What is missing
+
+- A share intent in the advertisement, so an open phone can tell a peer is
+  willing to be shared with rather than treating it as an ordinary dial.
+- RSSI threshold plus debounce and a "closest peer" selection.
+- The confirmation sheet on both sides.
+- A rotating ephemeral token while MithaqDrop is active, so the device is not
+  linkable across sessions before the user confirms.
+- Identity exchange restricted until both sides confirm.
+
+### Privacy and battery
+
+- Rotate the advertised token during a share window; do not expose the contact
+  ID or public key before confirmation.
+- Rate-limit offers and use a short window (about 30-60 s) so it cannot be
+  used to spam or enumerate nearby phones.
+- Scanning only runs while Mithaq is open, so the battery cost is bounded and
+  no always-on scan is introduced.
+- The stable per-key BLE tag used today is linkable over time; MithaqDrop
+  should not reuse it for the share offer.
+
+### Open questions
+
+- Must the peer also have Mithaq open, or is the existing background
+  advertisement enough? The first version assumes the peer can be closed.
+- What RSSI threshold and debounce are reliable across cases, hands and
+  orientation? Needs field tuning.
+- Should the share sheet appear automatically at strong signal, or only after
+  the user taps a "Share nearby" button that then lists the closest peer?
+- Does MithaqDrop share only the Mithaq identity, or also a phone contact card?
+- Should the match code be shown only for reassurance, or required to match?
+
+### Future: NFC tap
+
+Deferred. NFC would cover the asymmetric case (app open on one device only)
+via a Host Card Emulation service on the closed side, and a reader on the open
+side. It needs two NFC-capable phones to test, and Android does not allow a
+phone-to-phone NDEF launch with both apps closed. Not part of the BLE version.
+
+### Testing plan (when implemented)
+
+- Two phones near each other, app open on one; confirm the peer appears and
+  the offer reaches the closed phone.
+- Weak RSSI from across a room does not trigger; strong signal does.
+- Phone locked on the peer: no share screen, no add.
+- Cancel on either side; confirm nothing is added.
+- Window expiry; confirm no stale offer remains.
+- Revoke/disable MithaqDrop mid-window; confirm scanning stops.
+- Confirm the advertised token rotates and no identity is exposed before
+  confirmation.
