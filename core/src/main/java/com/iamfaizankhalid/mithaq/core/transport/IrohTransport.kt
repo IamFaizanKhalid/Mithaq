@@ -14,6 +14,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -68,29 +69,39 @@ class IrohTransport(
             try {
                 computer.iroh.IrohAndroid.installAndroidContext(context)
                 val key = loadOrCreateKey()
-                val bound = computer.iroh.Endpoint.bind(
-                    EndpointOptions(
-                        // The n0 preset bundles DNS/pkarr address discovery.
-                        // Mithaq exchanges tickets itself, so that discovery is
-                        // redundant and its background publish/lookup traffic
-                        // is what leaves the device without a user action.
-                        // Minimal keeps the crypto provider; relayMode below
-                        // still selects the default relays.
-                        preset = presetMinimal(),
-                        secretKey = key,
-                        alpns = listOf(ALPN),
-                        relayMode = if (relayEnabled && relayUrls.isNotEmpty()) {
-                            // The selected set is explicit, so a relay the user
-                            // unchecked is never probed or used.
-                            RelayMode.customFromUrls(relayUrls)
-                        } else {
-                            RelayMode.disabled()
-                        },
-                    ),
+                val options = EndpointOptions(
+                    // The n0 preset bundles DNS/pkarr address discovery.
+                    // Mithaq exchanges tickets itself, so that discovery is
+                    // redundant and its background publish/lookup traffic
+                    // is what leaves the device without a user action.
+                    // Minimal keeps the crypto provider; relayMode below
+                    // still selects the default relays.
+                    preset = presetMinimal(),
+                    secretKey = key,
+                    alpns = listOf(ALPN),
+                    relayMode = if (relayEnabled && relayUrls.isNotEmpty()) {
+                        // The selected set is explicit, so a relay the user
+                        // unchecked is never probed or used.
+                        RelayMode.customFromUrls(relayUrls)
+                    } else {
+                        RelayMode.disabled()
+                    },
                 )
+                // A random UDP port makes every stored ticket stale after a
+                // restart: the peer ID stays, but no advertised address is
+                // reachable. Pin the port so an old ticket still dials the
+                // same endpoint; fall back to an ephemeral port if the fixed
+                // one is taken by another app.
+                val bound = runCatching {
+                    computer.iroh.Endpoint.bind(options.copy(bindAddr = "$IROH_BIND_ADDRESS:$IROH_BIND_PORT"))
+                }.getOrElse {
+                    log("iroh: fixed UDP port $IROH_BIND_PORT unavailable (${it.message})")
+                    computer.iroh.Endpoint.bind(options)
+                }
                 endpoint = bound
                 ready.complete(true)
                 log("iroh: endpoint ${bound.id()}")
+                log("iroh: bound sockets ${bound.boundSockets()}")
                 acceptJob = scope.launch(Dispatchers.IO) { acceptLoop(bound, onIncoming) }
                 boundUdpPort(bound)?.let { port -> onBound?.invoke(port) }
             } catch (error: Throwable) {
@@ -243,7 +254,10 @@ class IrohTransport(
         log("iroh: dial relay=${address.relayUrl() ?: "none"} addrs=${address.directAddresses()}")
         val conn = bound.connect(address, ALPN)
         val bi = conn.openBi()
-        IrohChannel(conn, bi, scope, log).also { it.logPaths() }
+        IrohChannel(conn, bi, scope, log).also {
+            it.logPaths()
+            it.watchPaths()
+        }
     }
 
     fun stop() {
@@ -267,7 +281,9 @@ class IrohTransport(
                     if (!accepting.alpn().contentEquals(ALPN)) return@runCatching
                     val conn = accepting.connect()
                     val bi = conn.acceptBi()
-                    onIncoming(IrohChannel(conn, bi, scope, log))
+                    val channel = IrohChannel(conn, bi, scope, log)
+                    channel.watchPaths()
+                    onIncoming(channel)
                 }.onFailure {
                     log("iroh: inbound failed: ${it.javaClass.simpleName}: ${it.message}")
                 }
@@ -311,6 +327,16 @@ class IrohTransport(
 
     companion object {
         val ALPN: ByteArray = "mithaq/1".toByteArray(Charsets.US_ASCII)
+
+        /** IPv4 wildcard: the port that routers and tickets can rely on. */
+        const val IROH_BIND_ADDRESS = "0.0.0.0"
+
+        /**
+         * Stable UDP port, directly below the TCP port. Keeping it constant
+         * means a ticket learned on an earlier run still points at this
+         * endpoint after a restart or a network switch.
+         */
+        const val IROH_BIND_PORT = 47822
     }
 }
 
@@ -332,6 +358,7 @@ class IrohChannel(
     private val inbound = BytePipe()
     private val outbound = LinkedBlockingQueue<ByteArray>(256)
     private val closed = AtomicBoolean(false)
+    @Volatile private var lastLoggedPaths: String? = null
 
     /** True when iroh is currently carrying this stream over a relay. */
     val relayed: Boolean = runCatching {
@@ -355,7 +382,24 @@ class IrohChannel(
             val paths = connection.paths().joinToString(", ") {
                 "${it.remoteAddr}(selected=${it.isSelected},relay=${it.isRelay},ip=${it.isIp})"
             }
+            if (paths == lastLoggedPaths) return
+            lastLoggedPaths = paths
             log("iroh: paths [$paths]")
+        }
+    }
+
+    /**
+     * Re-samples the path list for the first two minutes. Hole punching runs
+     * in the background, so a direct path often appears well after the relay
+     * handshake that the initial sample sees.
+     */
+    fun watchPaths() {
+        scope.launch {
+            for (wait in longArrayOf(3_000, 7_000, 15_000, 30_000, 60_000)) {
+                delay(wait)
+                if (closed.get()) return@launch
+                logPaths()
+            }
         }
     }
 

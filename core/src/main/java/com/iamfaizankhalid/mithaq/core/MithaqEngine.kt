@@ -408,12 +408,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         nat.onUdpMapping = { mapping ->
             val host = mapping?.externalAddress
             if (host != null && mapping.externalPort in 1..65535) {
+                log("nat: udp mapping $host:${mapping.externalPort} via ${mapping.method}")
                 iroh.setExternalAddress(host, mapping.externalPort)
             } else {
                 iroh.clearExternalAddress()
             }
         }
         iroh.onBound = { port ->
+            log("iroh: udp bind port $port")
             nat.startUdp(port)
             nat.udpEndpoint()?.let { endpoint ->
                 iroh.setExternalAddress(endpoint.host, endpoint.port)
@@ -878,7 +880,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             stunPublicAtEpochMs = 0L
         }
         log(
-            "stun: public mapping ${if (result.publicAddress != null) "found" else "unavailable"}, " +
+            "stun: public mapping ${if (result.publicAddress != null) "found at ${result.publicAddress}" else "unavailable"}, " +
                 "nat=${result.nat} (${result.natConfidence.label})",
         )
         refresh()
