@@ -421,37 +421,82 @@ ticket), with an optional "also save to phone contacts".
 
 - Proximity is estimated from Bluetooth LE RSSI. No NFC in the first version;
   NFC tap is a separate future task.
-- **Active only while Mithaq is open, on any screen.** There is no dedicated
-  share screen and no background trigger: being anywhere in the app counts.
+- **Continuous scanning only while Mithaq is open, on any screen.** There is
+  no dedicated share screen: being anywhere in the app counts. The background
+  scan loop keeps its current low duty when the app is closed.
+- The other phone is not required to have Mithaq open. It already advertises
+  in the background and accepts inbound connections, so it can be detected
+  and prompted while the app is closed.
 - Enabling MithaqDrop also enables **Bluetooth** and **Turn on automatically**
   (`bluetooth = true`, `autoBluetooth = true`), because the feature is
   meaningless without the radio. Disabling MithaqDrop leaves those settings
   as they are rather than silently turning Bluetooth back off.
 - No new background service. The existing foreground service keeps the
-  advertisement alive; the app only needs to scan faster while it is open.
+  advertisement alive; the app only needs to scan continuously while it is
+  open.
+
+### Consent: decided on the receiving side, no advertisement flag
+
+The first version does **not** change the BLE advertisement. Today it already
+carries the L2CAP PSM, the per-key tag, the device kind and the display name,
+and it runs whether or not Mithaq is open. Adding a "MithaqDrop is on" flag
+would only reduce wasted offers; it would not add consent, because the target
+still has to approve.
+
+Instead, the willingness to be asked lives in the target's own settings:
+
+- Scanner has MithaqDrop on: continuous scan, proximity detection, and it
+  sends a distinct "share offer" frame over the existing connection.
+- Target receives the offer as a normal inbound connection. It then checks
+  **its own** MithaqDrop setting:
+  - on: show the full-screen approval (overlay first, see below),
+  - off: ignore it silently.
+- The advertisement stays byte-for-byte what it is today. Only a new offer
+  frame and a local check are added.
+
+If unsolicited offers from non-participants ever become a real annoyance, add
+the advertisement flag later as an optimisation. It is not needed for the
+first version.
 
 ### Roles
 
-- **Initiator:** the phone with Mithaq open. It scans with the existing scan
-  boost, watches RSSI, and shows the share sheet when a peer stays strong for
-  a short window.
-- **Peer:** does not need to scan. It already advertises in the background and
-  accepts inbound connections. It receives the share offer through the
-  existing request path: an overlay while unlocked, a notification otherwise.
-- Both sides confirm. The peer must be unlocked before anything is added; a
-  locked phone gets no share screen.
+- **Initiator:** the phone with Mithaq open. It scans continuously, watches
+  RSSI, and raises the full-screen approval when a peer stays strong for a
+  short window. Because only one side scans, there is exactly one initiator
+  and no duplicate prompts.
+- **Target:** does not need to scan and does not need Mithaq open. It already
+  advertises in the background and accepts inbound connections. With
+  MithaqDrop on it raises the same full-screen approval; with it off it
+  ignores the offer.
+- Both sides confirm. The target must be **unlocked** before anything is
+  added; a locked phone gets no share screen.
+
+### Background UI on the target
+
+`SYSTEM_ALERT_WINDOW` is granted on both test phones, and Android documents it
+as a background-activity-launch exemption. Still, Android 15+ blocks launches
+justified only by a non-visible window, so the safe order is:
+
+1. Show a compact visible overlay ("Device nearby - share?").
+2. Expand it into the full-screen approval in the same gesture.
+
+If the expansion is blocked by the OEM, the overlay stays usable and the tap
+opens the approval normally. Never depend on the auto-start alone.
 
 ### Flow
 
-1. Both phones are near each other; Mithaq is open on the initiating phone.
+1. Both phones are near each other. MithaqDrop is on for the target; Mithaq is
+   open on the initiating phone.
 2. Strong RSSI for ~1-2 s (debounced) marks the closest peer.
-3. Initiator shows: peer name, device kind, and a short matching code, with
-   Share and Cancel.
-4. The peer receives the offer and sees the same name/code for confirmation.
+3. Initiator shows the full-screen approval: peer name, device kind, and a
+   short matching code, with Share and Cancel.
+4. The target receives the share offer and raises the same approval (overlay
+   first if Mithaq is closed), with the same name and code.
 5. On both confirm, exchange identity and ticket over the existing transport
    and add the contact. Optionally attach the Mithaq identity to a phone
    contact.
-6. If either side cancels or the window expires, nothing changes.
+6. If either side cancels, the target has MithaqDrop off, the target is
+   locked, or the window expires, nothing changes.
 
 ### What already exists
 
@@ -465,35 +510,42 @@ ticket), with an optional "also save to phone contacts".
 
 ### What is missing
 
-- A share intent in the advertisement, so an open phone can tell a peer is
-  willing to be shared with rather than treating it as an ordinary dial.
+- A distinct "share offer" frame and a target-side check of its own
+  MithaqDrop setting. No advertisement change.
+- Continuous scanning (instead of the current bursts) while Mithaq is open and
+  MithaqDrop is on.
 - RSSI threshold plus debounce and a "closest peer" selection.
-- The confirmation sheet on both sides.
-- A rotating ephemeral token while MithaqDrop is active, so the device is not
-  linkable across sessions before the user confirms.
+- The full-screen approval on both sides, with the overlay-first path on a
+  closed target.
+- Rate limiting, a short offer window, and a rotating offer token per attempt,
+  so consecutive offers cannot be correlated by an observer.
 - Identity exchange restricted until both sides confirm.
 
 ### Privacy and battery
 
-- Rotate the advertised token during a share window; do not expose the contact
-  ID or public key before confirmation.
-- Rate-limit offers and use a short window (about 30-60 s) so it cannot be
-  used to spam or enumerate nearby phones.
-- Scanning only runs while Mithaq is open, so the battery cost is bounded and
-  no always-on scan is introduced.
-- The stable per-key BLE tag used today is linkable over time; MithaqDrop
-  should not reuse it for the share offer.
+- Do not expose the contact ID or public key before confirmation. The offer
+  frame carries only what the approval screen needs plus a short-lived token.
+- Rate-limit offers and use a short window (about 30-60 s) so the feature
+  cannot be used to spam or enumerate nearby phones.
+- Scanning runs only while Mithaq is open, so the battery cost is paid only by
+  the initiating side and no always-on scan is introduced. The target pays
+  nothing extra: it already advertises.
+- The stable per-key BLE tag used today is linkable over time. That is an
+  existing property of discovery, not something MithaqDrop makes worse, but
+  the share offer itself should not reuse the contact ID or key.
+- MithaqDrop off on the target means the offer produces no UI at all, so a
+  non-participant cannot be interrupted.
 
 ### Open questions
 
-- Must the peer also have Mithaq open, or is the existing background
-  advertisement enough? The first version assumes the peer can be closed.
 - What RSSI threshold and debounce are reliable across cases, hands and
   orientation? Needs field tuning.
-- Should the share sheet appear automatically at strong signal, or only after
+- Should the approval appear automatically at strong signal, or only after
   the user taps a "Share nearby" button that then lists the closest peer?
 - Does MithaqDrop share only the Mithaq identity, or also a phone contact card?
 - Should the match code be shown only for reassurance, or required to match?
+- Does the offer need a short-lived token in the frame itself, or is the
+  existing per-connection authentication enough?
 
 ### Future: NFC tap
 
@@ -504,12 +556,15 @@ phone-to-phone NDEF launch with both apps closed. Not part of the BLE version.
 
 ### Testing plan (when implemented)
 
-- Two phones near each other, app open on one; confirm the peer appears and
-  the offer reaches the closed phone.
+- Two phones near each other, Mithaq open on one; confirm the target is
+  detected with Mithaq closed and the offer reaches it.
+- Target with MithaqDrop off: confirm no UI appears and nothing is added.
 - Weak RSSI from across a room does not trigger; strong signal does.
-- Phone locked on the peer: no share screen, no add.
+- Target locked: no share screen, no add.
+- Mithaq closed on the initiator: confirm scanning stays at the current low
+  duty and no approval appears.
 - Cancel on either side; confirm nothing is added.
-- Window expiry; confirm no stale offer remains.
-- Revoke/disable MithaqDrop mid-window; confirm scanning stops.
-- Confirm the advertised token rotates and no identity is exposed before
-  confirmation.
+- Window expiry; confirm no stale offer remains on either phone.
+- Disable MithaqDrop mid-window; confirm scanning stops.
+- Confirm the advertisement is unchanged from today's build and that no
+  identity is exposed before confirmation.
