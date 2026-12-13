@@ -295,6 +295,7 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     BackHandler(enabled = tab != Tab.CONTACTS) { tab = Tab.CONTACTS }
     var showAdd by remember { mutableStateOf(false) }
+    var nameGroupingId by remember { mutableStateOf<String?>(null) }
     var showName by remember { mutableStateOf(false) }
     var showQr by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
@@ -912,12 +913,15 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 .sortedBy { it.displayName.lowercase() }
             ContactPickerDialog(
                 title = "Add ${device.displayName} to a contact",
-                explanation = "Choose an existing contact for this device, or keep it " +
-                    "separate. Backing out leaves it as its own contact.",
+                explanation = "Choose an existing contact for this device, or give it a " +
+                    "new contact name. Backing out leaves it as its own contact.",
                 people = people,
-                actionLabel = "Keep as a new contact",
-                onAction = { engine.dismissGrouping() },
-                onDismiss = { engine.dismissGrouping() },
+                actionLabel = "New contact",
+                onAction = { nameGroupingId = groupingId },
+                onDismiss = {
+                    nameGroupingId = null
+                    engine.dismissGrouping()
+                },
                 onPick = { person ->
                     engine.moveDeviceToPerson(groupingId, person.groupId)
                     engine.dismissGrouping()
@@ -925,6 +929,23 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 },
             )
         }
+    }
+
+    // "New contact" from the grouping step asks for the name this device should
+    // be stored under. The device is already its own contact, so this renames
+    // that contact instead of creating a second one.
+    nameGroupingId?.let { groupingId ->
+        val device = state.contacts.firstOrNull { it.contactId == groupingId }
+        PersonNameDialog(
+            current = device?.displayName.orEmpty(),
+            onDismiss = { nameGroupingId = null },
+            onSave = { name ->
+                engine.renamePerson(groupingId, name)
+                nameGroupingId = null
+                engine.dismissGrouping()
+                notify("Saved as $name")
+            },
+        )
     }
 
     // A phone held close while MithaqDrop is on. The sheet is only shown while

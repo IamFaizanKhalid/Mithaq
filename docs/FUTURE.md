@@ -258,9 +258,10 @@ On the requesting device (A), right after the request is sent:
 
 The ordinary add flow already ends with the same picker, without the
 **My devices** row: after a device is added, Mithaq offers the existing
-contacts and **Keep as a new contact**. Backing out leaves the device as its
-own contact, exactly as before. My devices adds the pinned ownership row to
-that step rather than introducing a second picker.
+contacts and **New contact**, which asks for the name to store the device
+under. Backing out leaves the device as its own contact with its default
+name, exactly as before. My devices adds the pinned ownership row to that
+step rather than introducing a second picker.
 
 On the approving device (B), the allow dialog gains the same destination
 selector, defaulting to **New contact**.
@@ -571,10 +572,10 @@ opens the approval normally. Never depend on the auto-start alone.
   second one.
 - A share, or an incoming offer that is allowed, ends with the same optional
   picker as the rest of the Add flow: the new device can be filed under an
-  existing contact, and backing out keeps it as its own contact. On the
-  approving phone the picker follows **Allow**; it is skipped when Mithaq is
-  not in front, so an approval from a notification does not open a dialog
-  later.
+  existing contact, named as a new contact, or left with its default name by
+  backing out. On the approving phone the picker follows **Allow**; it is
+  skipped when Mithaq is not in front, so an approval from a notification does
+  not open a dialog later.
 - Values above are the v1 defaults and are expected to be tuned in the field.
 
 ### Open questions

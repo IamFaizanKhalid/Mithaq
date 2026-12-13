@@ -928,8 +928,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
+    /**
+     * Renames a local contact. A device that is its own contact may not have a
+     * person row yet, so ensure one before renaming it.
+     */
     fun renamePerson(personId: String, name: String) {
-        persons.rename(personId, name)
+        val cleaned = name.trim().take(40)
+        if (cleaned.isEmpty()) return
+        persons.ensure(personId, cleaned)
+        persons.rename(personId, cleaned)
         refresh()
     }
 
