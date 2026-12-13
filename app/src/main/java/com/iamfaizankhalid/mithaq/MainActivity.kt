@@ -912,12 +912,16 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 .filter { it.groupId != groupingId && !it.blocked }
                 .sortedBy { it.displayName.lowercase() }
             ContactPickerDialog(
-                title = "Add ${device.displayName} to a contact",
-                explanation = "Choose an existing contact for this device, or give it a " +
-                    "new contact name. Backing out leaves it as its own contact.",
+                title = "Select contact",
+                explanation = "Choose an existing contact for ${device.displayName}, or " +
+                    "give it a new contact name. Skip leaves it as its own contact.",
                 people = people,
                 actionLabel = "New contact",
                 onAction = { nameGroupingId = groupingId },
+                onSkip = {
+                    nameGroupingId = null
+                    engine.dismissGrouping()
+                },
                 onDismiss = {
                     nameGroupingId = null
                     engine.dismissGrouping()

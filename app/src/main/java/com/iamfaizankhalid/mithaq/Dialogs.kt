@@ -1112,6 +1112,7 @@ internal fun ContactPickerDialog(
     people: List<ContactGroupView>,
     actionLabel: String = "",
     onAction: (() -> Unit)? = null,
+    onSkip: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onPick: (ContactGroupView) -> Unit,
 ) {
@@ -1140,6 +1141,15 @@ internal fun ContactPickerDialog(
                         style = MaterialTheme.typography.titleLarge,
                         modifier = Modifier.weight(1f),
                     )
+                    if (onSkip != null) {
+                        TextButton(onClick = onSkip) {
+                            Text(
+                                "Skip",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
                 }
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                     Text(
