@@ -314,4 +314,9 @@ data class EngineSnapshot(
     /** MithaqDrop is on: Mithaq looks for a phone held close while it is open. */
     val mithaqDrop: Boolean = false,
     val dropCandidate: DropCandidateView? = null,
+    /**
+     * A device that was just added or approved and can still be filed under an
+     * existing contact. Dismissing leaves it as its own contact.
+     */
+    val pendingGrouping: String? = null,
 )

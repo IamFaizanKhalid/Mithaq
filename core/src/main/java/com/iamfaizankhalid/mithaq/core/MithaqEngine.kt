@@ -104,6 +104,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     @Volatile
     private var dropCandidate: DropCandidateView? = null
+    /** A just-added device that may still be filed under an existing contact. */
+    @Volatile
+    private var pendingGrouping: String? = null
     private var dropTag = ""
     private var dropSinceEpochMs = 0L
     /** A tag the user just declined; do not ask again for a while. */
@@ -471,6 +474,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         nat.stop()
         ble.setDropMode(false)
         dropCandidate = null
+        pendingGrouping = null
         connections.stop()
         started = false
     }
@@ -967,6 +971,34 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun personIdOf(contactId: String): String? =
         contacts.get(contactId)?.let { it.personId.ifBlank { it.contactId } }
+
+    /**
+     * Offers the optional grouping step for a device that still sits in its
+     * own default contact. The device exists and its request is already sent,
+     * so this only changes how it is filed; dismissing keeps it separate.
+     */
+    fun offerGrouping(contactId: String) {
+        if (!uiVisible) return
+        val contact = contacts.get(contactId) ?: return
+        if (contact.blocked) return
+        if (personIdOf(contactId) != contactId) return
+        val hasOtherPeople = contacts.all()
+            .groupBy { it.personId.ifBlank { it.contactId } }
+            .any { (personId, devices) ->
+                personId != contactId &&
+                    !(persons.get(personId)?.blocked ?: devices.all { it.blocked })
+            }
+        if (!hasOtherPeople) return
+        pendingGrouping = contactId
+        refresh()
+    }
+
+    /** Leaves the just-added device as its own contact, as it was before. */
+    fun dismissGrouping() {
+        if (pendingGrouping == null) return
+        pendingGrouping = null
+        refresh()
+    }
 
     /** Splits one device out into its own local contact. */
     fun detachDevice(contactId: String) {
@@ -2196,7 +2228,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // Approve the devices first: a pending request is stored as blocked,
         // and the snapshot's person sync would otherwise copy that back onto
         // the person after the person was already unblocked.
-        devicesOf(personId).forEach { device ->
+        val approvedDevices = devicesOf(personId)
+        val wasRequest = approvedDevices.any { it.pendingIncoming || it.blocked }
+        approvedDevices.forEach { device ->
             contacts.approve(device.contactId)
             incomingDropOffers.remove(device.contactId)
             notifier.cancel(device.contactId)
@@ -2205,6 +2239,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         persons.setBlocked(personId, false)
         log("contact: approved $personId")
         refresh()
+        // Allowing a single new device is also an add: offer to file it under
+        // an existing contact. Multi-device contacts are already organised.
+        if (wasRequest && approvedDevices.size == 1) {
+            offerGrouping(approvedDevices.first().contactId)
+        }
     }
 
     /** The user denies or blocks this contact, covering every device. */
@@ -2507,6 +2546,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         dropDismissedUntil[tag] = System.currentTimeMillis() + DROP_DISMISS_MS
         log("mithaqdrop: offered to $name")
         refresh()
+        // A Drop share is an add too: offer to file the new device under an
+        // existing contact once the offer is on its way.
+        offerGrouping(contactId)
         return "Asked $name to allow the connection"
     }
 
@@ -3436,6 +3478,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             nat = lastNat,
             mithaqDrop = mithaqDrop,
             dropCandidate = dropCandidate,
+            pendingGrouping = pendingGrouping,
         )
     }
 
@@ -3462,6 +3505,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         nat = lastNat,
         mithaqDrop = mithaqDrop,
         dropCandidate = dropCandidate,
+        pendingGrouping = pendingGrouping,
     )
 
     companion object {

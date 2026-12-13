@@ -283,9 +283,6 @@ internal sealed interface ContactDestination {
     data class Device(val contactId: String) : ContactDestination
 }
 
-/** A device that was just added and can optionally join an existing contact. */
-private data class AddedDevice(val contactId: String, val displayName: String)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
@@ -298,7 +295,6 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     BackHandler(enabled = tab != Tab.CONTACTS) { tab = Tab.CONTACTS }
     var showAdd by remember { mutableStateOf(false) }
-    var addedDevice by remember { mutableStateOf<AddedDevice?>(null) }
     var showName by remember { mutableStateOf(false) }
     var showQr by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
@@ -330,12 +326,7 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     fun finishAdd(contactId: String, displayName: String) {
         showAdd = false
         notify("Added $displayName, asking them to allow the connection…")
-        val others = state.contactGroups.filter {
-            it.groupId != contactId && !it.blocked
-        }
-        if (others.isNotEmpty() && engine.personIdOf(contactId) == contactId) {
-            addedDevice = AddedDevice(contactId, displayName)
-        }
+        engine.offerGrouping(contactId)
     }
 
     /** Opens a contact, optionally stacked above whatever is already open. */
@@ -910,25 +901,30 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     }
 
     // Optional last step of the add flow: keep the new device on its own, or
-    // file it under an existing contact so its name and photo are shared.
-    addedDevice?.let { added ->
-        val people = state.contactGroups
-            .filter { it.groupId != added.contactId && !it.blocked }
-            .sortedBy { it.displayName.lowercase() }
-        ContactPickerDialog(
-            title = "Add ${added.displayName} to a contact",
-            explanation = "Choose an existing contact for this device, or keep it " +
-                "separate. Backing out leaves it as its own contact.",
-            people = people,
-            actionLabel = "Keep as a new contact",
-            onAction = { addedDevice = null },
-            onDismiss = { addedDevice = null },
-            onPick = { person ->
-                engine.moveDeviceToPerson(added.contactId, person.groupId)
-                addedDevice = null
-                notify("${added.displayName} added to ${person.displayName}")
-            },
-        )
+    // file it under an existing contact so its name and photo are shared. The
+    // engine raises this after an add and after an incoming request is
+    // allowed, so the step appears on both phones without extra wiring.
+    state.pendingGrouping?.let { groupingId ->
+        val device = state.contacts.firstOrNull { it.contactId == groupingId }
+        if (device != null) {
+            val people = state.contactGroups
+                .filter { it.groupId != groupingId && !it.blocked }
+                .sortedBy { it.displayName.lowercase() }
+            ContactPickerDialog(
+                title = "Add ${device.displayName} to a contact",
+                explanation = "Choose an existing contact for this device, or keep it " +
+                    "separate. Backing out leaves it as its own contact.",
+                people = people,
+                actionLabel = "Keep as a new contact",
+                onAction = { engine.dismissGrouping() },
+                onDismiss = { engine.dismissGrouping() },
+                onPick = { person ->
+                    engine.moveDeviceToPerson(groupingId, person.groupId)
+                    engine.dismissGrouping()
+                    notify("${device.displayName} added to ${person.displayName}")
+                },
+            )
+        }
     }
 
     // A phone held close while MithaqDrop is on. The sheet is only shown while

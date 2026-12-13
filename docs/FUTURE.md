@@ -552,10 +552,11 @@ opens the approval normally. Never depend on the auto-start alone.
 
 ### As implemented
 
-- Detection: strongest sighting at **-55 dBm or closer** for **1.2 s**, which
-  means the phones are essentially touching. A visible prompt survives a
-  **2 s** dip in signal; the same phone is not offered again for **2 minutes**
-  after Cancel.
+- Detection: a **1.5 s median** sighting at **-55 dBm or closer** for
+  **600 ms**, so bringing the phones together raises the prompt in about half
+  a second. A visible prompt is kept while the smoothed signal stays at or
+  above **-62 dBm** and clears after **4 s** without an advertisement. The
+  same phone is not offered again for **2 minutes** after Cancel.
 - The initiator sends BLE offer type `3` over the existing L2CAP connection,
   then the normal contact request with a boolean `drop` marker in the
   encrypted payload. No match code is generated or shown anywhere. The target
@@ -568,6 +569,12 @@ opens the approval normally. Never depend on the auto-start alone.
 - If both apps are open and both offer at once, tapping Share on a phone that
   already has the other's offer approves that offer instead of starting a
   second one.
+- A share, or an incoming offer that is allowed, ends with the same optional
+  picker as the rest of the Add flow: the new device can be filed under an
+  existing contact, and backing out keeps it as its own contact. On the
+  approving phone the picker follows **Allow**; it is skipped when Mithaq is
+  not in front, so an approval from a notification does not open a dialog
+  later.
 - Values above are the v1 defaults and are expected to be tuned in the field.
 
 ### Open questions
