@@ -7,7 +7,9 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Base64
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
 import com.iamfaizankhalid.mithaq.core.contacts.Contact
+import com.iamfaizankhalid.mithaq.core.contacts.ContactAddOutcome
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
@@ -1276,7 +1278,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * the peer's identity, so the usual contact request and approval flow runs
      * unchanged and no manual address entry is needed.
      */
-    suspend fun joinWithCode(code: String): Result<Contact> = runCatching {
+    suspend fun joinWithCode(code: String): Result<ContactAddOutcome> = runCatching {
         if (!options.rendezvous) throw java.io.IOException("Rendezvous is disabled in settings")
         val normalized = RendezvousClient.normalizeCode(code)
         if (!iroh.awaitReady(25_000)) throw java.io.IOException("Internet connection is not ready")
@@ -1306,6 +1308,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             is AddContactResult.AlreadyExists -> result.contact
             is AddContactResult.Invalid -> throw java.io.IOException(result.reason)
         }
+        val added = result is AddContactResult.Added
         contacts.setIroh(ticket.contactId, raw)
         log("pairing: claimed code for ${contact.displayName}")
         runCatching {
@@ -1316,7 +1319,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 announce = true,
             )
         }.onFailure { log("pairing: connect failed: ${it.message}") }
-        contact
+        ContactAddOutcome(contact, added)
     }.onFailure { log("pairing: ${it.message}") }
 
     // ---- Local hotspot ---------------------------------------------------------
@@ -1382,7 +1385,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * sends the usual contact request. The process stays on the hotspot network
      * long enough for the TCP dial to open.
      */
-    suspend fun joinHotspot(code: String): Result<Contact> = runCatching {
+    suspend fun joinHotspot(code: String): Result<ContactAddOutcome> = runCatching {
         val invite = HotspotCode.parse(code)
             ?: throw IOException("That is not a Mithaq hotspot code")
         if (invite.contactId == identity.contactId) {
@@ -1408,6 +1411,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             is AddContactResult.AlreadyExists -> result.contact
             is AddContactResult.Invalid -> throw IOException(result.reason)
         }
+        val added = result is AddContactResult.Added
         if (invite.host.isNotBlank() && invite.port in 1..65535) {
             contacts.updateEndpoint(contact.contactId, Endpoint(invite.host, invite.port))
         }
@@ -1420,7 +1424,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 announce = true,
             )
         }.onFailure { log("hotspot: connect failed: ${it.message}") }
-        contact
+        ContactAddOutcome(contact, added)
     }.onFailure { log("hotspot: ${it.message}") }
 
     // ---- Rendezvous servers ----------------------------------------------------
@@ -2057,7 +2061,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /** Connects to a Bluetooth-only peer found by the LE scan. */
-    suspend fun addBluetoothPeer(tag: String): String {
+    suspend fun addBluetoothPeer(tag: String): AddDeviceResult {
         val alreadyKnown = contacts.all().map { it.contactId }.toSet()
         val label = ble.freshest(tag, 60_000)?.name ?: "That device"
         var lastError = "Could not reach $label"
@@ -2071,30 +2075,55 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (contactId.isNotEmpty()) {
                 requestConnection(contactId)
                 refresh()
-                return if (contactId in alreadyKnown) "$name is already a contact"
-                else "Added $name, connection request sent"
+                return if (contactId in alreadyKnown) {
+                    AddDeviceResult(
+                        message = "$name is already a contact",
+                        contactId = contactId,
+                        displayName = name,
+                    )
+                } else {
+                    AddDeviceResult(
+                        message = "Added $name, connection request sent",
+                        contactId = contactId,
+                        displayName = name,
+                        added = true,
+                    )
+                }
             }
             lastError = name
             kotlinx.coroutines.delay(400)
         }
-        return lastError
+        return AddDeviceResult(lastError)
     }
 
     /** Adds a contact by dialing a LAN address directly (no invite code). */
-    suspend fun addByHost(host: String): String {
-        val peer = discovery.probeHost(host) ?: return "No Mithaq device answered at $host"
-        if (peer.contactId == identity.contactId) return "That is this device"
+    suspend fun addByHost(host: String): AddDeviceResult {
+        val peer = discovery.probeHost(host) ?: return AddDeviceResult(
+            "No Mithaq device answered at $host",
+        )
+        if (peer.contactId == identity.contactId) {
+            return AddDeviceResult("That is this device")
+        }
         return when (addNearby(peer.contactId)) {
             "ADDED" -> {
                 connections.requestReachability(peer.contactId)
-                "Added ${peer.displayName}"
+                AddDeviceResult(
+                    message = "Added ${peer.displayName}",
+                    contactId = peer.contactId,
+                    displayName = peer.displayName,
+                    added = true,
+                )
             }
             "EXISTS" -> {
                 connections.requestReachability(peer.contactId)
-                "${peer.displayName} is already a contact"
+                AddDeviceResult(
+                    message = "${peer.displayName} is already a contact",
+                    contactId = peer.contactId,
+                    displayName = peer.displayName,
+                )
             }
-            "SELF" -> "That is this device"
-            else -> "Could not add the device at $host"
+            "SELF" -> AddDeviceResult("That is this device")
+            else -> AddDeviceResult("Could not add the device at $host")
         }
     }
 

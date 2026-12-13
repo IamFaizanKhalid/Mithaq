@@ -262,8 +262,12 @@ internal fun AddContactDialog(
         if (host.isEmpty()) return
         scope.launch {
             val result = engine.addByHost(host)
-            onNotify(result)
-            if (result.startsWith("Added") || result.contains("already")) onDismiss()
+            if (result.added) {
+                onAdded(result.contactId, result.displayName)
+            } else {
+                onNotify(result.message)
+                if (result.contactId.isNotEmpty()) onDismiss()
+            }
         }
     }
 
@@ -271,9 +275,15 @@ internal fun AddContactDialog(
         busy = true
         scope.launch {
             engine.joinWithCode(code)
-                .onSuccess { contact ->
-                    onAdded(contact.contactId, contact.displayName)
-                    onNotify("Connecting to ${contact.displayName}…")
+                .onSuccess { outcome ->
+                    if (outcome.added) {
+                        engine.requestConnection(outcome.contact.contactId)
+                        onAdded(outcome.contact.contactId, outcome.contact.displayName)
+                    } else {
+                        engine.requestConnection(outcome.contact.contactId)
+                        onNotify("${outcome.contact.displayName} is already a contact")
+                        onDismiss()
+                    }
                 }
                 .onFailure { onNotify(it.message ?: "Could not use that code") }
             busy = false
@@ -281,15 +291,15 @@ internal fun AddContactDialog(
     }
 
     fun addByInvite() {
-        onDismiss()
         when (val result = engine.addContact(invite.trim())) {
             is AddContactResult.Added -> {
                 engine.requestConnection(result.contact.contactId)
-                onNotify("Added ${result.contact.displayName}, asking them to allow the connection…")
+                onAdded(result.contact.contactId, result.contact.displayName)
             }
             is AddContactResult.AlreadyExists -> {
                 engine.requestConnection(result.contact.contactId)
                 onNotify("${result.contact.displayName} is already a contact")
+                onDismiss()
             }
             is AddContactResult.Invalid -> onNotify(result.reason)
         }
@@ -568,7 +578,12 @@ internal fun NearbySection(
                     onAdd = if (known == null || known.removedByPeer || known.rejected) {
                         {
                             scope.launch {
-                                onNotify(engine.addBluetoothPeer(peer.tag))
+                                val result = engine.addBluetoothPeer(peer.tag)
+                                if (result.added) {
+                                    onAdded(result.contactId, result.displayName)
+                                } else {
+                                    onNotify(result.message)
+                                }
                             }
                         }
                     } else {

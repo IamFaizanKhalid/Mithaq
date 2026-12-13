@@ -256,6 +256,12 @@ On the requesting device (A), right after the request is sent:
 - the request is already sent, so backing out changes nothing: the device
   stays a normal pending contact, as it does today.
 
+The ordinary add flow already ends with the same picker, without the
+**My devices** row: after a device is added, Mithaq offers the existing
+contacts and **Keep as a new contact**. Backing out leaves the device as its
+own contact, exactly as before. My devices adds the pinned ownership row to
+that step rather than introducing a second picker.
+
 On the approving device (B), the allow dialog gains the same destination
 selector, defaulting to **New contact**.
 

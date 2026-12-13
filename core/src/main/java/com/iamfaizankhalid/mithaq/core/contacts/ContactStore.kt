@@ -842,6 +842,24 @@ sealed interface AddContactResult {
     data class Invalid(val reason: String) : AddContactResult
 }
 
+/**
+ * Outcome of adding a device found by address or Bluetooth. [added] is false
+ * when the device was already a contact, so the UI does not ask where to file
+ * an existing device again.
+ */
+data class AddDeviceResult(
+    val message: String,
+    val contactId: String = "",
+    val displayName: String = "",
+    val added: Boolean = false,
+)
+
+/** A contact returned with a pairing code, plus whether it was new. */
+data class ContactAddOutcome(
+    val contact: Contact,
+    val added: Boolean,
+)
+
 object InviteCode {
     private const val PREFIX = "MTHQ1."
 

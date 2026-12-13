@@ -283,6 +283,9 @@ internal sealed interface ContactDestination {
     data class Device(val contactId: String) : ContactDestination
 }
 
+/** A device that was just added and can optionally join an existing contact. */
+private data class AddedDevice(val contactId: String, val displayName: String)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
@@ -295,6 +298,7 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     BackHandler(enabled = tab != Tab.CONTACTS) { tab = Tab.CONTACTS }
     var showAdd by remember { mutableStateOf(false) }
+    var addedDevice by remember { mutableStateOf<AddedDevice?>(null) }
     var showName by remember { mutableStateOf(false) }
     var showQr by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
@@ -316,6 +320,22 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
 
     fun popContactNav() {
         contactNav = contactNav.dropLast(1)
+    }
+
+    /**
+     * Ends the add flow. The device is already a contact and its request is
+     * already sent, so backing out of the optional grouping step leaves it as
+     * its own contact exactly as before.
+     */
+    fun finishAdd(contactId: String, displayName: String) {
+        showAdd = false
+        notify("Added $displayName, asking them to allow the connection…")
+        val others = state.contactGroups.filter {
+            it.groupId != contactId && !it.blocked
+        }
+        if (others.isNotEmpty() && engine.personIdOf(contactId) == contactId) {
+            addedDevice = AddedDevice(contactId, displayName)
+        }
     }
 
     /** Opens a contact, optionally stacked above whatever is already open. */
@@ -593,8 +613,14 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             scope.launch {
                 notify("Joining the hotspot…")
                 engine.joinHotspot(text)
-                    .onSuccess { contact ->
-                        notify("Joined and added ${contact.displayName}, asking them to allow the connection…")
+                    .onSuccess { outcome ->
+                        if (outcome.added) {
+                            engine.requestConnection(outcome.contact.contactId)
+                            finishAdd(outcome.contact.contactId, outcome.contact.displayName)
+                        } else {
+                            engine.requestConnection(outcome.contact.contactId)
+                            notify("${outcome.contact.displayName} is already a contact")
+                        }
                     }
                     .onFailure { notify(it.message ?: "Could not use that hotspot code") }
             }
@@ -603,7 +629,7 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         when (val result = engine.addContact(text.trim())) {
             is AddContactResult.Added -> {
                 engine.requestConnection(result.contact.contactId)
-                notify("Added ${result.contact.displayName}, asking them to allow the connection…")
+                finishAdd(result.contact.contactId, result.contact.displayName)
             }
             is AddContactResult.AlreadyExists -> {
                 engine.requestConnection(result.contact.contactId)
@@ -878,12 +904,30 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                     cameraPermission.launch(Manifest.permission.CAMERA)
                 }
             },
-            onAdded = { id, name ->
-                showAdd = false
-                engine.requestConnection(id)
-                notify("Added $name, asking them to allow the connection…")
-            },
+            onAdded = { id, name -> finishAdd(id, name) },
             onNotify = ::notify,
+        )
+    }
+
+    // Optional last step of the add flow: keep the new device on its own, or
+    // file it under an existing contact so its name and photo are shared.
+    addedDevice?.let { added ->
+        val people = state.contactGroups
+            .filter { it.groupId != added.contactId && !it.blocked }
+            .sortedBy { it.displayName.lowercase() }
+        ContactPickerDialog(
+            title = "Add ${added.displayName} to a contact",
+            explanation = "Choose an existing contact for this device, or keep it " +
+                "separate. Backing out leaves it as its own contact.",
+            people = people,
+            actionLabel = "Keep as a new contact",
+            onAction = { addedDevice = null },
+            onDismiss = { addedDevice = null },
+            onPick = { person ->
+                engine.moveDeviceToPerson(added.contactId, person.groupId)
+                addedDevice = null
+                notify("${added.displayName} added to ${person.displayName}")
+            },
         )
     }
 
