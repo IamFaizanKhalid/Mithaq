@@ -11,8 +11,11 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.iamfaizankhalid.mithaq.core.device.DeviceKind
+import com.iamfaizankhalid.mithaq.iconRes
 import kotlin.math.roundToInt
 
 /**
@@ -22,13 +25,22 @@ import kotlin.math.roundToInt
  * notifier keeps posting a normal notification instead. Requests that arrive
  * while a card is already open wait in a queue, and cards for requests that
  * were handled elsewhere are removed by [sync].
+ *
+ * A MithaqDrop offer gets a full-screen NameDrop-style approval instead of the
+ * compact card. It still needs the phone to be unlocked, because the overlay
+ * window is not shown over the lock screen.
  */
 object RequestPopup {
 
     private const val PREFS = "mithaq_request_popup"
     private const val KEY_ENABLED = "enabled"
 
-    private data class Request(val personId: String, val name: String)
+    private data class Request(
+        val personId: String,
+        val name: String,
+        val deviceKind: DeviceKind,
+        val dropOffer: Boolean,
+    )
 
     data class Callbacks(
         val onAllow: (String) -> Unit,
@@ -59,11 +71,18 @@ object RequestPopup {
         if (!enabled) dismissAll(context)
     }
 
-    fun show(context: Context, personId: String, name: String, callbacks: Callbacks) {
+    fun show(
+        context: Context,
+        personId: String,
+        name: String,
+        deviceKind: DeviceKind = DeviceKind.UNKNOWN,
+        dropOffer: Boolean = false,
+        callbacks: Callbacks,
+    ) {
         if (!isEnabled(context) || !Settings.canDrawOverlays(context)) return
         this.callbacks = callbacks
         if (current?.personId == personId || queue.any { it.personId == personId }) return
-        queue.addLast(Request(personId, name))
+        queue.addLast(Request(personId, name, deviceKind, dropOffer))
         if (current == null) showNext(context.applicationContext)
     }
 
@@ -108,6 +127,201 @@ object RequestPopup {
         val density = context.resources.displayMetrics.density
         fun dp(value: Int): Int = (value * density).roundToInt()
 
+        val view = if (next.dropOffer) {
+            dropView(context, next, surface, onSurface, secondary, primary, onPrimary, error, density)
+        } else {
+            compactView(context, next, surface, onSurface, secondary, primary, onPrimary, error, density)
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            },
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        )
+        val added = runCatching {
+            windowManager.addView(view, params)
+        }.isSuccess
+        if (!added) {
+            current = null
+            if (queue.isNotEmpty()) showNext(context)
+            return
+        }
+        root = view
+    }
+
+    private fun actionButton(
+        context: Context,
+        label: String,
+        color: Int,
+        density: Float,
+        background: GradientDrawable? = null,
+        onClick: () -> Unit,
+    ): TextView = TextView(context).apply {
+        val dp = { value: Int -> (value * density).roundToInt() }
+        text = label
+        textSize = 16f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(color)
+        gravity = Gravity.CENTER
+        setPadding(dp(20), dp(16), dp(20), dp(16))
+        if (background != null) this.background = background
+        isClickable = true
+        setOnClickListener { onClick() }
+    }
+
+    /** NameDrop-style full screen used for MithaqDrop offers only. */
+    private fun dropView(
+        context: Context,
+        next: Request,
+        surface: Int,
+        onSurface: Int,
+        secondary: Int,
+        primary: Int,
+        onPrimary: Int,
+        error: Int,
+        density: Float,
+    ): FrameLayout {
+        fun dp(value: Int): Int = (value * density).roundToInt()
+        val column = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(28), dp(36), dp(28), dp(24))
+            setBackgroundColor(surface)
+        }
+        column.addView(
+            TextView(context).apply {
+                text = "MithaqDrop"
+                textSize = 14f
+                letterSpacing = 0.08f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(primary)
+                gravity = Gravity.CENTER
+            },
+        )
+
+        val center = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 0)
+        }
+        center.addView(
+            ImageView(context).apply {
+                setImageResource(next.deviceKind.iconRes())
+                setColorFilter(secondary)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            },
+            LinearLayout.LayoutParams(dp(96), dp(96)),
+        )
+        center.addView(
+            TextView(context).apply {
+                text = next.name
+                textSize = 30f
+                typeface = Typeface.create(Typeface.SERIF, Typeface.NORMAL)
+                setTextColor(onSurface)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(24), 0, 0)
+            },
+        )
+        center.addView(
+            TextView(context).apply {
+                text = "wants to connect"
+                textSize = 17f
+                setTextColor(secondary)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(8), 0, 0)
+            },
+        )
+        center.addView(
+            TextView(context).apply {
+                text = "Nothing is shared until you allow it."
+                textSize = 13f
+                setTextColor(secondary)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(22), 0, 0)
+            },
+        )
+        column.addView(
+            center,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            ),
+        )
+
+        val actions = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val decline = actionButton(context, "Decline", error, density) {
+            val id = next.personId
+            dismiss(context)
+            callbacks?.onReject?.invoke(id)
+        }
+        actions.addView(
+            decline,
+            LinearLayout.LayoutParams(0, dp(56), 1f).apply {
+                rightMargin = dp(8)
+            },
+        )
+        val allow = actionButton(
+            context,
+            "Allow",
+            onPrimary,
+            density,
+            GradientDrawable().apply {
+                cornerRadius = dp(28).toFloat()
+                setColor(primary)
+            },
+        ) {
+            val id = next.personId
+            dismiss(context)
+            callbacks?.onAllow?.invoke(id)
+        }
+        actions.addView(
+            allow,
+            LinearLayout.LayoutParams(0, dp(56), 1f).apply {
+                leftMargin = dp(8)
+            },
+        )
+        column.addView(
+            actions,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+
+        return FrameLayout(context).apply {
+            addView(
+                column,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
+    }
+
+    /** Compact card kept for ordinary connection requests. */
+    private fun compactView(
+        context: Context,
+        next: Request,
+        surface: Int,
+        onSurface: Int,
+        secondary: Int,
+        primary: Int,
+        onPrimary: Int,
+        error: Int,
+        density: Float,
+    ): FrameLayout {
+        fun dp(value: Int): Int = (value * density).roundToInt()
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(22), dp(24), dp(14))
@@ -116,12 +330,11 @@ object RequestPopup {
                 setColor(surface)
                 setStroke(
                     dp(1),
-                    Color.parseColor(if (dark) "#2E4037" else "#D8D1C3"),
+                    Color.parseColor(if (isDark(context)) "#2E4037" else "#D8D1C3"),
                 )
             }
             elevation = dp(16).toFloat()
         }
-
         card.addView(
             TextView(context).apply {
                 text = "Connection request"
@@ -150,41 +363,25 @@ object RequestPopup {
         val actions = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
-            setPadding(0, 0, 0, 0)
         }
-        fun action(
-            label: String,
-            color: Int,
-            background: GradientDrawable? = null,
-            onClick: () -> Unit,
-        ): TextView = TextView(context).apply {
-            text = label
-            textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(color)
-            gravity = Gravity.CENTER
-            setPadding(dp(20), dp(12), dp(20), dp(12))
-            if (background != null) this.background = background
-            isClickable = true
-            setOnClickListener { onClick() }
-        }
-
         actions.addView(
-            action("Later", secondary) {
+            actionButton(context, "Later", secondary, density) {
                 dismiss(context)
             },
         )
         actions.addView(
-            action("Reject", error) {
+            actionButton(context, "Reject", error, density) {
                 val id = next.personId
                 dismiss(context)
                 callbacks?.onReject?.invoke(id)
             },
         )
         actions.addView(
-            action(
+            actionButton(
+                context,
                 "Allow",
                 onPrimary,
+                density,
                 GradientDrawable().apply {
                     cornerRadius = dp(22).toFloat()
                     setColor(primary)
@@ -197,9 +394,8 @@ object RequestPopup {
         )
         card.addView(actions)
 
-        val view = FrameLayout(context).apply {
+        return FrameLayout(context).apply {
             setBackgroundColor(Color.argb(0x73, 0, 0, 0))
-            setOnClickListener { }
             addView(
                 card,
                 FrameLayout.LayoutParams(
@@ -212,26 +408,9 @@ object RequestPopup {
                 },
             )
         }
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_PHONE
-            },
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT,
-        )
-        val added = runCatching {
-            windowManager.addView(view, params)
-        }.isSuccess
-        if (!added) {
-            current = null
-            if (queue.isNotEmpty()) showNext(context)
-            return
-        }
-        root = view
     }
+
+    private fun isDark(context: Context): Boolean =
+        (context.resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 }

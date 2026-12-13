@@ -8,6 +8,7 @@ import android.os.RemoteException
 import com.iamfaizankhalid.mithaq.core.AppConnectionType
 import com.iamfaizankhalid.mithaq.core.MithaqAppCallback
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
+import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback
 import com.iamfaizankhalid.mithaq.sdk.IMithaqService
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
@@ -242,6 +243,10 @@ class MithaqService : Service() {
                         context = this@MithaqService,
                         personId = person.groupId,
                         name = person.displayName,
+                        deviceKind = person.devices.firstOrNull {
+                            it.deviceKind != DeviceKind.UNKNOWN
+                        }?.deviceKind ?: DeviceKind.UNKNOWN,
+                        dropOffer = person.dropOffer,
                         callbacks = RequestPopup.Callbacks(
                             onAllow = { engine.approvePerson(it) },
                             onReject = { engine.rejectPerson(it) },

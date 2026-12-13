@@ -378,6 +378,18 @@ internal fun SettingsScreen(
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
+                    title = "MithaqDrop",
+                    subtitle = if (state.mithaqDrop) {
+                        "On · share with a phone held close while Mithaq is open"
+                    } else {
+                        "Share with a phone held close; keeps Bluetooth on"
+                    },
+                    enabled = state.mithaqDrop,
+                    onEnabled = { engine.setMithaqDrop(it) },
+                    iconRes = R.drawable.ic_radar,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                TransportToggle(
                     title = "Wi-Fi",
                     subtitle = "Same network and direct Wi-Fi",
                     enabled = state.options.wifi,

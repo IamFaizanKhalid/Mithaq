@@ -513,6 +513,15 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         }
     }
 
+    // MithaqDrop watches Bluetooth signal strength more often than the nearby
+    // list. It is a local check, so it does not add network traffic.
+    LaunchedEffect(Unit) {
+        while (true) {
+            engine.mithaqDropTick()
+            delay(700)
+        }
+    }
+
     // If our QR is open and someone connects, close it and show the contact.
     LaunchedEffect(showQr, state.sessions) {
         if (!showQr) return@LaunchedEffect
@@ -875,6 +884,20 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 notify("Added $name, asking them to allow the connection…")
             },
             onNotify = ::notify,
+        )
+    }
+
+    // A phone held close while MithaqDrop is on. The sheet is only shown while
+    // the app is in front, so it can be a real dialog instead of an overlay.
+    state.dropCandidate?.let { candidate ->
+        MithaqDropDialog(
+            candidate = candidate,
+            onShare = {
+                scope.launch {
+                    notify(engine.shareDrop(candidate.tag))
+                }
+            },
+            onDismiss = { engine.dismissDrop(candidate.tag) },
         )
     }
 

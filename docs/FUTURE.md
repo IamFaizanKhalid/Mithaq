@@ -408,7 +408,7 @@ Permissions:
 
 ## MithaqDrop (nearby sharing)
 
-**Status:** not implemented. Idea captured 2026-12.
+**Status:** implemented 2026-12 as the BLE v1. NFC remains deferred.
 
 ### Goal
 
@@ -488,14 +488,15 @@ opens the approval normally. Never depend on the auto-start alone.
 1. Both phones are near each other. MithaqDrop is on for the target; Mithaq is
    open on the initiating phone.
 2. Strong RSSI for ~1-2 s (debounced) marks the closest peer.
-3. Initiator shows the full-screen approval: peer name, device kind, and a
-   short matching code, with Share and Cancel.
-4. The target receives the share offer and raises the same approval (overlay
-   first if Mithaq is closed), with the same name and code.
+3. Initiator shows the full-screen approval: a large device icon, the peer
+   name, and Share and Cancel. There is no match code to compare.
+4. The target receives the share offer and raises the same full-screen
+   "wants to connect" approval (overlay first if Mithaq is closed), with the
+   same name and icon.
 5. On both confirm, exchange identity and ticket over the existing transport
    and add the contact. Optionally attach the Mithaq identity to a phone
    contact.
-6. If either side cancels, the target has MithaqDrop off, the target is
+6. If either side declines, the target has MithaqDrop off, the target is
    locked, or the window expires, nothing changes.
 
 ### What already exists
@@ -536,6 +537,26 @@ opens the approval normally. Never depend on the auto-start alone.
 - MithaqDrop off on the target means the offer produces no UI at all, so a
   non-participant cannot be interrupted.
 
+### As implemented
+
+- Detection: strongest sighting at **-55 dBm or closer** for **1.2 s**, which
+  means the phones are essentially touching. A visible prompt survives a
+  **2 s** dip in signal; the same phone is not offered again for **2 minutes**
+  after Cancel.
+- The initiator sends BLE offer type `3` over the existing L2CAP connection,
+  then the normal contact request with a boolean `drop` marker in the
+  encrypted payload. No match code is generated or shown anywhere. The target
+  checks its own setting and ignores the offer silently when it is off.
+- Both sides see a full-screen approval: the initiator gets a minimal
+  "Share your contact" screen with the device icon, name, Cancel and Share;
+  the target gets a "wants to connect" screen with the same icon and name,
+  Decline and Allow. A locked target gets no visible share screen
+  (notification fallback); the screen appears when the phone is unlocked.
+- If both apps are open and both offer at once, tapping Share on a phone that
+  already has the other's offer approves that offer instead of starting a
+  second one.
+- Values above are the v1 defaults and are expected to be tuned in the field.
+
 ### Open questions
 
 - What RSSI threshold and debounce are reliable across cases, hands and
@@ -543,7 +564,6 @@ opens the approval normally. Never depend on the auto-start alone.
 - Should the approval appear automatically at strong signal, or only after
   the user taps a "Share nearby" button that then lists the closest peer?
 - Does MithaqDrop share only the Mithaq identity, or also a phone contact card?
-- Should the match code be shown only for reassurance, or required to match?
 - Does the offer need a short-lived token in the frame itself, or is the
   existing per-connection authentication enough?
 

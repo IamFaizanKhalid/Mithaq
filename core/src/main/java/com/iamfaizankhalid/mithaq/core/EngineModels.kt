@@ -118,6 +118,8 @@ data class ContactView(
     val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
     val personId: String = "",
     val personName: String = "",
+    /** This pending request arrived as a MithaqDrop offer. */
+    val dropOffer: Boolean = false,
 )
 
 /**
@@ -148,6 +150,7 @@ data class ContactGroupView(
     val addedAtEpochMs: Long = 0L,
     val lastConnectedAtEpochMs: Long = 0L,
     val commonApps: List<String> = emptyList(),
+    val dropOffer: Boolean = false,
 )
 
 data class BluetoothPeerView(
@@ -157,6 +160,17 @@ data class BluetoothPeerView(
     val tag: String,
     val kind: DeviceKind = DeviceKind.UNKNOWN,
     val knownContactId: String?,
+    val rssi: Int = 0,
+)
+
+/**
+ * A phone held close enough for MithaqDrop. The approval screen shows only
+ * the device name and kind, the way NameDrop does.
+ */
+data class DropCandidateView(
+    val tag: String,
+    val displayName: String,
+    val kind: DeviceKind,
 )
 
 data class AppView(
@@ -297,4 +311,7 @@ data class EngineSnapshot(
     val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
     /** Last explicit NAT/STUN diagnostic snapshot, if a test was run. */
     val nat: NatDiagnostics? = null,
+    /** MithaqDrop is on: Mithaq looks for a phone held close while it is open. */
+    val mithaqDrop: Boolean = false,
+    val dropCandidate: DropCandidateView? = null,
 )

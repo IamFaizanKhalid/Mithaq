@@ -89,6 +89,28 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     @Volatile
     private var discoverable: Boolean = prefs.getBoolean(KEY_DISCOVERABLE, true)
 
+    /**
+     * MithaqDrop: while the app is open, scan continuously and offer to share
+     * when another phone is held close. Off by default because it means a
+     * continuous Bluetooth scan. Enabling it also turns Bluetooth on.
+     */
+    @Volatile
+    private var mithaqDrop: Boolean = prefs.getBoolean(KEY_MITHAQ_DROP, false)
+
+    @Volatile
+    private var uiVisible = false
+
+    @Volatile
+    private var dropCandidate: DropCandidateView? = null
+    private var dropTag = ""
+    private var dropSinceEpochMs = 0L
+    /** Last time the candidate was actually seen; a short dip keeps the prompt. */
+    private var dropLastSeenEpochMs = 0L
+    /** A tag the user just declined; do not ask again for a while. */
+    private val dropDismissedUntil = ConcurrentHashMap<String, Long>()
+    /** Inbound MithaqDrop offers waiting for approval. */
+    private val incomingDropOffers = ConcurrentHashMap.newKeySet<String>()
+
     @Volatile
     private var options: ConnectionOptions = ConnectionOptions(
         bluetooth = prefs.getBoolean(KEY_USE_BLUETOOTH, true),
@@ -191,6 +213,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         iroh = iroh,
         localIrohTicket = { localIrohTicket() },
         pairingOpen = ::pairingOpen,
+        dropEnabled = { mithaqDrop },
         localCard = { inviteCode() },
         discoverable = ::isVisible,
         scope = scope,
@@ -446,6 +469,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         hotspot.stop()
         hotspotSharing = false
         nat.stop()
+        ble.setDropMode(false)
+        dropCandidate = null
         connections.stop()
         started = false
     }
@@ -2013,8 +2038,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         connections.restartBluetooth()
         contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         discovery.prune(NEARBY_TTL_MS)
+        scanDrop()
         refresh()
         scope.launch { discovery.announce() }
+    }
+
+    /**
+     * The faster MithaqDrop loop. It only looks at Bluetooth signal strength,
+     * so it can run more often than the nearby list without broadcasting.
+     */
+    fun mithaqDropTick() {
+        if (!started) return
+        scanDrop()
     }
 
     /** Retries nearby transports after runtime permissions are granted. */
@@ -2110,6 +2145,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             val pending = device.pendingIncoming || device.pendingOutgoing
             if (blocked && pending) {
                 contacts.deny(device.contactId)
+                incomingDropOffers.remove(device.contactId)
                 notifier.cancel(device.contactId)
                 connections.sendContactDecision(device.contactId, approved = false)
             } else {
@@ -2135,6 +2171,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // the person after the person was already unblocked.
         devicesOf(personId).forEach { device ->
             contacts.approve(device.contactId)
+            incomingDropOffers.remove(device.contactId)
             notifier.cancel(device.contactId)
             connections.sendContactDecision(device.contactId, approved = true)
         }
@@ -2148,6 +2185,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         persons.setBlocked(personId, true)
         devicesOf(personId).forEach { device ->
             contacts.deny(device.contactId)
+            incomingDropOffers.remove(device.contactId)
             notifier.cancel(device.contactId)
             connections.sendContactDecision(device.contactId, approved = false)
         }
@@ -2162,6 +2200,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun rejectPerson(personId: String) {
         devicesOf(personId).forEach { device ->
             contacts.reject(device.contactId)
+            incomingDropOffers.remove(device.contactId)
             notifier.cancel(device.contactId)
             connections.sendContactDecision(device.contactId, approved = false)
         }
@@ -2285,9 +2324,153 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     /**
      * The Mithaq window became visible or hidden. Discovery is fast only while
      * somebody can actually see the nearby list; a dial boosts it separately.
+     * MithaqDrop also only runs while the app is open.
      */
     fun setUiVisible(visible: Boolean) {
+        uiVisible = visible
         ble.setUiVisible(visible)
+        ble.setDropMode(mithaqDrop && visible)
+        if (!visible) {
+            clearDropCandidate()
+        } else {
+            scanDrop()
+        }
+    }
+
+    /**
+     * Turns MithaqDrop on or off. On forces Bluetooth and its auto-enable
+     * option on, because proximity sharing is meaningless without the radio.
+     * Turning it off does not turn Bluetooth back off behind the user's back.
+     */
+    fun setMithaqDrop(enabled: Boolean) {
+        if (mithaqDrop == enabled) return
+        mithaqDrop = enabled
+        prefs.edit().putBoolean(KEY_MITHAQ_DROP, enabled).apply()
+        if (enabled) {
+            log("mithaqdrop: on")
+            if (!options.bluetooth || !options.autoBluetooth) {
+                setConnectionOptions(options.copy(bluetooth = true, autoBluetooth = true))
+            }
+        } else {
+            log("mithaqdrop: off")
+            clearDropCandidate()
+        }
+        ble.setDropMode(enabled && uiVisible)
+        refresh()
+    }
+
+    /**
+     * One pass of proximity detection. A peer only becomes a candidate after it
+     * has stayed the strongest sighting for a short hold, so walking past a
+     * phone does not raise a prompt.
+     */
+    private fun scanDrop() {
+        if (!started) return
+        if (!mithaqDrop || !uiVisible) {
+            clearDropCandidate()
+            return
+        }
+        val now = System.currentTimeMillis()
+        val knownTags = contacts.all().mapTo(HashSet()) { BleTransport.tagFor(it.publicKey) }
+        val peer = ble.strongestPeer(
+            maxAgeMs = DROP_SIGHTING_MS,
+            minRssi = DROP_MIN_RSSI,
+        )?.takeIf { it.tag !in knownTags }
+        if (peer == null) {
+            // Signal strength dips for a fraction of a second even at a fixed
+            // distance. Keep an already visible prompt for a short grace
+            // period instead of blinking it away mid-reach.
+            if (dropCandidate != null &&
+                now - dropLastSeenEpochMs <= DROP_GRACE_MS
+            ) {
+                return
+            }
+            clearDropCandidate()
+            return
+        }
+        if (peer.tag != dropTag) {
+            if (dropCandidate != null && now - dropLastSeenEpochMs <= DROP_GRACE_MS) return
+            dropTag = peer.tag
+            dropSinceEpochMs = now
+            dropLastSeenEpochMs = now
+            log("mithaqdrop: closest ${peer.name} at ${peer.rssi} dBm")
+            if (dropCandidate != null) {
+                dropCandidate = null
+                refresh()
+            }
+            return
+        }
+        dropLastSeenEpochMs = now
+        if (dropCandidate != null) return
+        if (now - dropSinceEpochMs < DROP_HOLD_MS) return
+        if (now < (dropDismissedUntil[peer.tag] ?: 0L)) return
+        dropCandidate = DropCandidateView(
+            tag = peer.tag,
+            displayName = peer.name,
+            kind = peer.kind,
+        )
+        log("mithaqdrop: ${peer.name} is close (${peer.rssi} dBm)")
+        refresh()
+    }
+
+    private fun clearDropCandidate() {
+        val had = dropCandidate != null
+        dropCandidate = null
+        dropTag = ""
+        dropSinceEpochMs = 0L
+        dropLastSeenEpochMs = 0L
+        if (had) refresh()
+    }
+
+    /** The user declined the closest device; stay quiet for a while. */
+    fun dismissDrop(tag: String) {
+        val name = dropCandidate?.takeIf { it.tag == tag }?.displayName
+        dropDismissedUntil[tag] = System.currentTimeMillis() + DROP_DISMISS_MS
+        dropCandidate = null
+        dropTag = ""
+        dropSinceEpochMs = 0L
+        dropLastSeenEpochMs = 0L
+        log("mithaqdrop: dismissed ${name ?: "the nearby device"}")
+        refresh()
+    }
+
+    /**
+     * Sends the share offer after the user confirms. The offer carries only a
+     * marker: both sides see the same full-screen prompt and no code is shown.
+     */
+    suspend fun shareDrop(tag: String): String {
+        val peer = ble.freshest(tag, 15_000)
+            ?: return "That device moved away"
+        val known = contacts.all().firstOrNull { BleTransport.tagFor(it.publicKey) == tag }
+        if (known?.approved == true) return "${known.displayName} is already a contact"
+        val (contactId, name) = connections.addBluetooth(peer, drop = true)
+        if (contactId.isEmpty()) {
+            return "Could not share with ${peer.name}. Check that MithaqDrop is on there " +
+                "and the phone is still close."
+        }
+        if (contactId == "!") return "That contact already exists with a different key"
+        // Both phones showed their own prompt. If the other person offered
+        // first, this tap is the confirmation of that offer, not a second one.
+        if (contacts.get(contactId)?.pendingIncoming == true) {
+            approveContact(contactId)
+            dropCandidate = null
+            dropTag = ""
+            dropSinceEpochMs = 0L
+            dropDismissedUntil[tag] = System.currentTimeMillis() + DROP_DISMISS_MS
+            log("mithaqdrop: allowed $name's offer")
+            refresh()
+            return "Allowed $name to connect"
+        }
+        requestConnection(contactId, drop = true)
+        dropCandidate = null
+        dropTag = ""
+        dropSinceEpochMs = 0L
+        dropLastSeenEpochMs = 0L
+        // Do not offer the same phone again while the request is in flight.
+        dropDismissedUntil[tag] = System.currentTimeMillis() + DROP_DISMISS_MS
+        log("mithaqdrop: offered to $name")
+        refresh()
+        return "Asked $name to allow the connection"
     }
 
     fun scan(timeoutMs: Long) {
@@ -2313,7 +2496,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * The request is queued and retried over every path until it reaches the
      * peer, so it works even if the peer is offline when the user taps.
      */
-    fun requestConnection(contactId: String) {
+    fun requestConnection(contactId: String, drop: Boolean = false) {
         val contact = contacts.get(contactId) ?: return
         if (contact.blocked) return
         if (contact.approved) {
@@ -2322,7 +2505,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         log("contact: queued a new request for ${contact.displayName}")
         contacts.queueRequest(contactId)
-        connections.requestAgain(contactId)
+        connections.requestAgain(contactId, drop)
     }
 
     /** Queues a fresh request for every device in a contact. */
@@ -2806,13 +2989,19 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
-    override fun onContactRequested(contactId: String, displayName: String) {
+    override fun onDropOffer(contactId: String) {
+        incomingDropOffers.add(contactId)
+    }
+
+    override fun onContactRequested(contactId: String, displayName: String, dropOffer: Boolean) {
+        if (dropOffer) incomingDropOffers.add(contactId)
         notifier.notifyRequest(contactId, displayName)
         log("contact: request from $displayName")
         refresh()
     }
 
     override fun onContactDecision(contactId: String, approved: Boolean) {
+        incomingDropOffers.remove(contactId)
         notifier.cancel(contactId)
         if (approved) {
             personIdOf(contactId)?.let { persons.setBlocked(it, false) }
@@ -3126,6 +3315,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 personId = personId,
                 personName = person?.name?.ifBlank { contact.personName }
                     ?: contact.personName.ifBlank { contact.displayName },
+                dropOffer = contact.contactId in incomingDropOffers,
             )
         }
         val contactGroups = contactViews
@@ -3165,6 +3355,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                         .flatMap { it.remoteApps }
                         .distinct()
                         .sorted(),
+                    dropOffer = devices.any { it.dropOffer },
                 )
             }
         return EngineSnapshot(
@@ -3192,6 +3383,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                             tag = it.tag,
                             kind = it.kind,
                             knownContactId = contact?.contactId,
+                            rssi = it.rssi,
                         )
                     }
             },
@@ -3205,6 +3397,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             photoSync = photoSync,
             deviceKind = localDeviceKind,
             nat = lastNat,
+            mithaqDrop = mithaqDrop,
+            dropCandidate = dropCandidate,
         )
     }
 
@@ -3229,6 +3423,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         photoSync = photoSync,
         deviceKind = localDeviceKind,
         nat = lastNat,
+        mithaqDrop = mithaqDrop,
+        dropCandidate = dropCandidate,
     )
 
     companion object {
@@ -3247,6 +3443,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val NEARBY_TTL_MS = 20_000L
         private const val PENDING_REQUEST_TTL_MS = 24L * 60 * 60 * 1000
 
+        // MithaqDrop needs a genuinely close phone, not one across the room.
+        // -55 dBm means the phones are almost touching; the hold prevents a
+        // momentary spike from raising a prompt.
+        private const val DROP_MIN_RSSI = -55
+        private const val DROP_SIGHTING_MS = 4_000L
+        private const val DROP_HOLD_MS = 1_200L
+        private const val DROP_GRACE_MS = 2_000L
+        private const val DROP_DISMISS_MS = 2L * 60_000
+
         // A STUN result is reused only briefly; a stale public address must
         // never be advertised as if it were current.
         private const val STUN_PUBLIC_TTL_MS = 10L * 60_000
@@ -3254,6 +3459,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // ticket only needs a fresh list every so often.
         private const val TCP_ENDPOINTS_TTL_MS = 10_000L
         private const val KEY_DISCOVERABLE = "discoverable"
+        private const val KEY_MITHAQ_DROP = "mithaqDrop"
         private const val KEY_PHOTO_SYNC = "photo_sync"
         private const val KEY_USE_BLUETOOTH = "useBluetooth"
         private const val KEY_AUTO_BLUETOOTH = "autoBluetooth"

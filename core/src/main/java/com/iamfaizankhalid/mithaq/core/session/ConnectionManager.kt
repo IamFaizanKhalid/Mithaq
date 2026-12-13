@@ -81,6 +81,8 @@ class ConnectionManager(
     private val iroh: IrohTransport,
     private val localIrohTicket: () -> String?,
     private val pairingOpen: () -> Boolean = { false },
+    /** MithaqDrop is on: a nearby unknown phone may ask to connect. */
+    private val dropEnabled: () -> Boolean = { false },
     private val localCard: () -> String,
     private val discoverable: () -> Boolean,
     private val scope: CoroutineScope,
@@ -127,6 +129,12 @@ class ConnectionManager(
     private val inboundPermits = Semaphore(MAX_INBOUND_HANDSHAKES)
     private val inboundPerHost = ConcurrentHashMap<String, AtomicInteger>()
     private val pendingIroh = ConcurrentHashMap<String, String>()
+    /**
+     * Contacts that received a MithaqDrop offer. Kept until the request is
+     * answered so every retry still tells the peer the request came from a
+     * phone held close; no code or token is exchanged.
+     */
+    private val dropOffers = ConcurrentHashMap.newKeySet<String>()
     /**
      * Contacts the user declined a moment ago. Their request link is about to
      * close, so a retry of the same attempt must not turn into a fresh
@@ -350,11 +358,20 @@ class ConnectionManager(
     }
 
     /**
+     * Marks the next request to this contact as a MithaqDrop offer. The peer
+     * only needs to know that it came from a phone held close, not a code.
+     */
+    fun setDropOffer(contactId: String, drop: Boolean = true) {
+        if (drop) dropOffers.add(contactId) else dropOffers.remove(contactId)
+    }
+
+    /**
      * Keeps sending a queued connection request over every available path
      * until it reaches the peer. The user may tap "Request again" while the
      * other device is offline, so this cannot be a single dial.
      */
-    fun requestAgain(contactId: String) {
+    fun requestAgain(contactId: String, drop: Boolean = false) {
+        if (drop) setDropOffer(contactId)
         val contact = contacts.get(contactId) ?: return
         if (contact.approved || contact.blocked) return
         contacts.queueRequest(contactId)
@@ -365,6 +382,7 @@ class ConnectionManager(
                 while (!stopped) {
                     val current = contacts.get(contactId) ?: return@launch
                     if (current.approved || current.blocked || !current.requestQueued) {
+                        if (current.approved || current.blocked) dropOffers.remove(contactId)
                         return@launch
                     }
                     val live = sessions[contactId]?.takeIf { it.isAlive() }
@@ -379,6 +397,7 @@ class ConnectionManager(
                                 null,
                                 localDeviceKind(),
                                 attempt = current.requestAttempt,
+                                drop = contactId in dropOffers,
                             )
                         }.isSuccess
                         if (!sent) runCatching { live.close("request send failed") }
@@ -1041,12 +1060,15 @@ class ConnectionManager(
     }
 
     /** One-tap pairing and connection over Bluetooth LE, no Wi-Fi needed. */
-    suspend fun addBluetooth(peer: BlePeer): Pair<String, String> = withContext(Dispatchers.IO) {
+    suspend fun addBluetooth(peer: BlePeer, drop: Boolean = false): Pair<String, String> =
+        withContext(Dispatchers.IO) {
         val contactId = runCatching {
             val channel = ble.dial(peer.mac, peer.psm)
             channel.setReadTimeout(5_000)
             try {
-                val card = exchangeCards(channel)
+                // Type 3 tells the peer this is a MithaqDrop offer; without it
+                // an unknown initiator is only accepted while discoverable.
+                val card = exchangeCards(channel, if (drop) 3 else 1)
                 if (card.contactId == identity.contactId) {
                     return@runCatching ""
                 }
@@ -1176,7 +1198,13 @@ class ConnectionManager(
                 writeCard(channel, localCard())
                 readMagic(channel)
                 val type = channel.input.read()
-                require(type == 1) { "not a Mithaq initiator ($type)" }
+                require(type == 1 || type == 3) { "not a Mithaq initiator ($type)" }
+                val dropOffer = type == 3
+                if (dropOffer && !dropEnabled()) {
+                    host.onLog("bluetooth: ignored MithaqDrop offer")
+                    channel.close()
+                    return@launch
+                }
                 val card = readCard(channel)
                 val existing = contacts.get(card.contactId)
                 if (existing?.blocked == true && !existing.pendingIncoming) {
@@ -1184,7 +1212,7 @@ class ConnectionManager(
                     channel.close()
                     return@launch
                 }
-                if (existing == null && !discoverable()) {
+                if (existing == null && !discoverable() && !(dropOffer && dropEnabled())) {
                     host.onLog("bluetooth: unknown initiator ${card.contactId}")
                     channel.close()
                     return@launch
@@ -1249,9 +1277,9 @@ class ConnectionManager(
         }
     }
 
-    private fun exchangeCards(channel: DuplexChannel): InviteCode.Parsed {
+    private fun exchangeCards(channel: DuplexChannel, type: Int = 1): InviteCode.Parsed {
         writeMagic(channel)
-        channel.output.write(1)
+        channel.output.write(type)
         writeCard(channel, localCard())
         readMagic(channel)
         return readCard(channel)
@@ -1399,7 +1427,8 @@ class ConnectionManager(
                 // Unknown peers are accepted only while we are visible. The
                 // Noise handshake proves the static key; the contact request
                 // itself still needs a proof of work and user approval.
-                if (contact == null && !discoverable() && !pairingOpen()) {
+                // MithaqDrop on is a deliberate "nearby devices may ask".
+                if (contact == null && !discoverable() && !pairingOpen() && !dropEnabled()) {
                     host.onLog("inbound: unknown initiator $initiatorId (hidden)")
                     channel.close()
                     return@launch
@@ -1562,6 +1591,7 @@ class ConnectionManager(
                     null,
                     localDeviceKind(),
                     attempt = contact.requestAttempt,
+                    drop = session.contactId in dropOffers,
                 )
             } else if (approved) {
                 // If the peer approved us while we were offline, this lets its
@@ -2027,6 +2057,7 @@ class ConnectionManager(
             counter,
             localDeviceKind(),
             attempt = contact.requestAttempt,
+            drop = connection.contactId in dropOffers,
         )
         host.onLog("contact: solved proof for ${connection.contactId}")
     }
@@ -2045,6 +2076,15 @@ class ConnectionManager(
         val deviceKind = json.optString("kind").trim().take(24)
         val attempt = json.optLong("attempt", 0L)
         val counter = if (json.has("counter")) json.optLong("counter") else null
+        val dropOffer = json.has("drop")
+        // MithaqDrop consent lives on the receiving side: an offer is only
+        // admitted while this device has MithaqDrop on. A normal request is
+        // unaffected.
+        if (dropOffer && !dropEnabled()) {
+            host.onLog("contact: ignored MithaqDrop offer from ${connection.contactId}")
+            connection.close("MithaqDrop is off")
+            return
+        }
         // The proof-of-work answer is a second request on the same connection,
         // so the per-connection cooldown applies only to fresh requests.
         if (counter == null) {
@@ -2183,6 +2223,9 @@ class ConnectionManager(
             connection.close("request queue full")
             return
         }
+        // Remember the offer before the pending contact, so the first
+        // snapshot that the request popup sees already knows it is a drop.
+        if (dropOffer) host.onDropOffer(contactId)
         val added = contacts.addPendingIncoming(
             contactId = contactId,
             displayName = name,
@@ -2202,7 +2245,7 @@ class ConnectionManager(
             connection.sendContactResponse(approved = true, pending = false, attempt = attempt)
             return
         }
-        host.onContactRequested(added.contactId, added.displayName)
+        host.onContactRequested(added.contactId, added.displayName, dropOffer)
         connection.sendContactResponse(approved = false, pending = true, attempt = attempt)
         host.onLog("contact: request from ${added.displayName} awaiting approval")
         scheduleClose(connection, "request pending approval")
@@ -2228,6 +2271,7 @@ class ConnectionManager(
                 host.onLog("contact: ${contact.displayName} has not answered the request yet")
             }
             approved -> {
+                dropOffers.remove(connection.contactId)
                 if (contact.blocked) return
                 if (contact.approved) return
                 pendingIroh.remove(connection.contactId)?.let {
@@ -2242,6 +2286,7 @@ class ConnectionManager(
             else -> {
                 // A decline is not a block: keep the contact saved and let the
                 // user request again without unblocking anything.
+                dropOffers.remove(connection.contactId)
                 contacts.markRejected(connection.contactId)
                 host.onContactDecision(connection.contactId, false)
                 host.onLog("contact: ${contact.displayName} declined the connection")

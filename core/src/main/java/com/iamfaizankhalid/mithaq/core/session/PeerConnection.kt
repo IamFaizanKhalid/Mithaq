@@ -123,7 +123,18 @@ interface PeerConnectionHost {
     fun onContactChallenge(connection: PeerConnection, payload: ByteArray) = Unit
 
     /** A new inbound request was stored and should be shown to the user. */
-    fun onContactRequested(contactId: String, displayName: String) = Unit
+    fun onContactRequested(
+        contactId: String,
+        displayName: String,
+        dropOffer: Boolean = false,
+    ) = Unit
+
+    /**
+     * A MithaqDrop offer arrived. Called before the pending contact is stored,
+     * so the very first snapshot already knows the request came from a phone
+     * held close.
+     */
+    fun onDropOffer(contactId: String) = Unit
 
     /** A pending request was answered, locally or by the peer. */
     fun onContactDecision(contactId: String, approved: Boolean) = Unit
@@ -243,11 +254,13 @@ class PeerConnection(
         counter: Long?,
         deviceKind: String = "",
         attempt: Long = 0L,
+        drop: Boolean = false,
     ) {
         val json = org.json.JSONObject().put("name", displayName.take(64))
         if (counter != null) json.put("counter", counter)
         if (deviceKind.isNotBlank()) json.put("kind", deviceKind)
         if (attempt > 0L) json.put("attempt", attempt)
+        if (drop) json.put("drop", true)
         write(FrameType.CONTACT_REQUEST, 0, json.toString().toByteArray(Charsets.UTF_8))
     }
 

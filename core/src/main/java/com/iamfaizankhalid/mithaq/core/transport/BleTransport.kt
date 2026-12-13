@@ -74,6 +74,8 @@ data class BlePeer(
     val tag: String,
     val kind: DeviceKind,
     val lastSeenEpochMs: Long,
+    /** Last received signal strength in dBm; closer is greater (less negative). */
+    val rssi: Int = 0,
 )
 
 /**
@@ -95,6 +97,11 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
      */
     @Volatile private var uiVisible = false
     @Volatile private var scanBoostUntil = 0L
+    /**
+     * MithaqDrop needs a continuous scan while the app is open so a phone held
+     * close is noticed within a second instead of waiting for the next burst.
+     */
+    @Volatile private var dropMode = false
     /** Idle advertising uses a long interval and LOW_POWER mode to save radio time. */
     @Volatile private var advertiseLowPower = false
 
@@ -149,6 +156,23 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         uiVisible = visible
         if (visible) requestScanBoost(30_000L)
     }
+
+    /**
+     * Continuous low-latency scanning while MithaqDrop is on and the app is in
+     * front. Off restores the ordinary bursty background scan.
+     */
+    fun setDropMode(enabled: Boolean) {
+        if (dropMode == enabled) return
+        dropMode = enabled
+        if (enabled) {
+            requestScanBoost(30_000L)
+            runCatching { startScanning(active = true) }
+        } else {
+            stopScanningOnly()
+        }
+    }
+
+    fun isDropMode(): Boolean = dropMode
 
     /** Ask for a short burst of fast scanning while a connection is attempted. */
     fun requestScanBoost(durationMs: Long = 15_000L) {
@@ -227,7 +251,17 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             // it sleeps scan a couple of seconds a minute. Incoming connections
             // still arrive through the advertisement, so sleeping does not make
             // the device unreachable.
+            //
+            // MithaqDrop is the exception: while it is on and Mithaq is open,
+            // scanning stays on with no gaps so a phone brought close is
+            // noticed immediately.
             while (running) {
+                if (dropMode) {
+                    if (!scanning) startScanning(active = true)
+                    prune()
+                    runCatching { Thread.sleep(1_000L) }
+                    continue
+                }
                 val active = userActive()
                 startScanning(active)
                 runCatching { Thread.sleep(if (active) 5_000L else 2_000L) }
@@ -335,7 +369,15 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
                     runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
                         ?: "Bluetooth device"
                 }
-                val peer = BlePeer(mac, name, psm, tag, kind, System.currentTimeMillis())
+                val peer = BlePeer(
+                    mac = mac,
+                    name = name,
+                    psm = psm,
+                    tag = tag,
+                    kind = kind,
+                    lastSeenEpochMs = System.currentTimeMillis(),
+                    rssi = result.rssi,
+                )
                 val first = synchronized(peers) {
                     peers[mac] = peer
                     val known = peers.values.count { it.tag == tag }
@@ -370,6 +412,7 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
 
     fun stop() {
         running = false
+        dropMode = false
         discoveryThread?.interrupt()
         discoveryThread = null
         stopScanningOnly()
@@ -384,6 +427,40 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         synchronized(peers) {
             peers.values.filter { now - it.lastSeenEpochMs <= ttlMs }
         }
+
+    /**
+     * The single strongest sighting, used by MithaqDrop. A short freshness
+     * window is deliberate: an old sighting says nothing about how close the
+     * phone is right now.
+     */
+    fun strongestPeer(
+        maxAgeMs: Long = 4_000,
+        minRssi: Int = -70,
+    ): BlePeer? {
+        val now = System.currentTimeMillis()
+        return synchronized(peers) {
+            peers.values
+                .filter {
+                    // 127 means the controller did not report a signal level;
+                    // treating it as strength would make any phone look close.
+                    it.rssi in -127..-1 &&
+                        now - it.lastSeenEpochMs <= maxAgeMs &&
+                        it.rssi >= minRssi
+                }
+                .maxByOrNull { it.rssi }
+        }
+    }
+
+    /**
+     * Drops sightings that no longer advertise. Android rotates BLE addresses,
+     * so without this the map keeps growing while MithaqDrop scans non-stop.
+     */
+    fun prune(maxAgeMs: Long = 120_000) {
+        val now = System.currentTimeMillis()
+        synchronized(peers) {
+            peers.entries.removeAll { now - it.value.lastSeenEpochMs > maxAgeMs }
+        }
+    }
 
     fun psmFor(mac: String): Int? = synchronized(peers) { peers[mac]?.psm }
 
