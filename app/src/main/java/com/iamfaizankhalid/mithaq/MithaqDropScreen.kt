@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.iamfaizankhalid.mithaq.core.DropCandidateView
+import com.iamfaizankhalid.mithaq.ui.BrandLink
 
 /**
  * The full-screen approval for a phone held close, kept minimal on purpose:
@@ -50,7 +51,7 @@ internal fun MithaqDropDialog(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                DeviceIcon(candidate.kind, size = 96)
+                BrandLink(size = 96.dp)
                 Spacer(Modifier.height(20.dp))
                 Text(
                     candidate.displayName,

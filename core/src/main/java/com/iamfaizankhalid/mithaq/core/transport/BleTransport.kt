@@ -8,11 +8,7 @@ import android.bluetooth.BluetoothSocket
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
-import android.bluetooth.le.AdvertisingSet
-import android.bluetooth.le.AdvertisingSetCallback
-import android.bluetooth.le.AdvertisingSetParameters
 import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
@@ -89,6 +85,17 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     private val adapter: BluetoothAdapter? get() = manager?.adapter
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val peers = LinkedHashMap<String, BlePeer>()
+    /**
+     * Recent reports per tag, bounded by time rather than a fixed count. A
+     * single BLE report can jump by 10 dB because of multipath, which made a
+     * distant phone look close for a moment. A median over the last second
+     * follows a hand that is actually moving while ignoring those spikes, and
+     * it works whether the peer advertises every 100 ms or every second.
+     */
+    private val rssiSamples = HashMap<String, java.util.ArrayDeque<RssiSample>>()
+    /** Timestamp of the last "found" line per tag, to keep logging quiet. */
+    private val sightingLogged = HashMap<String, Long>()
+    private data class RssiSample(val rssi: Int, val at: Long)
 
     /**
      * Discovery only needs to be fast while somebody is actually looking at
@@ -102,9 +109,6 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
      * close is noticed within a second instead of waiting for the next burst.
      */
     @Volatile private var dropMode = false
-    /** Idle advertising uses a long interval and LOW_POWER mode to save radio time. */
-    @Volatile private var advertiseLowPower = false
-
     @Volatile private var server: android.bluetooth.BluetoothServerSocket? = null
     @Volatile private var rfcommServer: BluetoothServerSocket? = null
     @Volatile private var advertising = false
@@ -114,17 +118,33 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     private var scanner: android.bluetooth.le.BluetoothLeScanner? = null
     private var scanCallback: ScanCallback? = null
     private var advertiseCallback: AdvertiseCallback? = null
-    private var advertiseSetCallback: AdvertisingSetCallback? = null
-    @Volatile private var advertisingSet: AdvertisingSet? = null
     @Volatile private var discoveryThread: Thread? = null
-
-    /** Extended advertising was refused; legacy advertising stays available. */
-    @Volatile private var extendedAdvertiseRejected = false
+    @Volatile private var advertisePsm = 0
 
     /** Serialises advertising starts: two concurrent registrations fail on many chips. */
     private val advertiseLock = Any()
     @Volatile private var nextAdvertiseAttemptAt = 0L
     private var advertiseFailures = 0
+
+    /**
+     * Scan requests arrive from the UI, the Drop tick and the discovery loop.
+     * All of them funnel through one lock so a scan is never started twice
+     * (which leaves a leaked scanner and halves the radio time), and so a
+     * stop cannot race a start. [scanKey] is the configuration the running
+     * scan was started with; a changed key means the scan must be restarted.
+     */
+    private val scanLock = Any()
+    private var scanKey = -1
+    @Volatile private var scanSuppressedUntil = 0L
+    /**
+     * Bumped whenever the radio configuration changes. The scan and advertise
+     * loops sleep in short slices and return early when this moves, so a mode
+     * change applies within a frame without monitor wait/notify plumbing.
+     */
+    @Volatile private var radioChanged = 0L
+    /** Configuration of the live advertising set, used to restart on change. */
+    @Volatile private var advertiseKey = -1
+    private var advertiseGeneration = 0
 
     /** Coded-PHY scanning falls back per chip when extended scan is rejected. */
     @Volatile private var longRangeScanRejected = false
@@ -139,13 +159,10 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     fun setHighPowerDiscovery(enabled: Boolean) {
         if (highPowerDiscovery == enabled) return
         highPowerDiscovery = enabled
-        if (running) {
-            // Apply the new power on the next burst instead of leaving the old
-            // advertisement live until some future restart.
-            stopScanningOnly()
-            stopAdvertisingOnly()
-            nextAdvertiseAttemptAt = 0
-        }
+        // Apply the new power immediately instead of leaving the old
+        // advertisement live until some future restart.
+        wakeScan()
+        wakeAdvertise()
     }
 
     fun supported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
@@ -155,21 +172,23 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         if (uiVisible == visible) return
         uiVisible = visible
         if (visible) requestScanBoost(30_000L)
+        // The advertising mode depends on whether the screen is in use.
+        wakeAdvertise()
+        wakeScan()
     }
 
     /**
      * Continuous low-latency scanning while MithaqDrop is on and the app is in
-     * front. Off restores the ordinary bursty background scan.
+     * front. Off restores the ordinary bursty background scan. The scan and
+     * advertise loops own the radio; this only asks them to re-evaluate, so a
+     * mode change can never race a scan start or leak a callback.
      */
     fun setDropMode(enabled: Boolean) {
         if (dropMode == enabled) return
         dropMode = enabled
-        if (enabled) {
-            requestScanBoost(30_000L)
-            runCatching { startScanning(active = true) }
-        } else {
-            stopScanningOnly()
-        }
+        if (enabled) requestScanBoost(30_000L)
+        wakeScan()
+        wakeAdvertise()
     }
 
     fun isDropMode(): Boolean = dropMode
@@ -179,7 +198,33 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         val until = System.currentTimeMillis() + durationMs
         if (until > scanBoostUntil) scanBoostUntil = until
         // A sleeping scan loop may be minutes away from its next burst.
-        runCatching { startScanning(active = true) }
+        wakeScan()
+    }
+
+    /** Stop scanning briefly; some controllers drop a connection if a scan is active. */
+    private fun pauseScanning(durationMs: Long) {
+        scanSuppressedUntil = System.currentTimeMillis() + durationMs
+        stopScanningOnly()
+        wakeScan()
+    }
+
+    private fun wakeScan() = wakeRadio()
+
+    private fun wakeAdvertise() = wakeRadio()
+
+    private fun wakeRadio() {
+        radioChanged++
+    }
+
+    /** Sleeps in short slices, returning early when the radio config changes. */
+    private fun pauseFor(timeoutMs: Long) {
+        val start = radioChanged
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (running && radioChanged == start) {
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0) break
+            runCatching { Thread.sleep(minOf(left, 100L)) }
+        }
     }
 
     private fun userActive(): Boolean =
@@ -223,7 +268,8 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             acceptLoop("mithaq-ble-rfcomm", rfcomm, 0, accept)
         }
         // An advertised PSM of 0 tells the caller that only RFCOMM is open.
-        val advertisedPsm = l2cap?.psm ?: 0
+        advertisePsm = l2cap?.psm ?: 0
+        val advertisedPsm = advertisePsm
         // Stay connectable at all times; refresh if a scan window displaced
         // the advertisement. Discovery runs in short bursts to leave room
         // for incoming connections.
@@ -231,15 +277,16 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             while (running) {
                 // The advertisement is registered once and kept alive; tearing
                 // it down every scan cycle made some controllers (Xiaomi) fail
-                // with TOO_MANY_ADVERTISERS and left the device invisible.
-                // Only a change between active and idle restarts it.
-                if (advertising && advertiseLowPower == userActive()) {
+                // with TOO_MANY_ADVERTISERS and left the device invisible. It
+                // is only restarted when its settings actually need to change,
+                // and the loop is woken when they do.
+                if (advertising && advertiseKey != desiredAdvertiseKey(advertisedPsm)) {
                     stopAdvertisingOnly()
                     // Give the controller a moment so the restart is accepted.
-                    runCatching { Thread.sleep(400) }
+                    pauseFor(250L)
                 }
                 if (!advertising) startAdvertising(advertisedPsm)
-                runCatching { Thread.sleep(2_000) }
+                pauseFor(500L)
             }
         }, "mithaq-ble-advertise").apply {
             isDaemon = true
@@ -256,22 +303,30 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             // scanning stays on with no gaps so a phone brought close is
             // noticed immediately.
             while (running) {
+                if (System.currentTimeMillis() < scanSuppressedUntil) {
+                    pauseFor(250L)
+                    continue
+                }
                 if (dropMode) {
-                    if (!scanning) startScanning(active = true)
+                    ensureScan(active = true)
                     prune()
-                    runCatching { Thread.sleep(1_000L) }
+                    pauseFor(500L)
                     continue
                 }
                 val active = userActive()
-                startScanning(active)
-                runCatching { Thread.sleep(if (active) 5_000L else 2_000L) }
+                ensureScan(active)
+                pauseFor(if (active) 5_000L else 2_000L)
+                // Drop mode may have been switched on during the burst; let
+                // the next iteration take over without a stop/start gap.
+                if (dropMode || System.currentTimeMillis() < scanSuppressedUntil) continue
                 stopScanningOnly()
                 val jitter = java.util.concurrent.ThreadLocalRandom.current().nextInt(0, 3_000)
                 val pause = if (active) 4_000L + jitter else 55_000L + jitter * 2
-                runCatching { Thread.sleep(pause) }
+                pauseFor(pause)
             }
         }, "mithaq-ble-scan").apply {
             isDaemon = true
+            discoveryThread = this
             start()
         }
     }
@@ -317,11 +372,16 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
                     .setScanMode(
                         when {
                             !active -> ScanSettings.SCAN_MODE_LOW_POWER
-                            highPowerDiscovery -> ScanSettings.SCAN_MODE_LOW_LATENCY
+                            // Drop must follow a hand moving closer or away
+                            // without the gaps a balanced scan inserts.
+                            dropMode || highPowerDiscovery -> ScanSettings.SCAN_MODE_LOW_LATENCY
                             else -> ScanSettings.SCAN_MODE_BALANCED
                         },
                     )
                     .setLegacy(false)
+                    // Legacy advertisements are always on 1M. Scanning every
+                    // PHY made some controllers alternate away from 1M and
+                    // miss a nearby peer for seconds.
                     .setPhy(
                         if (highPowerDiscovery) {
                             ScanSettings.PHY_LE_ALL_SUPPORTED
@@ -333,17 +393,45 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             }
         }
         return ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+            .setScanMode(if (active) ScanSettings.SCAN_MODE_LOW_LATENCY else ScanSettings.SCAN_MODE_LOW_POWER)
             .build()
     }
 
-    fun startScanning(active: Boolean = userActive()) {
-        if (scanning || !enabled() || !canScan()) return
+    /**
+     * Identity of the scan configuration. The live scan is restarted when this
+     * changes, which is the only way Android applies a new scan mode or PHY.
+     */
+    private fun scanKeyFor(active: Boolean): Int {
+        val mode = when {
+            !active -> 0
+            dropMode || highPowerDiscovery -> 2
+            else -> 1
+        }
+        val phy = if (highPowerDiscovery) 1 else 0
+        val legacy = if (longRangeScanRejected) 1 else 0
+        return mode or (phy shl 4) or (legacy shl 8)
+    }
+
+    /** Makes the running scan match the requested configuration. */
+    private fun ensureScan(active: Boolean) {
+        if (!enabled() || !canScan()) return
+        val key = scanKeyFor(active)
+        synchronized(scanLock) {
+            if (scanning && scanKey == key) return
+            stopScanLocked()
+            startScanLocked(active, key)
+        }
+    }
+
+    fun startScanning(active: Boolean = userActive()) =
+        ensureScan(if (dropMode) true else active)
+
+    private fun startScanLocked(active: Boolean, key: Int) {
         val leScanner = runCatching { adapter?.bluetoothLeScanner }.getOrNull() ?: return
         scanner = leScanner
-        scanning = true
         val settings = scanSettings(active)
-        val callback = object : ScanCallback() {
+        lateinit var callback: ScanCallback
+        callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val data = result.scanRecord?.getManufacturerSpecificData(MANUFACTURER_ID)
                 if (data == null || data.size < 2) return
@@ -369,43 +457,73 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
                     runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() }
                         ?: "Bluetooth device"
                 }
+                val now = System.currentTimeMillis()
+                val filteredRssi = synchronized(rssiSamples) {
+                    val samples = rssiSamples.getOrPut(tag) { java.util.ArrayDeque() }
+                    samples.addLast(RssiSample(result.rssi, now))
+                    while (samples.isNotEmpty() && now - samples.first.at > RSSI_WINDOW_MS) {
+                        samples.removeFirst()
+                    }
+                    while (samples.size > RSSI_MAX_SAMPLES) samples.removeFirst()
+                    samples.map { it.rssi }.sorted()[samples.size / 2]
+                }
                 val peer = BlePeer(
                     mac = mac,
                     name = name,
                     psm = psm,
                     tag = tag,
                     kind = kind,
-                    lastSeenEpochMs = System.currentTimeMillis(),
-                    rssi = result.rssi,
+                    lastSeenEpochMs = now,
+                    rssi = filteredRssi,
                 )
-                val first = synchronized(peers) {
+                val report = synchronized(peers) {
                     peers[mac] = peer
-                    val known = peers.values.count { it.tag == tag }
-                    known == 1
+                    val last = sightingLogged[tag] ?: 0L
+                    if (now - last >= SIGHTING_LOG_MS) {
+                        sightingLogged[tag] = now
+                        true
+                    } else {
+                        false
+                    }
                 }
-                if (first) log("bluetooth: found $name")
+                if (report) log("bluetooth: found $name")
             }
 
             override fun onScanFailed(errorCode: Int) {
+                synchronized(scanLock) {
+                    // A stale callback must not tear down the scan that
+                    // replaced it.
+                    if (scanCallback !== callback) return
+                    scanCallback = null
+                    scanning = false
+                    scanKey = -1
+                }
                 log("bluetooth: scan failed ($errorCode)")
-                scanning = false
                 // Some chips reject extended/coded scanning; retry with the
                 // ordinary 1M settings on the next burst.
                 if (!longRangeScanRejected) {
                     longRangeScanRejected = true
                     log("bluetooth: long-range scanning unavailable, using standard scan")
                 }
+                wakeScan()
             }
         }
+        // No hardware scan filter: many phones (Samsung in particular) exhaust
+        // their limited filter slots with system BLE apps, and the controller
+        // then silently blocks our filter, so we never see Mithaq adverts. The
+        // callback filters on the manufacturer id in software instead.
         scanCallback = callback
-        val filters = listOf(
-            ScanFilter.Builder().setManufacturerData(MANUFACTURER_ID, byteArrayOf()).build(),
-        )
-        runCatching { leScanner.startScan(filters, settings, callback) }
+        scanKey = key
+        scanning = true
+        runCatching { leScanner.startScan(emptyList(), settings, callback) }
             .onSuccess { log("bluetooth: scanning") }
             .onFailure {
                 log("bluetooth: scan unavailable (${it.message})")
-                scanning = false
+                if (scanCallback === callback) {
+                    scanCallback = null
+                    scanning = false
+                    scanKey = -1
+                }
                 longRangeScanRejected = true
             }
     }
@@ -413,6 +531,8 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     fun stop() {
         running = false
         dropMode = false
+        wakeScan()
+        wakeAdvertise()
         discoveryThread?.interrupt()
         discoveryThread = null
         stopScanningOnly()
@@ -460,6 +580,14 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         synchronized(peers) {
             peers.entries.removeAll { now - it.value.lastSeenEpochMs > maxAgeMs }
         }
+        synchronized(rssiSamples) {
+            val live = synchronized(peers) { peers.values.mapTo(HashSet()) { it.tag } }
+            rssiSamples.keys.retainAll(live)
+        }
+        synchronized(peers) {
+            val live = peers.values.mapTo(HashSet()) { it.tag }
+            sightingLogged.keys.retainAll(live)
+        }
     }
 
     fun psmFor(mac: String): Int? = synchronized(peers) { peers[mac]?.psm }
@@ -486,8 +614,8 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         val device = adapter!!.getRemoteDevice(mac)
         runCatching { adapter!!.cancelDiscovery() }
         // Scanning during an outbound connection is unreliable on some
-        // controllers, so stop the current discovery burst while dialing.
-        stopScanningOnly()
+        // controllers, so pause discovery while dialing.
+        pauseScanning(15_000L)
         var firstError: Exception? = null
         if (psm > 0) {
             try {
@@ -530,18 +658,26 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     }
 
     private fun stopAdvertisingOnly() {
-        advertiseCallback?.let { cb -> runCatching { advertiser?.stopAdvertising(cb) } }
-        advertiseCallback = null
-        advertiseSetCallback?.let { cb -> runCatching { advertiser?.stopAdvertisingSet(cb) } }
-        advertiseSetCallback = null
-        advertisingSet = null
-        advertising = false
+        synchronized(advertiseLock) {
+            // Any callback that is still in flight is now stale and must not
+            // report a live advertisement.
+            advertiseGeneration++
+            advertiseCallback?.let { cb -> runCatching { advertiser?.stopAdvertising(cb) } }
+            advertiseCallback = null
+            advertising = false
+            advertiseKey = -1
+        }
     }
 
-    private fun stopScanningOnly() {
+    private fun stopScanLocked() {
         scanCallback?.let { cb -> runCatching { scanner?.stopScan(cb) } }
         scanCallback = null
         scanning = false
+        scanKey = -1
+    }
+
+    private fun stopScanningOnly() {
+        synchronized(scanLock) { stopScanLocked() }
     }
 
     private fun advertisementData(psm: Int, maxNameBytes: Int): ByteArray {
@@ -588,151 +724,61 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     private fun localKind(): DeviceKind =
         runCatching { kindProvider() }.getOrDefault(DeviceKind.UNKNOWN)
 
+    /**
+     * Identity of the live advertisement's settings. The advertise loop
+     * restarts the set only when this changes, so ordinary mode and Drop mode
+     * cannot fight over the single advertiser slot.
+     */
+    private fun desiredAdvertiseKey(psm: Int): Int {
+        val mode = when {
+            dropMode -> 2
+            !userActive() -> 0
+            else -> 1
+        }
+        val power = if (highPowerDiscovery || dropMode) 1 else 0
+        return psm or (mode shl 16) or (power shl 20)
+    }
+
     private fun startAdvertising(psm: Int) {
         if (!canAdvertise()) return
         synchronized(advertiseLock) {
             if (advertising) return
-            advertiseLowPower = !userActive()
-            val now = System.currentTimeMillis()
-            if (now < nextAdvertiseAttemptAt) return
+            if (System.currentTimeMillis() < nextAdvertiseAttemptAt) return
             val leAdvertiser = runCatching { adapter?.bluetoothLeAdvertiser }.getOrNull() ?: return
             advertiser = leAdvertiser
-            if (canUseExtendedAdvertising()) {
-                startExtendedAdvertising(leAdvertiser, psm)
-            } else {
-                startLegacyAdvertising(leAdvertiser, psm)
-            }
+            startLegacyAdvertising(leAdvertiser, psm)
         }
     }
-
-    private fun canUseExtendedAdvertising(): Boolean =
-        !extendedAdvertiseRejected &&
-            runCatching { adapter?.isLeExtendedAdvertisingSupported == true }.getOrDefault(false)
 
     /**
-     * Extended advertising carries the whole display name instead of the 13
-     * bytes a legacy advertisement allows. The primary advertisement stays on
-     * 1M so it is connectable everywhere; data moves on the 2M secondary PHY
-     * when the chip supports it.
+     * Legacy advertising is the only format Mithaq uses. Extended advertising
+     * moves the manufacturer data into an auxiliary packet, and some scanners
+     * (the Galaxy A07 among them) never fetch it, so the phone looks invisible
+     * even at touching distance. Legacy keeps the payload in the primary
+     * packet that every scanner receives; the advertised name is only a hint
+     * and is truncated, while the full name arrives over the authenticated
+     * connection.
      */
-    private fun startExtendedAdvertising(
-        leAdvertiser: android.bluetooth.le.BluetoothLeAdvertiser,
-        psm: Int,
-    ) {
-        val secondary = if (adapter?.isLe2MPhySupported == true) {
-            android.bluetooth.BluetoothDevice.PHY_LE_2M
-        } else {
-            android.bluetooth.BluetoothDevice.PHY_LE_1M
-        }
-        val params = runCatching {
-            AdvertisingSetParameters.Builder()
-                .setLegacyMode(false)
-                .setConnectable(true)
-                .setScannable(false)
-                .setPrimaryPhy(android.bluetooth.BluetoothDevice.PHY_LE_1M)
-                .setSecondaryPhy(secondary)
-                .setTxPowerLevel(
-                    if (highPowerDiscovery) {
-                        AdvertisingSetParameters.TX_POWER_HIGH
-                    } else {
-                        AdvertisingSetParameters.TX_POWER_MEDIUM
-                    },
-                )
-                .setInterval(
-                    when {
-                        advertiseLowPower -> AdvertisingSetParameters.INTERVAL_HIGH
-                        highPowerDiscovery -> AdvertisingSetParameters.INTERVAL_LOW
-                        else -> AdvertisingSetParameters.INTERVAL_MEDIUM
-                    },
-                )
-                .build()
-        }.getOrNull() ?: run {
-            startLegacyAdvertising(leAdvertiser, psm)
-            return
-        }
-        val data = runCatching {
-            AdvertiseData.Builder()
-                .setIncludeDeviceName(false)
-                .addManufacturerData(
-                    MANUFACTURER_ID,
-                    advertisementData(psm, EXTENDED_NAME_BYTES),
-                )
-                .build()
-        }.getOrNull() ?: run {
-            startLegacyAdvertising(leAdvertiser, psm)
-            return
-        }
-        lateinit var callback: AdvertisingSetCallback
-        callback = object : AdvertisingSetCallback() {
-            override fun onAdvertisingSetStarted(set: AdvertisingSet?, txPower: Int, status: Int) {
-                if (advertiseSetCallback !== callback) return
-                if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS) {
-                    advertisingSet = set
-                    advertising = true
-                    nextAdvertiseAttemptAt = 0
-                    announce(psm, "extended")
-                } else {
-                    onExtendedAdvertiseFailure(status)
-                }
-            }
-
-            override fun onAdvertisingEnabled(set: AdvertisingSet?, enable: Boolean, status: Int) {
-                if (!enable && status != AdvertisingSetCallback.ADVERTISE_SUCCESS) {
-                    onExtendedAdvertiseFailure(status)
-                }
-            }
-
-            override fun onAdvertisingSetStopped(set: AdvertisingSet?) {
-                if (advertiseSetCallback === callback) {
-                    advertisingSet = null
-                    advertising = false
-                }
-            }
-        }
-        advertiseSetCallback = callback
-        runCatching { leAdvertiser.startAdvertisingSet(params, data, null, null, null, callback) }
-            .onFailure {
-                if (advertiseSetCallback === callback) advertiseSetCallback = null
-                advertising = false
-                extendedAdvertiseRejected = true
-                nextAdvertiseAttemptAt = 0
-                log("bluetooth: extended advertising unavailable (${it.message})")
-            }
-    }
-
-    /** A refused extended advertisement falls back to the legacy format. */
-    private fun onExtendedAdvertiseFailure(status: Int) {
-        advertiseSetCallback = null
-        advertisingSet = null
-        advertising = false
-        advertiseFailures++
-        if (status == AdvertisingSetCallback.ADVERTISE_FAILED_FEATURE_UNSUPPORTED ||
-            status == AdvertisingSetCallback.ADVERTISE_FAILED_DATA_TOO_LARGE
-        ) {
-            extendedAdvertiseRejected = true
-            nextAdvertiseAttemptAt = 0
-        } else {
-            nextAdvertiseAttemptAt = System.currentTimeMillis() + ADVERTISE_RETRY_MS
-        }
-        if (advertiseFailures == 1 || advertiseFailures % 6 == 0) {
-            log("bluetooth: advertise failed ($status)")
-        }
-    }
-
     private fun startLegacyAdvertising(
         leAdvertiser: android.bluetooth.le.BluetoothLeAdvertiser,
         psm: Int,
     ) {
+        val key = desiredAdvertiseKey(psm)
+        val generation = advertiseGeneration
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(
-                if (advertiseLowPower) {
-                    AdvertiseSettings.ADVERTISE_MODE_LOW_POWER
-                } else {
-                    AdvertiseSettings.ADVERTISE_MODE_BALANCED
+                when {
+                    // A Drop session is short and deliberate: use the fastest
+                    // advertisement interval so the other phone sees movement
+                    // immediately instead of on the next slow advertising
+                    // event.
+                    dropMode -> AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
+                    !userActive() -> AdvertiseSettings.ADVERTISE_MODE_LOW_POWER
+                    else -> AdvertiseSettings.ADVERTISE_MODE_BALANCED
                 },
             )
             .setTxPowerLevel(
-                if (highPowerDiscovery) {
+                if (highPowerDiscovery || dropMode) {
                     AdvertiseSettings.ADVERTISE_TX_POWER_HIGH
                 } else {
                     AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM
@@ -748,19 +794,29 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         lateinit var callback: AdvertiseCallback
         callback = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
-                advertising = true
-                nextAdvertiseAttemptAt = 0
+                synchronized(advertiseLock) {
+                    // A stop may have raced this success; never resurrect a
+                    // set the caller already tore down.
+                    if (generation != advertiseGeneration || advertiseCallback !== callback) {
+                        runCatching { leAdvertiser.stopAdvertising(callback) }
+                        return
+                    }
+                    advertising = true
+                    advertiseKey = key
+                    nextAdvertiseAttemptAt = 0
+                }
                 announce(psm, "legacy")
             }
 
             override fun onStartFailure(errorCode: Int) {
-                // Only this attempt's failure may clear the flag.
-                if (advertiseCallback !== callback) return
-                advertising = false
-                advertiseCallback = null
-                advertiseFailures++
-                runCatching { leAdvertiser.stopAdvertising(callback) }
-                nextAdvertiseAttemptAt = System.currentTimeMillis() + ADVERTISE_RETRY_MS
+                synchronized(advertiseLock) {
+                    if (generation != advertiseGeneration || advertiseCallback !== callback) return
+                    advertising = false
+                    advertiseCallback = null
+                    advertiseKey = -1
+                    advertiseFailures++
+                    nextAdvertiseAttemptAt = System.currentTimeMillis() + ADVERTISE_RETRY_MS
+                }
                 if (advertiseFailures == 1 || advertiseFailures % 6 == 0) {
                     log("bluetooth: advertise failed ($errorCode)")
                 }
@@ -768,9 +824,7 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         }
         advertiseCallback = callback
         runCatching { leAdvertiser.startAdvertising(settings, data, callback) }
-            .onFailure {
-                onAdvertiseStartFailure(leAdvertiser, callback, it)
-            }
+            .onFailure { onAdvertiseStartFailure(callback, it) }
     }
 
     private fun announce(psm: Int, how: String) {
@@ -783,15 +837,15 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         }
     }
 
-    private fun onAdvertiseStartFailure(
-        leAdvertiser: android.bluetooth.le.BluetoothLeAdvertiser,
-        callback: AdvertiseCallback,
-        error: Throwable,
-    ) {
-        if (advertiseCallback === callback) advertiseCallback = null
-        advertising = false
-        advertiseFailures++
-        nextAdvertiseAttemptAt = System.currentTimeMillis() + ADVERTISE_RETRY_MS
+    private fun onAdvertiseStartFailure(callback: AdvertiseCallback, error: Throwable) {
+        synchronized(advertiseLock) {
+            if (advertiseCallback !== callback) return
+            advertiseCallback = null
+            advertising = false
+            advertiseKey = -1
+            advertiseFailures++
+            nextAdvertiseAttemptAt = System.currentTimeMillis() + ADVERTISE_RETRY_MS
+        }
         if (advertiseFailures == 1 || advertiseFailures % 6 == 0) {
             log("bluetooth: advertise unavailable (${error.message})")
         }
@@ -805,7 +859,9 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         private const val MANUFACTURER_ID = 0x1234
         private const val ADVERTISE_RETRY_MS = 15_000L
         private const val LEGACY_NAME_BYTES = 13
-        private const val EXTENDED_NAME_BYTES = 48
+        private const val RSSI_WINDOW_MS = 1_500L
+        private const val RSSI_MAX_SAMPLES = 15
+        private const val SIGHTING_LOG_MS = 5_000L
         private const val RFCOMM_NAME = "Mithaq"
         private val RFCOMM_UUID: UUID = UUID.fromString("6d746871-0001-4d49-5448-415100000001")
 

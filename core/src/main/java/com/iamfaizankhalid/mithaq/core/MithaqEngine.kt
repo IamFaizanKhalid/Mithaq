@@ -104,8 +104,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private var dropCandidate: DropCandidateView? = null
     private var dropTag = ""
     private var dropSinceEpochMs = 0L
-    /** Last time the candidate was actually seen; a short dip keeps the prompt. */
-    private var dropLastSeenEpochMs = 0L
     /** A tag the user just declined; do not ask again for a while. */
     private val dropDismissedUntil = ConcurrentHashMap<String, Long>()
     /** Inbound MithaqDrop offers waiting for approval. */
@@ -2327,6 +2325,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * MithaqDrop also only runs while the app is open.
      */
     fun setUiVisible(visible: Boolean) {
+        if (uiVisible != visible) log("ui: ${if (visible) "visible" else "hidden"}")
         uiVisible = visible
         ble.setUiVisible(visible)
         ble.setDropMode(mithaqDrop && visible)
@@ -2371,28 +2370,31 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             return
         }
         val now = System.currentTimeMillis()
-        val knownTags = contacts.all().mapTo(HashSet()) { BleTransport.tagFor(it.publicKey) }
+        // Do not offer a phone that is already a contact, already has a request
+        // in flight, or is blocked. A rejected or peer-removed record is not an
+        // active relationship, so a deliberate close-range share can ask again.
+        val knownTags = contacts.all()
+            .filter {
+                it.approved || it.pendingIncoming || it.pendingOutgoing ||
+                    it.requestQueued || it.blocked
+            }
+            .mapTo(HashSet()) { BleTransport.tagFor(it.publicKey) }
+        // The transport already reports a smoothed signal, so the threshold can
+        // be trusted directly. A peer below the keep threshold is no longer
+        // close: hide immediately instead of letting the prompt linger while
+        // the phone moves away. A peer that stopped advertising for the whole
+        // freshness window is gone as well.
         val peer = ble.strongestPeer(
-            maxAgeMs = DROP_SIGHTING_MS,
-            minRssi = DROP_MIN_RSSI,
+            maxAgeMs = DROP_STALE_MS,
+            minRssi = DROP_KEEP_RSSI,
         )?.takeIf { it.tag !in knownTags }
         if (peer == null) {
-            // Signal strength dips for a fraction of a second even at a fixed
-            // distance. Keep an already visible prompt for a short grace
-            // period instead of blinking it away mid-reach.
-            if (dropCandidate != null &&
-                now - dropLastSeenEpochMs <= DROP_GRACE_MS
-            ) {
-                return
-            }
             clearDropCandidate()
             return
         }
         if (peer.tag != dropTag) {
-            if (dropCandidate != null && now - dropLastSeenEpochMs <= DROP_GRACE_MS) return
             dropTag = peer.tag
             dropSinceEpochMs = now
-            dropLastSeenEpochMs = now
             log("mithaqdrop: closest ${peer.name} at ${peer.rssi} dBm")
             if (dropCandidate != null) {
                 dropCandidate = null
@@ -2400,8 +2402,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
             return
         }
-        dropLastSeenEpochMs = now
         if (dropCandidate != null) return
+        // The prompt appears only after the signal has stayed above the entry
+        // threshold for the hold window, so brushing past a phone is ignored
+        // while a phone held close is offered quickly.
+        if (peer.rssi < DROP_MIN_RSSI) {
+            dropSinceEpochMs = now
+            return
+        }
         if (now - dropSinceEpochMs < DROP_HOLD_MS) return
         if (now < (dropDismissedUntil[peer.tag] ?: 0L)) return
         dropCandidate = DropCandidateView(
@@ -2418,8 +2426,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         dropCandidate = null
         dropTag = ""
         dropSinceEpochMs = 0L
-        dropLastSeenEpochMs = 0L
-        if (had) refresh()
+        if (had) {
+            log("mithaqdrop: cleared")
+            refresh()
+        }
     }
 
     /** The user declined the closest device; stay quiet for a while. */
@@ -2429,7 +2439,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         dropCandidate = null
         dropTag = ""
         dropSinceEpochMs = 0L
-        dropLastSeenEpochMs = 0L
         log("mithaqdrop: dismissed ${name ?: "the nearby device"}")
         refresh()
     }
@@ -2465,7 +2474,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         dropCandidate = null
         dropTag = ""
         dropSinceEpochMs = 0L
-        dropLastSeenEpochMs = 0L
         // Do not offer the same phone again while the request is in flight.
         dropDismissedUntil[tag] = System.currentTimeMillis() + DROP_DISMISS_MS
         log("mithaqdrop: offered to $name")
@@ -3443,13 +3451,20 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val NEARBY_TTL_MS = 20_000L
         private const val PENDING_REQUEST_TTL_MS = 24L * 60 * 60 * 1000
 
-        // MithaqDrop needs a genuinely close phone, not one across the room.
-        // -55 dBm means the phones are almost touching; the hold prevents a
-        // momentary spike from raising a prompt.
+        // MithaqDrop follows a hand moving closer or away. -55 dBm enters:
+        // touching or almost touching reads around -45, while a phone half a
+        // metre away is already in the -50s. Once shown, keep the prompt until
+        // -62 dBm. The 600 ms hold rejects a one-off spike while still feeling
+        // immediate, and the freshness window covers the slower advertising
+        // interval of a phone that does not have Mithaq open.
         private const val DROP_MIN_RSSI = -55
-        private const val DROP_SIGHTING_MS = 4_000L
-        private const val DROP_HOLD_MS = 1_200L
-        private const val DROP_GRACE_MS = 2_000L
+        private const val DROP_KEEP_RSSI = -62
+        // A phone that does not have Mithaq open advertises about once a
+        // second, and the controller can miss two or three events in a row.
+        // Four seconds follows a hand that is moving (the RSSI check hides it
+        // sooner) while not blinking off a stationary phone.
+        private const val DROP_STALE_MS = 4_000L
+        private const val DROP_HOLD_MS = 600L
         private const val DROP_DISMISS_MS = 2L * 60_000
 
         // A STUN result is reused only briefly; a stale public address must

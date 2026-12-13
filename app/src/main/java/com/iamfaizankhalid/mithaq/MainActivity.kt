@@ -518,7 +518,7 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     LaunchedEffect(Unit) {
         while (true) {
             engine.mithaqDropTick()
-            delay(700)
+            delay(300)
         }
     }
 

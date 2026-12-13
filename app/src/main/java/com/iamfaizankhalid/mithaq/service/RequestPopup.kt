@@ -14,8 +14,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.iamfaizankhalid.mithaq.core.device.DeviceKind
-import com.iamfaizankhalid.mithaq.iconRes
+import com.iamfaizankhalid.mithaq.R
 import kotlin.math.roundToInt
 
 /**
@@ -38,7 +37,6 @@ object RequestPopup {
     private data class Request(
         val personId: String,
         val name: String,
-        val deviceKind: DeviceKind,
         val dropOffer: Boolean,
     )
 
@@ -75,14 +73,13 @@ object RequestPopup {
         context: Context,
         personId: String,
         name: String,
-        deviceKind: DeviceKind = DeviceKind.UNKNOWN,
         dropOffer: Boolean = false,
         callbacks: Callbacks,
     ) {
         if (!isEnabled(context) || !Settings.canDrawOverlays(context)) return
         this.callbacks = callbacks
         if (current?.personId == personId || queue.any { it.personId == personId }) return
-        queue.addLast(Request(personId, name, deviceKind, dropOffer))
+        queue.addLast(Request(personId, name, dropOffer))
         if (current == null) showNext(context.applicationContext)
     }
 
@@ -212,8 +209,7 @@ object RequestPopup {
         }
         center.addView(
             ImageView(context).apply {
-                setImageResource(next.deviceKind.iconRes())
-                setColorFilter(secondary)
+                setImageResource(R.drawable.ic_mithaq_link)
                 scaleType = ImageView.ScaleType.FIT_CENTER
             },
             LinearLayout.LayoutParams(dp(96), dp(96)),

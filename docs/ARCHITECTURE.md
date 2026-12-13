@@ -124,22 +124,28 @@ process-wide singleton shared by the UI and the bound service.
   bursts so incoming connections stay reliable. Scanning is fast while the
   Mithaq window is visible or a dial is in progress; otherwise it runs for a
   couple of seconds a minute, which keeps a sleeping phone quiet.
-- Advertising uses extended advertising where the chip supports it, so the
-  whole display name fits and data moves over the 2M secondary PHY; the
-  legacy 31-byte advertisement remains the fallback. The default is a medium
-  TX power with a balanced 1M scan; **Higher power discovery** raises TX power
-  and asks for coded PHY so distant devices stay visible, falling back to 1M
-  when the chip rejects extended scanning. A sleeping phone advertises on a
-  long interval and switches back when the screen is on.
+- Advertising is **legacy-only**. Extended advertising moves the manufacturer
+  data into an auxiliary packet, and some scanners (the Galaxy A07 among them)
+  never fetch it, so the phone is invisible even at touching distance. The
+  legacy payload is large enough for the PSM, tag, kind and a truncated name.
+  Scans use **no hardware filters**: Samsung controllers exhaust their limited
+  filter slots with system BLE apps and then silently block ours, so the
+  callback checks the manufacturer id in software.
+- The default is a medium TX power with a balanced 1M scan; **Higher power
+  discovery** raises TX power and scans every PHY (coded included) so distant
+  devices stay visible, falling back to the 1M scan when the chip rejects it.
+  A sleeping phone advertises on a long interval and switches back when the
+  screen is on.
 - Dialing tries L2CAP first and falls back to the fixed RFCOMM service UUID
   when the CoC fails or was never advertised.
 - Both sides exchange a signed-by-key identity card (`MTHQ-BT1` frame) before
   Noise; the card is accepted only if `ContactID(key) == id`, then the normal
   Noise IK handshake and `EncryptedFrameCodec` run unchanged.
-- A legacy advertisement is limited to 24 data bytes, so the name is truncated
-  to 13 UTF-8 bytes there; extended advertising carries up to 48 bytes. The
-  tag is what maps a sighting to a saved contact; BLE addresses rotate, so the
-  freshest sighting for a tag is used when dialing.
+- The advertisement is limited to 24 data bytes, so the name is truncated to
+  13 UTF-8 bytes. The tag is what maps a sighting to a saved contact; BLE
+  addresses rotate, so the freshest sighting for a tag is used when dialing.
+  The advertised name is only a hint; the full name arrives over the
+  authenticated connection.
 - One tap on the visible peer sends a connection request; a saved contact
   connects only on an explicit user or app request. The UI labels the session
   "Bluetooth · direct" and shows the Bluetooth address.

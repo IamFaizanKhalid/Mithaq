@@ -427,6 +427,13 @@ ticket), with an optional "also save to phone contacts".
 - The other phone is not required to have Mithaq open. It already advertises
   in the background and accepts inbound connections, so it can be detected
   and prompted while the app is closed.
+- A sighting is smoothed over the last 1.5 s (median), so one multipath spike
+  cannot raise the prompt. The prompt enters at -55 dBm sustained for 600 ms;
+  once shown it is kept until -62 dBm, and it disappears on the first report
+  below that or after 4 s without an advertisement. This tracks a hand
+  bringing the phones together and moving them apart while still tolerating
+  the roughly one-second advertising interval of a phone that does not have
+  Mithaq open.
 - Enabling MithaqDrop also enables **Bluetooth** and **Turn on automatically**
   (`bluetooth = true`, `autoBluetooth = true`), because the feature is
   meaningless without the radio. Disabling MithaqDrop leaves those settings
