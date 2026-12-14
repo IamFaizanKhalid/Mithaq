@@ -5,46 +5,106 @@ describes current behaviour; treat it as a plan that still needs approval and
 testing. For uncommitted ideas that are not tasks or plans, see
 [`IDEAS.md`](IDEAS.md).
 
-## Fresh peer addresses
+## Next in line: authenticated endpoint refresh (fresh peer addresses)
 
-**Status:** not implemented. Idea captured 2026-12.
+**Status:** next in line. Design captured 2026-12. Not implemented.
 
-### Problem
+### Why this is next
 
-A contact stores the peer's Iroh ticket, which contains the endpoint id, the
-relay URL and the direct addresses that were valid when the ticket was
-exchanged. On a mobile network the public IPv4 address and port change often,
-and a privacy IPv6 address can rotate. A saved ticket can therefore describe a
-peer that is still online but no longer reachable at those addresses until the
-peer reconnects and sends a newer ticket.
+Mithaq already has the internet transport pieces: Iroh QUIC, relay fallback,
+STUN, PCP/NAT-PMP/UPnP, a fixed UDP port and a TCP fallback. The missing piece
+is not another transport. It is addressing.
 
-### Options
+A contact stores the Iroh ticket captured at pairing. That ticket contains the
+endpoint id, the relay URL and the direct addresses that were valid at the
+time. A newer ticket is exchanged only when a session already exists. After a
+network change, the saved direct addresses can therefore be stale. Relay may
+rescue the connection, but then the path is relayed rather than direct. If
+relay is off or blocked, the contact can look unreachable even though both
+phones are online.
 
-1. **Rendezvous ticket lookup.** The rendezvous server already knows the
-   contact when a pairing code is claimed. Store the latest signed ticket per
-   contact id and let an approved contact fetch it before dialing. This
-   reuses existing infrastructure and does not publish anything to a third
-   party. Needs a server-side record and an authenticated read path.
-2. **Opt-in Iroh pkarr/DNS publication.** Iroh can publish a signed endpoint
-   record so peers resolve fresh addresses through DNS. This is the most
-   robust option but exposes the node id and addresses to public discovery,
-   so it must stay opt-in with plain-language text.
-3. **Refresh on every network change.** When the local network changes, send
-   the new ticket to contacts that already have a session, and expire direct
-   addresses older than a short TTL so a stale address is not preferred over
-   a relay.
+The next milestone is to resolve a fresh, signed endpoint record before
+dialing, try the peer's current direct candidates first, and keep relay as the
+fallback.
 
-All three can be combined: option 3 for peers we are talking to, option 1 for
-approved contacts we are not, and option 2 only for users who accept the
-privacy trade-off.
+### Endpoint record
+
+A signed, short-lived record rather than an opaque ticket string:
+
+```text
+contactId, endpointId, relay, directAddresses, tcpAddresses,
+issuedAt, expiresAt, signature
+```
+
+- Signed with the identity key and verified against the contact's public key.
+- Short TTL, for example 10–15 minutes.
+- Reachability data only. It never contains application payload.
+- Expired or badly signed records are rejected and the saved ticket is used.
+
+### Flow
+
+1. Publish the record on app start, network change, relay change and public-IP
+   change. Refresh it while internet is enabled.
+2. Before dialing a saved contact, fetch the latest record and verify its
+   signature and expiry.
+3. Try its direct candidates first.
+4. Fall back to the saved ticket.
+5. Fall back to relay if direct fails.
+6. If the session starts relayed, exchange fresh endpoint information and let
+   Iroh attempt the direct upgrade.
+
+### Lookup service
+
+- Reuse the rendezvous server, but add an authenticated endpoint-record store.
+- Key records by a pairwise lookup token derived from the shared contact
+  secret, not the raw contact id, so the server does not learn the contact
+  graph.
+- Store only the signed opaque record, with a short TTL and read/write rate
+  limits.
+- Self-hosting must remain possible.
+- Optional later: opt-in Iroh pkarr/DNS publication for users who accept
+  public exposure of the node id and addresses.
 
 ### What not to do
 
+- Do not add another transport or reimplement hole punching. Iroh already does
+  QUIC, UDP hole punching, relay fallback and path migration.
+- Do not make TCP fallback the main internet path. It is useful for IPv6 and
+  port-mapped networks, but most mobile carriers block inbound TCP.
 - Do not publish endpoint records by default.
 - Do not keep trying a direct address that has failed repeatedly; move it
   behind the relay until it is refreshed.
 - Do not treat a relay connection as proof that the direct address is bad;
   the peer may simply be offline.
+- Do not make the lookup mandatory. The saved ticket remains a fallback.
+
+### First slice
+
+1. Add the signed record and its TTL.
+2. Publish on network change.
+3. Fetch before the Iroh dial.
+4. Keep the saved ticket as fallback.
+
+No DHT, no pkarr and no public DNS publication in the first slice.
+
+### Acceptance criteria
+
+- After one side changes from Wi-Fi to mobile data, the other side connects
+  directly without a relay when NAT allows it.
+- If direct fails, relay still connects.
+- A stale or tampered record is rejected and the saved ticket is used.
+- The lookup service stores no application payload.
+- Diagnostics show record age and whether the path is direct or relayed.
+
+### Testing
+
+- Two devices on different networks; move one from Wi-Fi to mobile data and
+  connect.
+- Restart one device and connect from the saved contact.
+- Disable relay and verify a direct-only connection.
+- Test a symmetric-NAT pair and verify relay fallback.
+- Tamper with a signature and expire a record; verify both are rejected.
+- Confirm the pairwise token does not expose the contact graph.
 
 ## Per-app network permissions
 
