@@ -414,7 +414,9 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
 
     /** Makes the running scan match the requested configuration. */
     private fun ensureScan(active: Boolean) {
-        if (!enabled() || !canScan()) return
+        // A stopped transport must stay stopped even if a connection attempt
+        // that started earlier asks for a scan.
+        if (!running || !enabled() || !canScan()) return
         val key = scanKeyFor(active)
         synchronized(scanLock) {
             if (scanning && scanKey == key) return

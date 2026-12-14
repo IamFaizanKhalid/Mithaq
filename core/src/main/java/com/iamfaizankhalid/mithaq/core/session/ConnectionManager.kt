@@ -149,7 +149,11 @@ class ConnectionManager(
         stopped = false
         transport.start { channel -> handleInbound(channel) }
         discovery.start()
-        ble.start { channel -> handleInboundBle(channel) }
+        if (options().bluetooth) {
+            ble.start { channel -> handleInboundBle(channel) }
+        } else {
+            ble.stop()
+        }
         // Wi-Fi Direct is started on demand. Publishing at launch makes some
         // phones show a system "turn off Wi-Fi Direct / Sharing" prompt, even
         // when a shared network or Bluetooth already works.
@@ -179,9 +183,22 @@ class ConnectionManager(
     }
 
     fun restartBluetooth() {
+        if (!options().bluetooth) {
+            ble.stop()
+            return
+        }
         if (!ble.isRunning()) {
             ble.stop()
             ble.start { channel -> handleInboundBle(channel) }
+        }
+    }
+
+    /** Starts or stops Mithaq's Bluetooth listener when its switch changes. */
+    fun setBluetoothEnabled(enabled: Boolean) {
+        if (enabled) {
+            restartBluetooth()
+        } else {
+            ble.stop()
         }
     }
 
@@ -749,6 +766,9 @@ class ConnectionManager(
      * sighting may be stale, so actively scan for a fresh one.
      */
     private suspend fun dialBluetoothFallback(contact: Contact): PeerConnection {
+        // Bluetooth may have been switched off while this attempt was being
+        // prepared. Never restart the radio work the user just disabled.
+        if (!options().bluetooth) throw IOException("Bluetooth is disabled")
         // A sighting may be stale or absent; scan fast for this attempt instead
         // of waiting for the next idle burst.
         ble.requestScanBoost(20_000)
@@ -762,6 +782,9 @@ class ConnectionManager(
         val tried = HashSet<String>()
         var lastError: Exception? = null
         while (System.currentTimeMillis() < bluetoothDeadline) {
+            // The user may turn Bluetooth off during the wait. Stop scanning
+            // and advertising immediately instead of waiting for the deadline.
+            if (!options().bluetooth) throw IOException("Bluetooth is disabled")
             ble.startScanning()
             val peer = ble.freshest(tag, maxAgeMs = BLE_FRESHNESS_MS)
             if (peer != null && tried.add(peer.mac)) {

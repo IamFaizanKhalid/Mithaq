@@ -315,6 +315,38 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         scope.launch { snackbar.showSnackbar(text) }
     }
 
+    // First-open setup: explain the core permissions before Android's own
+    // dialogs. Optional permissions (camera, phonebook, pop-ups) stay tied to
+    // the action that needs them.
+    var showPermissionSetup by rememberSaveable { mutableStateOf(false) }
+    var permissionPromptHandled by rememberSaveable { mutableStateOf(false) }
+    var missingPermissions by remember { mutableStateOf(missingCorePermissions(context)) }
+    val permissionLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(permissionLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                missingPermissions = missingCorePermissions(context)
+            }
+        }
+        permissionLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { permissionLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val startupPermissions = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        engine.retryBluetooth()
+        if (grants.values.any { !it }) {
+            notify("Some permissions were denied. You can grant them in Android settings.")
+        }
+    }
+    LaunchedEffect(Unit) {
+        if (!permissionPromptHandled) {
+            permissionPromptHandled = true
+            missingPermissions = missingCorePermissions(context)
+            showPermissionSetup = missingPermissions.isNotEmpty()
+        }
+    }
+
     fun popContactNav() {
         contactNav = contactNav.dropLast(1)
     }
@@ -547,57 +579,6 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) showScanner = true else notify("Camera permission is needed to scan QR codes")
-    }
-
-    val bluetoothPermissions = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions(),
-    ) { engine.retryBluetooth() }
-
-    val notificationPermission = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { }
-
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val wanted = mutableListOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_ADVERTISE,
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                wanted += Manifest.permission.NEARBY_WIFI_DEVICES
-            } else {
-                // Android 12 needs location for Wi-Fi Direct discovery.
-                wanted += Manifest.permission.ACCESS_FINE_LOCATION
-            }
-            val missing = wanted.filter {
-                ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
-            }
-            if (missing.isEmpty()) {
-                engine.retryBluetooth()
-            } else {
-                bluetoothPermissions.launch(missing.toTypedArray())
-            }
-        } else if (ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.ACCESS_FINE_LOCATION,
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            bluetoothPermissions.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION))
-        } else {
-            engine.retryBluetooth()
-        }
     }
 
     fun applyCode(text: String) {
@@ -879,6 +860,45 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 onImportPhoneContacts = { startPhoneImport() },
             )
         }
+    }
+
+    if (showPermissionSetup) {
+        AlertDialog(
+            onDismissRequest = { showPermissionSetup = false },
+            title = { Text("Set up Mithaq") },
+            text = {
+                Column {
+                    Text(
+                        "Mithaq needs these permissions to find nearby phones and keep " +
+                            "the connection service running:",
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    missingPermissionSummary(context).forEach { line ->
+                        Text("• $line", style = MaterialTheme.typography.bodyMedium)
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    Text(
+                        "Android will ask for each group next. Camera, phonebook and " +
+                            "pop-ups are optional and are requested when you use them.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showPermissionSetup = false
+                        if (missingPermissions.isNotEmpty()) {
+                            startupPermissions.launch(missingPermissions.toTypedArray())
+                        }
+                    },
+                ) { Text("Continue") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPermissionSetup = false }) { Text("Not now") }
+            },
+        )
     }
 
     if (showAdd) {

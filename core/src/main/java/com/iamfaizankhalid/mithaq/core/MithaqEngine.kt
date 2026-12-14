@@ -448,6 +448,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
         }
         syncRelays()
+        // A saved MithaqDrop state must not outlive the Bluetooth switch it
+        // depends on. This also repairs installs where Drop was on before
+        // turning Bluetooth off started turning Drop off.
+        if (mithaqDrop && !options.bluetooth) {
+            mithaqDrop = false
+            prefs.edit().putBoolean(KEY_MITHAQ_DROP, false).apply()
+            log("mithaqdrop: off (Bluetooth is disabled)")
+        }
         connections.start()
         startTransportMonitor()
         nat.start(transport.port)
@@ -2015,6 +2023,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     as android.net.wifi.WifiManager
                 wifi.isWifiEnabled = true
             }.onFailure { log("wifi: could not enable automatically: ${it.message}") }
+        }
+        // MithaqDrop is meaningless without Bluetooth, so turning the
+        // Bluetooth switch off also turns MithaqDrop off instead of leaving a
+        // setting that cannot work.
+        if (!next.bluetooth && mithaqDrop) setMithaqDrop(false)
+        if (next.bluetooth != previous.bluetooth) {
+            connections.setBluetoothEnabled(next.bluetooth)
         }
         connections.allLinks().forEach { link ->
             val allowed = when (link.transport) {

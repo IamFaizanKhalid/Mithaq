@@ -204,14 +204,17 @@ internal fun SettingsScreen(
     val context = LocalContext.current
     val pinSet = AppLock.pinSet
     var showAppLock by remember { mutableStateOf(false) }
+    var showMithaqDrop by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
     var overlaysAllowed by remember { mutableStateOf(AndroidSettings.canDrawOverlays(context)) }
+    var nearbyAllowed by remember { mutableStateOf(nearbyPermissionsGranted(context)) }
     var popupsEnabled by remember { mutableStateOf(RequestPopup.isEnabled(context)) }
     var requestingOverlay by rememberSaveable { mutableStateOf(false) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 overlaysAllowed = AndroidSettings.canDrawOverlays(context)
+                nearbyAllowed = nearbyPermissionsGranted(context)
                 if (requestingOverlay && overlaysAllowed) {
                     requestingOverlay = false
                     RequestPopup.setEnabled(context, true)
@@ -362,6 +365,26 @@ internal fun SettingsScreen(
                     onClick = { showAppLock = true },
                     iconRes = R.drawable.ic_lock,
                 )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                TransportToggle(
+                    title = "MithaqDrop",
+                    subtitle = when {
+                        !state.mithaqDrop ->
+                            "Share with a phone held close. Needs Bluetooth and display over other apps."
+                        !nearbyAllowed ->
+                            "On · allow Nearby devices permission so Bluetooth can work."
+                        !state.options.bluetooth ->
+                            "On · Bluetooth is off; turn it on to use MithaqDrop."
+                        !overlaysAllowed ->
+                            "On · allow display over other apps for prompts while Mithaq is closed."
+                        else ->
+                            "On · Bluetooth is on; prompts can appear over other apps."
+                    },
+                    enabled = state.mithaqDrop,
+                    onEnabled = { engine.setMithaqDrop(it) },
+                    onOpen = { showMithaqDrop = true },
+                    iconRes = R.drawable.ic_radar,
+                )
             }
         }
 
@@ -375,18 +398,6 @@ internal fun SettingsScreen(
                     onEnabled = { engine.setConnectionOptions(state.options.copy(bluetooth = it)) },
                     onOpen = onOpenBluetooth,
                     iconRes = R.drawable.ic_bluetooth,
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                TransportToggle(
-                    title = "MithaqDrop",
-                    subtitle = if (state.mithaqDrop) {
-                        "On · share with a phone held close while Mithaq is open"
-                    } else {
-                        "Share with a phone held close; keeps Bluetooth on"
-                    },
-                    enabled = state.mithaqDrop,
-                    onEnabled = { engine.setMithaqDrop(it) },
-                    iconRes = R.drawable.ic_radar,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 TransportToggle(
@@ -486,6 +497,16 @@ internal fun SettingsScreen(
 
     if (showAppLock) {
         AppLockSettingsScreen(onDismiss = { showAppLock = false })
+    }
+    if (showMithaqDrop) {
+        MithaqDropSettingsScreen(
+            state = state,
+            engine = engine,
+            overlaysAllowed = overlaysAllowed,
+            onDismiss = { showMithaqDrop = false },
+            onOpenBluetooth = onOpenBluetooth,
+            onRequestOverlay = ::requestOverlayPermission,
+        )
     }
 }
 
