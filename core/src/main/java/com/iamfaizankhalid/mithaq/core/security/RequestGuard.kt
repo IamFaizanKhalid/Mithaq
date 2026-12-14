@@ -25,6 +25,23 @@ class RequestGuard(
     private val hostEvents = HashMap<String, ArrayDeque<Long>>()
     private val globalEvents = ArrayDeque<Long>()
 
+    /**
+     * Checks whether a request could be admitted without consuming any
+     * budget. Used when issuing a challenge: a connection that dies before
+     * the proof arrives must not lock the requester out for the cooldown.
+     */
+    fun check(
+        contactId: String,
+        host: String,
+        pending: Int,
+        ignoreCooldown: Boolean = false,
+    ): Decision = synchronized(lock) {
+        val now = clock()
+        prune(now)
+        checkLocked(now, contactId, host, pending, ignoreCooldown)
+    }
+
+    /** Admits a request and records it against the identity, host, and global budgets. */
     fun admit(
         contactId: String,
         host: String,
@@ -33,6 +50,23 @@ class RequestGuard(
     ): Decision = synchronized(lock) {
         val now = clock()
         prune(now)
+        val decision = checkLocked(now, contactId, host, pending, ignoreCooldown)
+        if (decision != Decision.ACCEPT) return decision
+
+        lastByIdentity[contactId] = now
+        hostEvents.getOrPut(host) { ArrayDeque() }.addLast(now)
+        globalEvents.addLast(now)
+        trimMaps()
+        Decision.ACCEPT
+    }
+
+    private fun checkLocked(
+        now: Long,
+        contactId: String,
+        host: String,
+        pending: Int,
+        ignoreCooldown: Boolean,
+    ): Decision {
         if (pending >= maxPending) return Decision.PENDING_FULL
         // A peer the user removed is allowed to ask again right away: its
         // earlier attempt was dropped without the user seeing it.
@@ -41,15 +75,9 @@ class RequestGuard(
                 if (now - it < identityCooldownMs) return Decision.COOLDOWN
             }
         }
-        val events = hostEvents.getOrPut(host) { ArrayDeque() }
-        if (events.size >= hostLimit) return Decision.HOST_LIMITED
+        if ((hostEvents[host]?.size ?: 0) >= hostLimit) return Decision.HOST_LIMITED
         if (globalEvents.size >= globalLimit) return Decision.GLOBAL_LIMITED
-
-        lastByIdentity[contactId] = now
-        events.addLast(now)
-        globalEvents.addLast(now)
-        trimMaps()
-        Decision.ACCEPT
+        return Decision.ACCEPT
     }
 
     fun pendingLimit(): Int = maxPending

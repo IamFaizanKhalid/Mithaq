@@ -2187,8 +2187,11 @@ class ConnectionManager(
             if (counter == null) {
                 // A removed peer may ask again immediately instead of waiting
                 // out a cooldown set by the attempt that was silently dropped.
+                // Only check here: the budget is consumed once the proof
+                // arrives, so a connection that dies mid-challenge does not
+                // lock the requester out.
                 val ignoreCooldown = contacts.isRemoved(contactId)
-                when (val decision = requestGuard.admit(
+                when (val decision = requestGuard.check(
                     contactId,
                     connection.endpoint.host,
                     pending,
@@ -2222,6 +2225,21 @@ class ConnectionManager(
             }
             connection.challengeNonce = null
             connection.challengeIssuedAtEpochMs = 0L
+            // The proof is in, so this is a real request: charge it to the
+            // identity and host budgets now.
+            when (val decision = requestGuard.admit(
+                contactId,
+                connection.endpoint.host,
+                pendingIncomingCount(),
+                contacts.isRemoved(contactId),
+            )) {
+                RequestGuard.Decision.ACCEPT -> Unit
+                else -> {
+                    host.onLog("contact: request from $contactId rejected ($decision)")
+                    connection.close("request refused")
+                    return
+                }
+            }
         } else {
             // A saved peer may ask again right after a decline. Its identity
             // is already authenticated, so the identity cooldown would only
