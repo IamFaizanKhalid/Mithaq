@@ -106,6 +106,168 @@ No DHT, no pkarr and no public DNS publication in the first slice.
 - Tamper with a signature and expire a record; verify both are rejected.
 - Confirm the pairwise token does not expose the contact graph.
 
+## Identity backup and restore
+
+**Status:** needs a proper design before publishing. The current restore must
+not ship as-is. Captured 2026-12.
+
+### Problem
+
+Mithaq currently treats one X25519 key pair (`identity.json`) as both the
+device and the person. `IdentityBackup` copies that key pair, and restore
+overwrites `identity.json` while leaving contacts, settings, sessions and app
+grants in place. Nothing distinguishes two live copies of that key.
+
+Restoring the same backup on a second phone gives both phones the same
+ContactID, public key and Bluetooth tag, but different endpoints, tickets and
+local stores. Peers cannot tell them apart: tickets flap, sessions and prekeys
+collide, duplicate links are closed, and messages/acks split. Restoring over an
+existing install also mixes the old identity's contacts and settings with the
+restored key. Neither copy can be revoked on its own.
+
+The backup screen also promises "moving to a new device", which the current
+device-key model cannot support safely.
+
+### Goal
+
+Make backup and restore a first-class, non-destructive operation that:
+
+- never creates two devices that claim to be the same device;
+- can move a person to a new phone without silently leaving a live copy;
+- can recover after loss, reinstall or a broken phone;
+- carries Mithaq-owned data completely and atomically;
+- never carries application payloads;
+- has a clear answer for an old device that stays offline.
+
+This is not a destructive "backup means reset" workaround. If the identity
+model cannot support a safe non-destructive restore, fix the identity model
+first.
+
+### Recommended direction: identity root plus device keys
+
+Separate the stable thing a contact trusts from the key a device uses:
+
+- A long-lived identity root key defines the person. `ContactID` derives from
+  this key and stays stable across devices.
+- Every installation generates its own device key pair and random `deviceId`.
+- The root key signs a device certificate:
+  `{contactId, deviceId, devicePublicKey, issuedAt, capabilities}`.
+- Noise sessions authenticate the device key, bind the device certificate and
+  ContactID into the handshake, and expose the verified device id.
+- Contacts pin the root public key and keep the set of certified devices with
+  the highest signed roster and revocation record.
+- A device can be added or revoked with a signed roster update. A session from
+  an unknown or revoked device is rejected.
+- Backup exports the root key and Mithaq data. Restore generates a fresh device
+  key and certificate; it never copies a device private key.
+- Restoring the same backup twice creates two certified devices, not two
+  copies of one device. That is a visible multi-device state the user can
+  revoke, not a silent duplicate.
+
+This also gives My devices a proper foundation: own devices are certified
+devices under one identity, not a collection of unrelated contact identities.
+The existing My devices roster design must be reconciled with this before
+implementation.
+
+### Backup contents
+
+Include:
+
+- identity root key pair and display name;
+- contacts: ContactID/public key, alias, person grouping, blocked state;
+- safe Mithaq settings: transport toggles, privacy choices, relay selection;
+- schema version, KDF parameters and creation time.
+
+Exclude:
+
+- device private keys, session keys, tickets, endpoints and BLE state;
+- pending or rejected requests, connection history and replay state;
+- app registrations and granted permissions (re-approve on the new device);
+- the app-lock PIN (set it again);
+- MithaqDrop, visibility and other device-specific state;
+- every application payload, including Najwa messages and its E2EE state.
+
+Contacts and settings are optional at export, but a bundle containing them
+must be encrypted. A bundle with contacts or a private key must require a
+password. Use a versioned file bundle rather than a QR-sized string once
+contacts and settings are included.
+
+### Restore flow
+
+1. Validate and decrypt the bundle completely before changing local state.
+2. Show the identity being restored and the current device being replaced.
+3. Stop the engine and write a reset/restore journal marker.
+4. Reset identity-bound state, not just `identity.json`.
+5. Write the restored root identity and data atomically.
+6. Generate a new device key and certificate for this installation.
+7. Notify registered apps that the identity context changed.
+8. Restart the engine.
+9. When the old device reconnects, deliver the signed roster or revocation so
+   it locks or shows "this identity was moved" instead of continuing silently.
+
+A failure must leave either the old state or a resumable reset, never a
+half-restored identity.
+
+### Old device and offline copies
+
+- A signed roster or revocation record is authoritative when devices meet.
+- An old device that stays offline cannot be stopped. On its next contact it
+  must learn it is superseded or revoked and stop using the identity.
+- Do not promise remote wipe without an online authority.
+- Do not rely on `ANDROID_ID`, hardware serials or Keystore device binding for
+  a "same device only" rule. They are unreliable across reinstall/reset and are
+  not a security boundary.
+
+### What not to do
+
+- Do not keep the current copy-the-key restore.
+- Do not ship destructive "backup means reset" as the final design.
+- Do not treat a restored backup as a second live copy of one device.
+- Do not silently replace a contact's device set when a new device appears.
+- Do not put application payloads in the Mithaq backup.
+- Do not make a QR code the only transport for a contacts bundle.
+- Do not make a server the only way to restore.
+
+### Acceptance criteria
+
+- Restoring on a second device while the first is online results in two
+  certified devices under one identity; the user sees both and can revoke one.
+- Revoking the old device stops its sessions; on reconnect it locks itself.
+- A backup never includes application payloads.
+- Restore is atomic across process death, disk-full and bad-password failures.
+- Contacts and settings survive a move; stale endpoints and tickets do not.
+- An unencrypted bundle containing contacts is refused.
+- Duplicate `(contactId, deviceId)` cannot create two active sessions.
+- A restored device has a new device key; the old device key is not reused.
+
+### Testing
+
+- Back up on A, restore on B, both online: two devices visible; revoke A; A
+  reconnects and locks.
+- Restore the same bundle on C: three certified devices, each visible and
+  individually revocable.
+- Restore with a wrong password, corrupt bundle or truncated bundle: no local
+  state changes.
+- Kill the process during reset and during import; verify recovery.
+- Move contacts and settings, then confirm endpoints and tickets are
+  re-discovered rather than restored.
+- Confirm Najwa data is untouched by Mithaq's backup and that the app is told
+  the identity changed.
+- Migrate two devices that share an old v1 key: detect the conflict and require
+  one copy to reset.
+
+### Open questions
+
+- Is the stable identity a person/account, or does ContactID remain per device
+  and My devices stays a separate grouping? Pick one before coding.
+- Does the root key live on every device, or only on a primary device that
+  certifies others? A revoked device must not be able to re-authorise itself.
+- How is a lost-phone recovery authorised without the old device: root backup
+  password only, or an additional recovery key?
+- Should contacts and settings be in the default bundle or opt-in?
+- How do apps receive an identity-changed event, and what must they clear?
+- How do legacy v1 identities migrate to device certificates?
+
 ## Per-app network permissions
 
 **Status:** not implemented. Idea captured 2026-12.
@@ -291,7 +453,9 @@ Two devices:
 
 ## My devices
 
-**Status:** not implemented. Idea captured 2026-12.
+**Status:** not implemented. Idea captured 2026-12. Depends on the identity
+backup/restore design above; the current roster assumes each device has its own
+identity and must be reconciled before implementation.
 
 ### Goal
 
