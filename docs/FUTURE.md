@@ -2,7 +2,8 @@
 
 These are designs we have discussed but **not implemented**. Nothing here
 describes current behaviour; treat it as a plan that still needs approval and
-testing.
+testing. For uncommitted ideas that are not tasks or plans, see
+[`IDEAS.md`](IDEAS.md).
 
 ## Fresh peer addresses
 

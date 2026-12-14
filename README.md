@@ -78,9 +78,11 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
 
 ## Documentation
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the current design and
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the current design,
 [`docs/FUTURE.md`](docs/FUTURE.md) for designs that are not implemented yet,
-including fresh peer addresses and per-app network permissions.
+including fresh peer addresses and per-app network permissions, and
+[`docs/IDEAS.md`](docs/IDEAS.md) for uncommitted ideas that are not tasks or
+plans.
 
 ## Licence
 
