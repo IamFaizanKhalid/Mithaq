@@ -472,8 +472,12 @@ class PeerConnection(
 
     companion object {
         private const val MAX_FRAMES_PER_SECOND = 1_000
-        private const val KEEPALIVE_CHECK_MS = 3_000L
-        private const val KEEPALIVE_PING_AFTER_MS = 5_000L
-        private const val KEEPALIVE_TIMEOUT_MS = 12_000L
+        private const val KEEPALIVE_CHECK_MS = 1_000L
+        private const val KEEPALIVE_PING_AFTER_MS = 3_000L
+        // A dead relay or iroh path used to stay "connected" for 12 seconds,
+        // long enough to lose a whole sentence of a call. A missing reply for
+        // six seconds now drops the link so a standby path or a redial can
+        // take over; live audio keeps the inbound timer fresh.
+        private const val KEEPALIVE_TIMEOUT_MS = 6_000L
     }
 }

@@ -1020,7 +1020,8 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 PersonDialog(
                     person = person,
                     allDevices = state.contacts,
-                    connectionSpeed = connectionSpeed(
+                    linkSpeed = activeLinkSpeed(person.devices.flatMap { it.paths }),
+                    currentSpeed = currentSpeed(
                         person.devices.first().contactId,
                         state.appConnections,
                     ),
@@ -1104,7 +1105,8 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                         engine.requestConnection(contact.contactId)
                         notify("Connection request sent")
                     },
-                    connectionSpeed = connectionSpeed(contact.contactId, state.appConnections),
+                    linkSpeed = activeLinkSpeed(contact.paths),
+                    currentSpeed = currentSpeed(contact.contactId, state.appConnections),
                 )
             }
         }

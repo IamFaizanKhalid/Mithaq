@@ -227,7 +227,7 @@ internal fun AppAvatar(appId: String, size: Int = 44) {
     }
 }
 
-internal fun connectionSpeed(contactId: String, connections: List<AppConnectionView>): String {
+internal fun currentSpeed(contactId: String, connections: List<AppConnectionView>): String {
     val live = connections.filter {
         it.contactId == contactId && it.activeLink && it.streamOpen && it.openForMs > 1_000
     }
@@ -239,6 +239,23 @@ internal fun connectionSpeed(contactId: String, connections: List<AppConnectionV
         bps >= 1_000_000 -> String.format(Locale.US, "%.1f MB/s", bps / 1_000_000)
         bps >= 1_000 -> String.format(Locale.US, "%.0f KB/s", bps / 1_000)
         else -> String.format(Locale.US, "%.0f B/s", bps)
+    }
+}
+
+/**
+ * The fixed rate of the active physical link, as opposed to the measured
+ * throughput shown by [currentSpeed]. Local radios have a known ceiling;
+ * internet paths vary with the route, so they are not given a fake number.
+ */
+internal fun activeLinkSpeed(paths: List<PathView>): String {
+    val active = paths.firstOrNull { it.active } ?: return "—"
+    return when (active.transport) {
+        "Bluetooth" -> "2 Mbps"
+        "Wi-Fi Direct" -> "150 Mbps"
+        "Wi-Fi Aware" -> "20 Mbps"
+        "Wi-Fi" -> "150 Mbps"
+        "Iroh", "TCP", "Relay" -> "Variable"
+        else -> "—"
     }
 }
 

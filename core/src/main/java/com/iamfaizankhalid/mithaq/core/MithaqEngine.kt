@@ -513,6 +513,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             override fun onLost(network: android.net.Network) {
                 scope.launch {
                     checkWifi()
+                    // Wait for Android to settle a replacement network before
+                    // declaring the internet gone, then close relay/iroh paths
+                    // that cannot possibly work any more.
+                    delay(1_500)
+                    checkInternet()
                     delay(2_000)
                     connections.broadcastEndpointInfo()
                 }
@@ -522,7 +527,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 network: android.net.Network,
                 capabilities: android.net.NetworkCapabilities,
             ) {
-                scope.launch { checkWifi() }
+                scope.launch {
+                    checkWifi()
+                    if (!capabilities.hasCapability(
+                            android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET,
+                        )
+                    ) {
+                        delay(1_500)
+                        checkInternet()
+                    }
+                }
             }
         }
         if (runCatching { cm.registerDefaultNetworkCallback(callback) }.isSuccess) {
@@ -582,6 +596,27 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 ?.isWifiEnabled == true
         }.getOrDefault(true)
         if (!wifiOn) connections.onWifiLost()
+    }
+
+    /**
+     * True when the default network no longer claims internet access, which
+     * means an iroh or relay session cannot send anything. The check is
+     * delayed by the caller so a normal Wi-Fi/mobile handover is not mistaken
+     * for an outage.
+     */
+    private fun checkInternet() {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager ?: return
+        val capabilities = runCatching {
+            cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        }.getOrNull()
+        val online = capabilities?.hasCapability(
+            android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET,
+        ) == true
+        if (!online) {
+            log("reachability: internet unavailable")
+            connections.onInternetLost()
+        }
     }
 
     override fun onNetworkAvailable() {
@@ -3096,6 +3131,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     override fun onStreamClosed(connection: PeerConnection, remoteStreamId: Int, reason: String?) {
         val handle = streamsByRemote.remove(RemoteStreamKey(connection, remoteStreamId)) ?: return
+        // A stream that already moved to a newer path keeps running; this is
+        // just the old path saying goodbye.
+        if (handle.connection !== connection || handle.remoteStreamId != remoteStreamId) {
+            return
+        }
         streams.remove(handle.globalId)
         handle.buffer.close(reason ?: "peer closed the stream")
         callbacks[handle.appId]?.callback?.onStreamClosed(handle.globalId, reason)
@@ -3165,9 +3205,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         previous: PeerConnection,
         current: PeerConnection,
     ) {
-        // The previous link is still alive as a backup. Move its streams to the
-        // new active path and replay from the last acknowledged offset, so an
-        // in-flight message is not stuck on the slower link.
+        // The previous link is still alive as a backup. Keep every stream on
+        // it while the new path is prepared, then replay from the last
+        // acknowledged offset under the handle lock. Nothing is detached and
+        // no write is lost while the switch is in flight.
+        if (previous.isAlive() && current.isAlive()) {
+            notifyAppConnectionType(contactId)
+            refresh()
+            scope.launch { moveOutgoingStreams(contactId, previous, current) }
+            return
+        }
         streamsByRemote.keys
             .filter { it.connection === previous }
             .forEach { streamsByRemote.remove(it) }
@@ -3189,6 +3236,65 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (outgoing.isNotEmpty()) scheduleRebind(contactId)
         refresh()
         notifyAppConnectionType(contactId)
+    }
+
+    /**
+     * Moves this device's outgoing streams to [current] one at a time. Until
+     * each open is accepted the stream keeps writing on [previous], so a live
+     * call keeps its audio; once accepted the replay buffer covers the gap and
+     * late frames from the old path are de-duplicated by offset.
+     */
+    private suspend fun moveOutgoingStreams(
+        contactId: String,
+        previous: PeerConnection,
+        current: PeerConnection,
+    ) {
+        val outgoing = streams.values.filter {
+            it.contactId == contactId && !it.incoming && it.connection === previous
+        }
+        for (handle in outgoing) {
+            if (!current.isAlive()) return
+            var allocated = -1
+            val remote = runCatching {
+                current.openRemoteStream(handle.appId, handle.streamName, handle.token) { id ->
+                    allocated = id
+                    // Map before the peer can replay so early frames are not
+                    // mistaken for a gap on the new path.
+                    streamsByRemote[RemoteStreamKey(current, id)] = handle
+                }
+            }.getOrNull()
+            if (remote == null) {
+                if (allocated > 0) {
+                    streamsByRemote.remove(RemoteStreamKey(current, allocated))
+                    current.closeRemoteStream(allocated)
+                }
+                continue
+            }
+            var switched = false
+            synchronized(handle) {
+                if (handle.connection === previous) {
+                    handle.connection = current
+                    handle.remoteStreamId = remote
+                    streamsByRemote[RemoteStreamKey(current, remote)] = handle
+                    switched = true
+                    handle.replayWrites().forEach { chunk ->
+                        if (current.isAlive()) {
+                            sendChunks(current, remote, chunk.data, chunk.offset)
+                        }
+                    }
+                }
+            }
+            if (!switched) {
+                // Another path already took this stream over.
+                streamsByRemote.remove(RemoteStreamKey(current, remote))
+                current.closeRemoteStream(remote)
+                continue
+            }
+            log("stream: #${handle.globalId} moved to ${current.transport.label}")
+        }
+        if (streams.values.none { it.contactId == contactId && it.connection == null }) {
+            connections.setReachability(contactId, Reachability.REACHABLE)
+        }
     }
 
     override fun onConnectionClosed(connection: PeerConnection, reason: String) {

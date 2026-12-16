@@ -2643,6 +2643,17 @@ class ConnectionManager(
         closeSessionsOn { it.transport == PeerTransport.BLUETOOTH }
     }
 
+    /**
+     * The device has no usable internet route (mobile data and Wi-Fi are both
+     * gone, or the default network lost its internet capability). Iroh and
+     * relay sessions cannot recover from that; close them now so a live call
+     * fails over to a local path or the app can reconnect, instead of waiting
+     * for the keepalive timeout.
+     */
+    fun onInternetLost() {
+        closeSessionsOn { it.transport.internet }
+    }
+
     @Volatile
     private var networkEpoch = 0L
 
