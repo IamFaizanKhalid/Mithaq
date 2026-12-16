@@ -120,6 +120,9 @@ data class ContactView(
     val personName: String = "",
     /** This pending request arrived as a MithaqDrop offer. */
     val dropOffer: Boolean = false,
+    /** Stream bytes uploaded to this device and downloaded from it. */
+    val bytesSent: Long = 0L,
+    val bytesReceived: Long = 0L,
 )
 
 /**

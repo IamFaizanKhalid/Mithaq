@@ -249,6 +249,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val appStreamsOpened = ConcurrentHashMap<String, AtomicInteger>()
     private val appBytesSent = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
     private val appBytesReceived = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    private val contactBytesSent = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    private val contactBytesReceived = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
     private val appLinkContacts = ConcurrentHashMap<String, MutableMap<String, Long>>()
     private val appApprovedAt = ConcurrentHashMap<String, Long>()
     private val revokedApps: MutableSet<String> =
@@ -2893,6 +2895,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // duplicate or a hole.
         val start = handle.recordWrite(data)
         countBytes(appBytesSent, handle.appId, data.size)
+        countBytes(contactBytesSent, handle.contactId, data.size)
         synchronized(handle) {
             val connection = handle.connection?.takeIf { it.isAlive() }
             if (connection != null && handle.remoteStreamId > 0) {
@@ -3095,6 +3098,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     val bytes = if (skip > 0) data.copyOfRange(skip.toInt(), data.size) else data
                     handle.receivedBytes = expected + bytes.size
                     countBytes(appBytesReceived, handle.appId, bytes.size)
+                    countBytes(contactBytesReceived, handle.contactId, bytes.size)
                     bytes
                 }
             }
@@ -3570,6 +3574,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 personName = person?.name?.ifBlank { contact.personName }
                     ?: contact.personName.ifBlank { contact.displayName },
                 dropOffer = contact.contactId in incomingDropOffers,
+                bytesSent = contactBytesSent[contact.contactId]?.get() ?: 0L,
+                bytesReceived = contactBytesReceived[contact.contactId]?.get() ?: 0L,
             )
         }
         val contactGroups = contactViews

@@ -248,11 +248,27 @@ class IrohTransport(
         }
     }
 
-    suspend fun dial(ticket: String, timeoutMs: Long): IrohChannel = withTimeout(timeoutMs) {
+    /**
+     * Dials a ticket. [relayOnly] drops the direct addresses so the connection
+     * is established through the relay first, which is how a warm relay
+     * backup exists while a direct path is already carrying the session.
+     */
+    suspend fun dial(
+        ticket: String,
+        timeoutMs: Long,
+        relayOnly: Boolean = false,
+    ): IrohChannel = withTimeout(timeoutMs) {
         val bound = endpoint ?: throw IOException("iroh is not ready")
         val address = parseAddress(ticket)
-        log("iroh: dial relay=${address.relayUrl() ?: "none"} addrs=${address.directAddresses()}")
-        val conn = bound.connect(address, ALPN)
+        val target = if (relayOnly) {
+            val relay = address.relayUrl()
+                ?: throw IOException("contact has no relay address")
+            EndpointAddr(address.id(), relay, emptyList())
+        } else {
+            address
+        }
+        log("iroh: dial relay=${target.relayUrl() ?: "none"} addrs=${target.directAddresses()}")
+        val conn = bound.connect(target, ALPN)
         val bi = conn.openBi()
         IrohChannel(conn, bi, scope, log).also {
             it.logPaths()

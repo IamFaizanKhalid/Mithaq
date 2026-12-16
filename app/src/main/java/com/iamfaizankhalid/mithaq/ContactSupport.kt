@@ -139,7 +139,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.iamfaizankhalid.mithaq.core.AppConnectionView
 import com.iamfaizankhalid.mithaq.core.AppView
 import com.iamfaizankhalid.mithaq.core.ConnectionOptions
 import com.iamfaizankhalid.mithaq.core.PhotoSyncMode
@@ -148,7 +147,6 @@ import com.iamfaizankhalid.mithaq.core.ContactView
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.DiagCheck
 import com.iamfaizankhalid.mithaq.core.DiagStatus
-import com.iamfaizankhalid.mithaq.core.PathView
 import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.net.NatConfidence
@@ -227,37 +225,9 @@ internal fun AppAvatar(appId: String, size: Int = 44) {
     }
 }
 
-internal fun currentSpeed(contactId: String, connections: List<AppConnectionView>): String {
-    val live = connections.filter {
-        it.contactId == contactId && it.activeLink && it.streamOpen && it.openForMs > 1_000
-    }
-    if (live.isEmpty()) return "—"
-    val bytes = live.sumOf { it.bytes }
-    val ms = live.maxOf { it.openForMs }
-    val bps = bytes * 1000.0 / ms
-    return when {
-        bps >= 1_000_000 -> String.format(Locale.US, "%.1f MB/s", bps / 1_000_000)
-        bps >= 1_000 -> String.format(Locale.US, "%.0f KB/s", bps / 1_000)
-        else -> String.format(Locale.US, "%.0f B/s", bps)
-    }
-}
-
-/**
- * The fixed rate of the active physical link, as opposed to the measured
- * throughput shown by [currentSpeed]. Local radios have a known ceiling;
- * internet paths vary with the route, so they are not given a fake number.
- */
-internal fun activeLinkSpeed(paths: List<PathView>): String {
-    val active = paths.firstOrNull { it.active } ?: return "—"
-    return when (active.transport) {
-        "Bluetooth" -> "2 Mbps"
-        "Wi-Fi Direct" -> "150 Mbps"
-        "Wi-Fi Aware" -> "20 Mbps"
-        "Wi-Fi" -> "150 Mbps"
-        "Iroh", "TCP", "Relay" -> "Variable"
-        else -> "—"
-    }
-}
+/** Opaque stream bytes exchanged with a device, as upload and download. */
+internal fun trafficSummary(bytesSent: Long, bytesReceived: Long): String =
+    "${formatBytes(bytesSent)} up · ${formatBytes(bytesReceived)} down"
 
 @Composable
 internal fun AddContactDialog(

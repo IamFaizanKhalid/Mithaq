@@ -1020,10 +1020,9 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 PersonDialog(
                     person = person,
                     allDevices = state.contacts,
-                    linkSpeed = activeLinkSpeed(person.devices.flatMap { it.paths }),
-                    currentSpeed = currentSpeed(
-                        person.devices.first().contactId,
-                        state.appConnections,
+                    traffic = trafficSummary(
+                        person.devices.sumOf { it.bytesSent },
+                        person.devices.sumOf { it.bytesReceived },
                     ),
                     phoneToMithaqSync = state.photoSync == PhotoSyncMode.PHONE_TO_MITHAQ,
                     onDismiss = ::popContactNav,
@@ -1105,8 +1104,7 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                         engine.requestConnection(contact.contactId)
                         notify("Connection request sent")
                     },
-                    linkSpeed = activeLinkSpeed(contact.paths),
-                    currentSpeed = currentSpeed(contact.contactId, state.appConnections),
+                    traffic = trafficSummary(contact.bytesSent, contact.bytesReceived),
                 )
             }
         }

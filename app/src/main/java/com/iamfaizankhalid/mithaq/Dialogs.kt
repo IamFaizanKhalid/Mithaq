@@ -261,8 +261,7 @@ internal fun ContactNameDialog(
 internal fun PersonDialog(
     person: ContactGroupView,
     allDevices: List<ContactView>,
-    linkSpeed: String,
-    currentSpeed: String,
+    traffic: String,
     phoneToMithaqSync: Boolean,
     onDismiss: () -> Unit,
     onOpenDevice: (String) -> Unit,
@@ -422,9 +421,7 @@ internal fun PersonDialog(
                         SettingsCard {
                             InfoRow("Status", contactGroupStatus(person))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Connection speed", linkSpeed)
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Current speed", currentSpeed)
+                            InfoRow("Traffic", traffic)
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             InfoRow("Last connected", formatTime(person.lastConnectedAtEpochMs))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -802,8 +799,7 @@ internal fun ContactDialog(
     onApprove: () -> Unit,
     onDeny: () -> Unit,
     onRequest: () -> Unit,
-    linkSpeed: String,
-    currentSpeed: String,
+    traffic: String,
 ) {
     var confirmRemove by remember { mutableStateOf(false) }
     var moving by remember { mutableStateOf(false) }
@@ -973,9 +969,7 @@ internal fun ContactDialog(
                         SettingsCard {
                             InfoRow("Status", contactStatus(contact))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Connection speed", linkSpeed)
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Current speed", currentSpeed)
+                            InfoRow("Traffic", traffic)
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
                                 if (contact.paths.isEmpty()) {

@@ -824,9 +824,13 @@ class ConnectionManager(
     }
 
     /** Dials a saved internet address ticket and authenticates as usual. */
-    private suspend fun dialIroh(contact: Contact, ticket: String): PeerConnection {
+    private suspend fun dialIroh(
+        contact: Contact,
+        ticket: String,
+        relayOnly: Boolean = false,
+    ): PeerConnection {
         val channel = try {
-            iroh.dial(ticket, timeoutMs = 12_000)
+            iroh.dial(ticket, timeoutMs = 12_000, relayOnly = relayOnly)
         } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
             // withTimeout reports a timeout as cancellation; this is a normal
             // failed path, not a reason to cancel the whole connect attempt.
@@ -1686,10 +1690,16 @@ class ConnectionManager(
         val local = map.values
             .filter { !it.transport.internet }
             .maxByOrNull { it.transport.rank }
-        val internet = map.values
-            .filter { it.transport.internet }
+        // Keep one direct internet path and one relay path. A relay is not
+        // just another internet link: it is the only warm path left when a
+        // direct route breaks while the network itself stays up.
+        val direct = map.values
+            .filter { it.transport == PeerTransport.IROH || it.transport == PeerTransport.TCP }
             .minByOrNull { it.transport.rank }
-        val keep = setOfNotNull(local, internet)
+        val relay = map.values
+            .filter { it.transport == PeerTransport.RELAY }
+            .minByOrNull { it.transport.rank }
+        val keep = setOfNotNull(local, direct, relay)
         map.values.filter { it !in keep }.forEach {
             map.remove(it.transport)
             toClose += it
@@ -1724,6 +1734,9 @@ class ConnectionManager(
      * makes the peer redial, which costs more than keeping it.
      */
     private fun dropInternetStandbys(contactId: String) {
+        // A relay is worth its radio time while a call or transfer runs: it
+        // is the only warm path if the direct route breaks.
+        if (hasActiveStreams(contactId)) return
         val map = standbys[contactId] ?: return
         map.values.filter { it.transport.internet && it.initiatedLocally }.forEach {
             map.remove(it.transport)
@@ -1747,6 +1760,7 @@ class ConnectionManager(
                 try {
                     var nextBluetoothAt = 0L
                     var nextDirectAt = 0L
+                    var nextRelayAt = 0L
                     var internetBackoffMs = 2_000L
                     while (true) {
                         val active = sessions[contactId]?.takeIf { it.isAlive() } ?: break
@@ -1772,7 +1786,7 @@ class ConnectionManager(
                             now >= nextDirectAt &&
                             !hasStandby(contactId) { it.transport == PeerTransport.IROH }
                         if (wantsInternet || wantsDirect) {
-                            val ok = runCatching { dialIroh(contact, ticket!!) }.isSuccess
+                            val ok = runCatching { dialIroh(contact, ticket) }.isSuccess
                             if (wantsDirect) {
                                 nextDirectAt = now + if (ok) 30_000L else 60_000L
                             }
@@ -1784,12 +1798,34 @@ class ConnectionManager(
                         } else {
                             internetBackoffMs = 2_000L
                         }
+                        // A direct link is fast but fragile: a NAT rebind or a
+                        // route change kills it while the network is still up.
+                        // While a call or transfer is live, keep a second iroh
+                        // session dialled through the relay so the switch is a
+                        // rebind instead of a cold dial.
+                        val wantsRelay = options().iroh && options().relay &&
+                            active.transport.internet &&
+                            active.transport != PeerTransport.RELAY &&
+                            ticket != null &&
+                            hasActiveStreams(contactId) &&
+                            now >= nextRelayAt &&
+                            !hasStandby(contactId) { it.transport == PeerTransport.RELAY }
+                        if (wantsRelay) {
+                            val ok = runCatching {
+                                dialIroh(contact, ticket, relayOnly = true)
+                            }.isSuccess
+                            nextRelayAt = now + if (ok) 60_000L else 30_000L
+                            waitMs = minOf(waitMs, 15_000L)
+                        }
                         // Bluetooth is free and faster than a relay hop, so a
                         // relay-only session looks for a local link. A direct
-                        // Iroh path is left alone: it may be faster than BLE.
+                        // Iroh path is left alone unless a call or transfer is
+                        // running: then the nearby link is the only backup
+                        // left when mobile data disappears mid-call.
                         val wantsBluetooth = active.transport == PeerTransport.RELAY ||
                             (active.transport != PeerTransport.BLUETOOTH &&
-                                !active.transport.internet)
+                                !active.transport.internet) ||
+                            (active.transport.internet && hasActiveStreams(contactId))
                         if (wantsBluetooth &&
                             bluetoothEnabled() &&
                             now >= nextBluetoothAt &&
