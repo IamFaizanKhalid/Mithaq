@@ -1551,7 +1551,7 @@ class ConnectionManager(
                     becameActive = true
                 }
                 existing === session -> chosen = existing
-                isBetterTransport(session.transport, existing.transport) -> {
+                isBetterTransport(session.transport, existing.transport, session.contactId) -> {
                     // Promote the better link and keep the old one warm. A
                     // path change then costs a rebind, not a fresh handshake.
                     sessions[session.contactId] = session
@@ -1562,7 +1562,7 @@ class ConnectionManager(
                         standbyStarts += existing
                     }
                 }
-                isBetterTransport(existing.transport, session.transport) -> {
+                isBetterTransport(existing.transport, session.transport, session.contactId) -> {
                     chosen = existing
                     if (keepAsStandbyLocked(session.contactId, session, toClose)) {
                         standbyStarts += session
@@ -1702,7 +1702,7 @@ class ConnectionManager(
         val alive = map.values.filter { it.isAlive() }
         if (alive.isEmpty()) return null
         val best = alive.reduce { a, b ->
-            if (isBetterTransport(a.transport, b.transport)) a else b
+            if (isBetterTransport(a.transport, b.transport, contactId)) a else b
         }
         val remaining = alive.filter { it !== best }
         if (remaining.isNotEmpty()) {
@@ -1814,6 +1814,48 @@ class ConnectionManager(
     }
 
     /**
+     * An application stream just opened. A live call or transfer needs more
+     * capacity than a Bluetooth link can give, so a routed path already kept
+     * as a warm backup takes over once the stream proves long-lived; if there
+     * is none, the maintenance loop is woken to dial one now instead of on
+     * its next tick. A one-shot message send closes before this fires.
+     */
+    fun reviewStreamPaths(contactId: String) {
+        scope.launch {
+            delay(REALTIME_STREAM_MS)
+            if (!hasActiveStreams(contactId)) return@launch
+            promoteStandbyForStreams(contactId)
+            wakeMaintenance(contactId)
+        }
+    }
+
+    private fun promoteStandbyForStreams(contactId: String) {
+        var previous: PeerConnection? = null
+        var promoted: PeerConnection? = null
+        synchronized(sessionsLock) {
+            val current = sessions[contactId]?.takeIf { it.isAlive() } ?: return
+            if (current.transport != PeerTransport.BLUETOOTH) return
+            val map = standbys[contactId] ?: return
+            val best = map.values
+                .filter { it.isAlive() && it.transport.internet }
+                .minByOrNull { it.transport.rank } ?: return
+            map.remove(best.transport)
+            map[current.transport] = current
+            sessions[contactId] = best
+            previous = current
+            promoted = best
+        }
+        val from = previous ?: return
+        val to = promoted ?: return
+        host.onLog(
+            "session: $contactId moved to ${to.transport.label} for active streams",
+        )
+        host.onActiveConnectionChanged(contactId, from, to)
+        maintainPaths(contactId)
+        maybeUpgrade(to)
+    }
+
+    /**
      * A Bluetooth connection is enough to start, but a shared LAN is faster
      * and cheaper. Both sides look for the same contact on the local network
      * and dial it, because only one side may be able to reach the other
@@ -1839,13 +1881,29 @@ class ConnectionManager(
      * Local paths always beat internet paths. Between two local paths the
      * higher rank wins (Wi-Fi over Wi-Fi Direct over Bluetooth); between two
      * internet paths the lower rank wins (direct iroh over relay).
+     *
+     * Bluetooth Low Energy is a fine path for messages, but it cannot carry a
+     * live call or a large transfer. While an application stream is open, an
+     * internet path is allowed to supersede Bluetooth, so the stream moves off
+     * the constrained link as soon as a routed path is available.
      */
-    private fun isBetterTransport(candidate: PeerTransport, current: PeerTransport): Boolean =
-        when {
+    private fun isBetterTransport(
+        candidate: PeerTransport,
+        current: PeerTransport,
+        contactId: String? = null,
+    ): Boolean {
+        val ranked = when {
             candidate.internet != current.internet -> !candidate.internet
             candidate.internet -> candidate.rank < current.rank
             else -> candidate.rank > current.rank
         }
+        if (ranked) return true
+        if (contactId == null || !hasActiveStreams(contactId)) return false
+        // ...and the reverse: a fresh Bluetooth link must not pull a live
+        // stream off a routed path it is already using.
+        if (candidate == PeerTransport.BLUETOOTH && current.internet) return false
+        return current == PeerTransport.BLUETOOTH && candidate.internet
+    }
 
     private suspend fun upgradePath(initial: PeerConnection) = coroutineScope {
         val contactId = initial.contactId
@@ -1865,12 +1923,31 @@ class ConnectionManager(
         var waitMs = 750L
         var probes = 0
         while (true) {
-            delay(waitMs)
+            // Sleep in short steps so a network that just came up is probed
+            // within a second or two instead of after the full backoff.
+            val epoch = networkEpoch
+            var remaining = waitMs
+            while (remaining > 0) {
+                val step = minOf(remaining, 500L)
+                delay(step)
+                remaining -= step
+                if (networkEpoch != epoch) {
+                    waitMs = 750L
+                    probes = 0
+                    break
+                }
+            }
             // The path may have been replaced while this loop slept or dialed.
             // Follow the session that is actually current instead of giving up
             // and leaving the contact stuck on a slower path.
-            val active = sessions[contactId] ?: return
-            if (!active.isAlive()) return
+            val active = sessions[contactId]?.takeIf { it.isAlive() }
+            if (active == null) {
+                if (stopped || contacts.get(contactId) == null) return
+                // A failover can briefly empty the map between removing the
+                // dead link and promoting a warm backup. Keep watching.
+                waitMs = 500L
+                continue
+            }
             if (active.transport == PeerTransport.WI_FI) return
             if (active !== current) {
                 current = active
@@ -1878,7 +1955,7 @@ class ConnectionManager(
                 probes = 0
             }
             waitMs = (waitMs * 2).coerceAtMost(
-                if (isInteractive()) 60_000L else 5 * 60_000L,
+                if (isInteractive()) 15_000L else 5 * 60_000L,
             )
             val contact = contacts.get(contactId) ?: return
 
@@ -1905,7 +1982,7 @@ class ConnectionManager(
                 } else {
                     PeerTransport.WI_FI
                 }
-                if (!isBetterTransport(foundKind, current.transport)) continue
+                if (!isBetterTransport(foundKind, current.transport, contactId)) continue
                 contacts.updateEndpoint(contactId, endpoint)
                 host.onLog(
                     "upgrade: ${contact.displayName} found on " +
@@ -1913,7 +1990,7 @@ class ConnectionManager(
                 )
                 try {
                     val upgraded = dialAndHandshake(contact, endpoint)
-                    if (isBetterTransport(upgraded.transport, current.transport) &&
+                    if (isBetterTransport(upgraded.transport, current.transport, contactId) &&
                         sessions[contactId] === upgraded
                     ) {
                         host.onLog(
@@ -1957,7 +2034,7 @@ class ConnectionManager(
                     if (direct != null) {
                         p2pCooldownUntil.remove(contactId)
                         if (direct.isAlive() && sessions[contactId] === direct &&
-                            isBetterTransport(direct.transport, current.transport)
+                            isBetterTransport(direct.transport, current.transport, contactId)
                         ) {
                             host.onLog(
                                 "upgrade: ${contact.displayName} switched to " +
@@ -1988,8 +2065,14 @@ class ConnectionManager(
         var backoffMs = AWARE_BACKOFF_MIN_MS
         var failures = 0
         while (true) {
-            val active = sessions[contactId] ?: return
-            if (!active.isAlive()) return
+            val active = sessions[contactId]?.takeIf { it.isAlive() }
+            if (active == null) {
+                if (stopped || contacts.get(contactId) == null) return
+                // Failover can briefly leave no active session; wait for the
+                // replacement instead of abandoning the Wi-Fi Aware probe.
+                delay(2_000L)
+                continue
+            }
             if (active.transport != PeerTransport.BLUETOOTH && !active.transport.internet) {
                 return
             }
@@ -2560,14 +2643,21 @@ class ConnectionManager(
         closeSessionsOn { it.transport == PeerTransport.BLUETOOTH }
     }
 
+    @Volatile
+    private var networkEpoch = 0L
+
     override fun onNetworkAvailable() {
         host.onNetworkAvailable()
         // A new interface means a new chance at Wi-Fi Direct, so a cooldown
         // from the previous network no longer applies.
         p2pCooldownUntil.clear()
-        // A network just appeared (mobile data, Wi-Fi, or a new route). Try to
-        // fill the missing backup immediately instead of waiting for the
-        // periodic maintenance tick.
+        networkEpoch++
+        // mDNS sockets join the interfaces that existed at startup. Join the
+        // one that just came up so discovery works without a restart.
+        runCatching { discovery.refreshInterfaces() }
+        // Look for a better path now instead of waiting for the periodic
+        // upgrade tick, and fill any missing relay/Bluetooth backup.
+        sessions.values.filter { it.isAlive() }.forEach { maybeUpgrade(it) }
         sessions.keys.toList().forEach { wakeMaintenance(it) }
     }
 
@@ -2617,6 +2707,7 @@ class ConnectionManager(
         private const val IROH_DIAL_ATTEMPTS = 2
         private const val IROH_DIAL_BACKOFF_MS = 1_500L
         private const val LOCAL_PREFERENCE_MS = 1_500L
+        private const val REALTIME_STREAM_MS = 1_500L
         private const val BLE_FRESHNESS_MS = 15_000L
         private const val P2P_PASSIVE_WAIT_MS = 5_000L
         private const val P2P_RETRY_COOLDOWN_MS = 5 * 60_000L

@@ -2802,8 +2802,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     // ---- Virtual streams -------------------------------------------------------
 
-    private fun hasOpenStreams(contactId: String): Boolean =
-        streams.values.any { it.contactId == contactId }
+    /**
+     * A stream that has stayed open for more than a moment is a call, a file
+     * transfer or another live session; a one-shot message send opens and
+     * closes too quickly to count. Only those long-lived streams are worth
+     * moving off a low-capacity local link.
+     */
+    private fun hasOpenStreams(contactId: String): Boolean {
+        val now = System.currentTimeMillis()
+        return streams.values.any {
+            it.contactId == contactId && now - it.openedAtEpochMs >= REALTIME_STREAM_MS
+        }
+    }
 
     suspend fun openStream(appId: String, contactId: String, streamName: String): Int {
         log("stream: open request app=$appId contact=$contactId")
@@ -2819,7 +2829,19 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val globalId = nextStreamId.getAndIncrement()
         val token = newStreamToken()
         val remoteId = connection.openRemoteStream(appId, streamName, token)
-        return registerOutgoing(connection, remoteId, appId, contactId, streamName, globalId, token)
+        val registered = registerOutgoing(
+            connection,
+            remoteId,
+            appId,
+            contactId,
+            streamName,
+            globalId,
+            token,
+        )
+        // A live stream needs capacity now; move it off Bluetooth if a routed
+        // path is already warm, or start looking for one immediately.
+        connections.reviewStreamPaths(contactId)
+        return registered
     }
 
     private fun newStreamToken(): Long {
@@ -3011,6 +3033,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         log("stream: incoming #$globalId ${connection.contactId}/$appId/$streamName")
         refresh()
         app.callback.onIncomingStream(globalId, appId, connection.contactId, streamName)
+        connections.reviewStreamPaths(connection.contactId)
         return true
     }
 
@@ -3042,7 +3065,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
         }
         if (gap) {
-            log("stream: #${handle.globalId} data gap at ${handle.receivedBytes}")
+            log(
+                "stream: #${handle.globalId} data gap at ${handle.receivedBytes} -> " +
+                    "$offset (incoming=${handle.incoming} token=${handle.token})",
+            )
             closeStreamHandle(handle, "stream data gap")
             return
         }
@@ -3265,13 +3291,34 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                                 return@launch
                             }
                             for (handle in unbound) {
-                                val remote = runCatching {
+                                var allocated = -1
+                                val opened = runCatching {
                                     connection.openRemoteStream(
                                         handle.appId,
                                         handle.streamName,
                                         handle.token,
-                                    )
-                                }.getOrNull() ?: continue
+                                    ) { id ->
+                                        // Map the new stream before the peer
+                                        // accepts it: the peer replays its
+                                        // unacknowledged bytes immediately,
+                                        // and those frames arrive before this
+                                        // call returns. Without the mapping
+                                        // they would be dropped and the first
+                                        // delivered frame would look like a
+                                        // hole, closing a live call.
+                                        allocated = id
+                                        streamsByRemote[RemoteStreamKey(connection, id)] = handle
+                                    }
+                                }
+                                val remote = opened.getOrNull()
+                                if (remote == null) {
+                                    if (allocated > 0) {
+                                        streamsByRemote.remove(
+                                            RemoteStreamKey(connection, allocated),
+                                        )
+                                    }
+                                    continue
+                                }
                                 // Bind and replay under the handle lock so a
                                 // concurrent app write cannot jump ahead of
                                 // the replay and look like a gap.
@@ -3543,6 +3590,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val MAX_REPLAY_BYTES = 2 * 1024 * 1024
         private const val ACK_INTERVAL_BYTES = 8 * 1024L
         private const val REBIND_TIMEOUT_MS = 26_000L
+        private const val REALTIME_STREAM_MS = 1_500L
         private const val NEARBY_TTL_MS = 20_000L
         private const val PENDING_REQUEST_TTL_MS = 24L * 60 * 60 * 1000
 

@@ -288,9 +288,14 @@ class PeerConnection(
         streamName: String,
         token: Long,
         timeoutMs: Long = 8_000,
+        onAllocated: ((Int) -> Unit)? = null,
     ): Int {
         check(alive) { "connection is closed" }
         val streamId = nextStreamId.getAndAdd(2)
+        // Let the caller map the stream before the peer can answer. A resumed
+        // stream is replayed by the peer as soon as it accepts the open, and
+        // those frames arrive before the acknowledgement this call waits for.
+        onAllocated?.invoke(streamId)
         val ack = CompletableDeferred<Boolean>()
         pendingOpens[streamId] = ack
         val name = streamName.toByteArray(Charsets.UTF_8)
