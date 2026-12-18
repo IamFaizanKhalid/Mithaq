@@ -8,6 +8,7 @@ testing. For uncommitted ideas that are not tasks or plans, see
 ## Next in line: authenticated endpoint refresh (fresh peer addresses)
 
 **Status:** next in line. Design captured 2026-12. Not implemented.
+**Field failure captured:** 2026-12-18 (see below).
 
 ### Why this is next
 
@@ -26,6 +27,81 @@ phones are online.
 The next milestone is to resolve a fresh, signed endpoint record before
 dialing, try the peer's current direct candidates first, and keep relay as the
 fallback.
+
+### Field failure captured 2026-12-18
+
+This is a record of an observed failure, not a fix. Two paired phones
+(Galaxy A35 and Galaxy A07) last had a live session at 07:53 PKT. Later both
+were online on different networks with no shared LAN, and relay was the only
+viable path. Relay, STUN, rendezvous and TCP fallback were enabled.
+
+A35 could not reach A07:
+
+- One direct message stayed `SENDING` from 14:24:10 PKT; an earlier group
+  message ended `FAILED` with `could not open a Mithaq stream to
+  K436CQM4VZIKBS7VC4FEFFQGEY`.
+- A call attempt failed with the same stream-open error.
+- A35's Iroh dials repeated every ~12 s and ended `Timed out waiting for
+  12000 ms`; TCP fallback failed with `Host unreachable` or 3 s timeouts;
+  Wi-Fi Direct attempts to the stale `192.168.49.200:47821` failed;
+  reachability logged repeated failures (up to `#43`) with a 60 s cooldown.
+- A07 recorded no incoming stream from A35 until the relay session at
+  14:28:43.
+
+The stored ticket on A35 for A07 disagreed with A07's current ticket, most
+importantly in its relay URL:
+
+```text
+Stored on A35 for A07 (lastConnectedAt 07:53:15 PKT):
+  relay=https://euc1-1.relay.n0.iroh.link./
+  addrs=[10.130.156.92:47822, 223.123.13.218:18170, 223.123.13.218:47822,
+         [2402:ad80:ad:5e3:1:0:2641:38e1]:34710,
+         [2402:ad80:198:c040:1:0:25f7:5924]:34710]
+
+A07's current ticket (logged 14:26:39 PKT):
+  relay=https://aps1-1.relay.n0.iroh.link./
+  addrs=[10.135.51.25:51586, 100.116.145.121:51586,
+         [2402:ad80:b3:afcb::89]:60972,
+         [2402:ad80:b3:afcb:1:0:27af:8e64]:60972,
+         [2402:ad80:190:8f08:1:0:27af:95a6]:60972]
+```
+
+A07's stored ticket for A35 was stale in its addresses too
+(`lastConnectedAt` 07:53:16 PKT; old addrs included `100.153.61.4:54246`,
+`151.123.144.163:40743` and `192.168.100.80:54246`; A35's current ticket at
+14:28:14 had `relay=https://aps1-1.relay.n0.iroh.link./` with
+`100.159.105.249:47822`, `192.168.1.64:47822` and IPv6 port `57371`). Its
+relay URL happened to still match A35's current relay; A35's stored relay URL
+for A07 did not. Both phones had the same default n0 relay set selected
+(Asia Pacific and Europe), yet the ticket records whichever single relay
+Iroh currently homes on, and that can change between sessions.
+
+Why the stale tickets blocked the connection:
+
+- A contact stores the peer's ticket `{id, relay, addrs, tcp}` in
+  `contacts.json` (`iroh`). `IrohTransport.ticket()` fills it from the
+  endpoint's current direct addresses and single currently selected relay.
+- Tickets are exchanged only over a live session. `ConnectionManager` sends
+  `ENDPOINT_INFO` when a session or standby starts and through
+  `broadcastEndpointInfo()`, and only stores a fresh ticket in
+  `onEndpointInfo`. `MithaqEngine` calls `broadcastEndpointInfo()` on start,
+  network change and rebound, but with no live session there is no peer to
+  send it to. Rendezvous is used only to create or claim pairing codes for
+  adding contacts (`createPairingCode`/`joinWithCode`).
+- `ConnectionManager.connect()` and `dialIroh()` dial the stored
+  `contact.irohTicket` as-is with a 12 s timeout. `dialTcpFallback()` derives
+  its TCP candidates from the same stored ticket, and reachability retries
+  reuse it behind `ReachabilityBackoff` (30 s rising to 60 s max). A stale
+  relay/address set can therefore keep every outbound attempt failing until
+  an inbound session happens to arrive.
+
+Observed recovery, not a fix: at 14:28:43 PKT A07's retry connected to A35
+over the `aps1-1` relay URL it still had; the live session then exchanged
+fresh tickets and the two pending messages (one stuck `SENDING`, one
+`FAILED`) were delivered at 14:28:56–57. Both stored tickets refreshed after
+the session came up (`lastConnectedAt` 14:28:43/44 PKT). TCP 443 to both n0
+relay hosts succeeded from both phones, so the failure was the stale
+ticket/relay state, not the network being offline.
 
 ### Endpoint record
 
