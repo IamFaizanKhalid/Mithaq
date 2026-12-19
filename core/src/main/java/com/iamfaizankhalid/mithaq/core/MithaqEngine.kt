@@ -2756,6 +2756,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /** How an app's live session is carried: direct, relayed, or none. */
     fun connectionType(contactId: String): Int {
+        // A live stream waiting to be rebound to a new physical path has no
+        // carrier right now, even if a warm backup has already become the
+        // active session. Report NONE until the stream is attached again so
+        // both sides of a call enter and leave reconnect symmetrically.
+        val unbound = streams.values.any {
+            it.contactId == contactId && it.connection?.isAlive() != true
+        }
+        if (unbound) return AppConnectionType.NONE
         val kind = connections.activePath(contactId)?.kind
             ?: return AppConnectionType.NONE
         return if (kind == "relay") AppConnectionType.RELAYED else AppConnectionType.DIRECT
@@ -3269,10 +3277,22 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         // An explicit send must not be refused by reachability pacing left
         // over from an earlier failed dial on another network.
-        val connection = connections.ensureConnection(contactId, force = true)
+        var connection = connections.ensureConnection(contactId, force = true)
+        if (!connection.isAlive()) {
+            // A duplicate-session resolution or a failover can retire the
+            // chosen link between the handshake and the first open. Dial the
+            // replacement instead of failing the app's stream open.
+            connection = connections.ensureConnection(contactId, force = true)
+        }
         val globalId = nextStreamId.getAndIncrement()
         val token = newStreamToken()
-        val remoteId = connection.openRemoteStream(appId, streamName, token)
+        val remoteId = try {
+            connection.openRemoteStream(appId, streamName, token)
+        } catch (error: Exception) {
+            if (connection.isAlive()) throw error
+            val replacement = connections.ensureConnection(contactId, force = true)
+            replacement.openRemoteStream(appId, streamName, token)
+        }
         val registered = registerOutgoing(
             connection,
             remoteId,
@@ -3350,6 +3370,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         callbacks[handle.appId]?.callback?.onStreamClosed(streamId, "closed locally")
         log("stream: #$streamId closed (closed locally)")
         refresh()
+        notifyAppConnectionType(handle.contactId)
     }
 
     fun closeAllStreamsFor(connection: PeerConnection, reason: String) {
@@ -3457,6 +3478,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (resumed != null) {
             touchApp(appId)
             log("stream: #${resumed.globalId} resumed ${connection.contactId}/$appId/$streamName")
+            connections.setReachability(connection.contactId, Reachability.REACHABLE)
+            notifyAppConnectionType(connection.contactId)
+            refresh()
             return true
         }
         val globalId = nextStreamId.getAndIncrement()
@@ -3477,6 +3501,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         touchApp(appId)
         log("stream: incoming #$globalId ${connection.contactId}/$appId/$streamName")
         refresh()
+        notifyAppConnectionType(connection.contactId)
         app.callback.onIncomingStream(globalId, appId, connection.contactId, streamName)
         connections.reviewStreamPaths(connection.contactId)
         return true
@@ -3552,6 +3577,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         callbacks[handle.appId]?.callback?.onStreamClosed(handle.globalId, reason)
         log("stream: #${handle.globalId} closed (${reason ?: "peer"})")
         refresh()
+        notifyAppConnectionType(handle.contactId)
     }
 
     override fun onAvailability(contactId: String, apps: List<String>) {
@@ -3705,6 +3731,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         if (streams.values.none { it.contactId == contactId && it.connection == null }) {
             connections.setReachability(contactId, Reachability.REACHABLE)
+            notifyAppConnectionType(contactId)
         }
     }
 
@@ -3805,6 +3832,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                             }
                             if (unbound.isEmpty()) {
                                 connections.setReachability(contactId, Reachability.REACHABLE)
+                                notifyAppConnectionType(contactId)
                                 return@launch
                             }
                             for (handle in unbound) {
@@ -3861,6 +3889,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                                 }
                             ) {
                                 connections.setReachability(contactId, Reachability.REACHABLE)
+                                notifyAppConnectionType(contactId)
                                 return@launch
                             }
                         }
@@ -3885,13 +3914,20 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private fun closeStreamHandle(handle: StreamHandle, reason: String) {
         streams.remove(handle.globalId)
-        handle.connection?.let {
-            streamsByRemote.remove(RemoteStreamKey(it, handle.remoteStreamId))
+        handle.connection?.let { connection ->
+            streamsByRemote.remove(RemoteStreamKey(connection, handle.remoteStreamId))
+            // Tell the peer while the link is still there, so a stream that
+            // fails locally (data gap, overflow, removal) does not leave the
+            // other app believing the stream is alive.
+            if (connection.isAlive()) {
+                runCatching { connection.closeRemoteStream(handle.remoteStreamId) }
+            }
         }
         handle.clearWrites()
         handle.buffer.close(reason)
         callbacks[handle.appId]?.callback?.onStreamClosed(handle.globalId, reason)
         log("stream: #${handle.globalId} closed ($reason)")
+        notifyAppConnectionType(handle.contactId)
     }
 
     override fun onReachability(contactId: String, code: Int) {

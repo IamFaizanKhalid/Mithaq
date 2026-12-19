@@ -1907,6 +1907,9 @@ class ConnectionManager(
                     // Same kind of link: keep the one initiated by the lower
                     // ContactID. Both sides compute the same answer, so
                     // simultaneous dials cannot leave two active sessions.
+                    // The losing duplicate is always closed: a second live
+                    // socket on the same transport would only fight the
+                    // winner and trigger spurious stream rebinds.
                     val localIsInitiator = identity.contactId < session.contactId
                     val keepExisting = existing.initiatedLocally == localIsInitiator
                     if (keepExisting) {
@@ -1917,9 +1920,7 @@ class ConnectionManager(
                         chosen = session
                         becameActive = true
                         replaced = existing
-                        if (keepAsStandbyLocked(session.contactId, existing, toClose)) {
-                            standbyStarts += existing
-                        }
+                        toClose += existing
                     }
                 }
             }
@@ -2004,6 +2005,12 @@ class ConnectionManager(
         toClose: MutableList<PeerConnection>,
     ): Boolean {
         if (!session.isAlive()) return false
+        // A backup on the transport that is already active has no value and
+        // would keep a duplicate socket alive next to the winner.
+        if (sessions[contactId]?.transport == session.transport) {
+            toClose += session
+            return false
+        }
         val map = standbys.getOrPut(contactId) { ConcurrentHashMap() }
         val current = map[session.transport]
         if (current != null && current !== session && current.isAlive()) {
@@ -2201,11 +2208,16 @@ class ConnectionManager(
         var promoted: PeerConnection? = null
         synchronized(sessionsLock) {
             val current = sessions[contactId]?.takeIf { it.isAlive() } ?: return
-            if (current.transport != PeerTransport.BLUETOOTH) return
             val map = standbys[contactId] ?: return
+            // With live streams, pick whichever warm path outranks the
+            // active one by the transport hierarchy: LAN over Iroh over
+            // Relay over Bluetooth, and routed paths always over Bluetooth.
             val best = map.values
-                .filter { it.isAlive() && it.transport.internet }
-                .minByOrNull { it.transport.rank } ?: return
+                .filter { it.isAlive() }
+                .reduceOrNull { a, b ->
+                    if (isBetterTransport(a.transport, b.transport, contactId)) a else b
+                } ?: return
+            if (!isBetterTransport(best.transport, current.transport, contactId)) return
             map.remove(best.transport)
             map[current.transport] = current
             sessions[contactId] = best
@@ -2377,13 +2389,18 @@ class ConnectionManager(
             // every attempt failed. The cooldown keeps a rejected system
             // prompt from turning into a dialog every second.
             val now = System.currentTimeMillis()
+            // Any internet or Bluetooth link can be upgraded to a nearby
+            // P2P Wi-Fi path, not just one that already saw the peer over
+            // Bluetooth. A relay or direct Iroh peer that happens to be in
+            // the same room should still move onto Wi-Fi Direct.
             val nearby = current.transport == PeerTransport.BLUETOOTH ||
-                (current.transport.internet &&
-                    ble.freshest(
-                        BleTransport.tagFor(contact.publicKey),
-                        BLE_FRESHNESS_MS,
-                    ) != null)
+                current.transport.internet ||
+                ble.freshest(
+                    BleTransport.tagFor(contact.publicKey),
+                    BLE_FRESHNESS_MS,
+                ) != null
             if (nearby && options().wifi && options().wifiDirect &&
+                isBetterTransport(PeerTransport.WIFI_DIRECT, current.transport, contactId) &&
                 isInteractive() && discoverable()
             ) {
                 ensureWifiDirectStarted(contact.displayName)
@@ -2399,7 +2416,12 @@ class ConnectionManager(
                                 "upgrade: ${contact.displayName} switched to " +
                                     direct.transport.label,
                             )
-                            return
+                            // Keep looking: a shared Wi-Fi network still
+                            // outranks Wi-Fi Direct, so this session is not
+                            // final. Reset the probe backoff and continue.
+                            waitMs = 750L
+                            probes = 0
+                            continue
                         }
                     } else {
                         p2pCooldownUntil[contactId] =
@@ -3150,26 +3172,34 @@ class ConnectionManager(
 }
 
 /**
- * Chooses between two live paths for the same contact.
+ * Chooses between two live paths for the same contact by speed and capacity,
+ * not just by local-versus-internet:
  *
- * Bluetooth Low Energy is a fine path for messages, but it cannot carry a live
- * call or a large transfer. While an application stream is open, a routed path
- * must not be pulled onto Bluetooth by the local-beats-internet rule, and a
- * routed path supersedes an active Bluetooth stream. With no stream open, the
- * cheaper local link (Wi-Fi Direct/Wi-Fi Aware or Bluetooth) stays preferred.
+ *   Wi-Fi > Wi-Fi Aware > Wi-Fi Direct > Iroh P2P > TCP > Relay/Bluetooth
+ *
+ * Bluetooth is a fine path for messages, but it cannot carry a live call or
+ * a large transfer. A direct Iroh path always outranks Bluetooth. Relay and
+ * Bluetooth trade places with traffic: when no application stream is active,
+ * the local Bluetooth link is preferred over spending relay bandwidth; while
+ * a stream is open, a routed path supersedes Bluetooth and Bluetooth must
+ * never supersede an active internet path. Every LAN path outranks every
+ * internet path, so a call on Iroh or Relay keeps looking for Wi-Fi, Wi-Fi
+ * Direct or Wi-Fi Aware.
  */
 internal fun shouldPreferTransport(
     candidate: PeerTransport,
     current: PeerTransport,
     streamsActive: Boolean,
-): Boolean {
-    if (streamsActive) {
-        if (current == PeerTransport.BLUETOOTH && candidate.internet) return true
-        if (candidate == PeerTransport.BLUETOOTH && current.internet) return false
+): Boolean = transportWeight(candidate, streamsActive) >
+    transportWeight(current, streamsActive)
+
+private fun transportWeight(transport: PeerTransport, streamsActive: Boolean): Int =
+    when (transport) {
+        PeerTransport.WI_FI -> 70
+        PeerTransport.WIFI_AWARE -> 60
+        PeerTransport.WIFI_DIRECT -> 50
+        PeerTransport.IROH -> 40
+        PeerTransport.TCP -> 30
+        PeerTransport.RELAY -> if (streamsActive) 25 else 10
+        PeerTransport.BLUETOOTH -> if (streamsActive) 15 else 20
     }
-    return when {
-        candidate.internet != current.internet -> !candidate.internet
-        candidate.internet -> candidate.rank < current.rank
-        else -> candidate.rank > current.rank
-    }
-}

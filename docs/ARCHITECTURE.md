@@ -296,27 +296,42 @@ no root/device split.
   candidate is dialed once over Wi-Fi and once over cellular, so a path that
   works only on one of them still succeeds. VPN interfaces are ignored because
   they hide the real interface.
-- A session starts on whichever path is available. When a Bluetooth session is
-  adopted, the peer with the lexicographically smaller ContactID probes the LAN
-  for the same contact and dials TCP; only one side dials, so no duplicate
-  connection is created. The Wi-Fi session supersedes the Bluetooth session on
-  both sides, and only the faster path remains active.
-- The upgrade waits until no application stream is open, so a send that is in
-  progress is not cut off. If the contact is not on a shared LAN yet, the
-  Bluetooth session stays usable and the probe is retried with backoff up to
-  60 s.
-- While an application stream is live, proximity never outranks a routed path:
-  a Bluetooth link dialled as a backup during an active stream stays a standby
-  and cannot supersede the active internet path, while an internet link
-  supersedes an active Bluetooth stream so calls move off Bluetooth as soon as
-  a routed path is available. The local-beats-internet rule still applies when
-  no stream is open.
-- A faster transport always wins over a slower one. Between two links of the
-  same kind, the lexicographically smaller ContactID keeps its outbound
-  connection. This prevents two simultaneous dials from leaving two sessions.
-- If the Wi-Fi path cannot be established, the Bluetooth path remains. There is
-  no background dialing to saved contacts; upgrades only run while a session
-  created by the user or an app is alive.
+- A session starts on whichever path answers first; every candidate runs in
+  parallel (LAN, Bluetooth, direct/relayed Iroh, TCP fallback, and Wi-Fi Aware
+  or Wi-Fi Direct when nothing else answered). The transport hierarchy then
+  decides which live link carries traffic, so the first path to answer is not
+  necessarily the one that stays active.
+- Paths are ranked by speed and capability, not simply local-over-internet.
+  With an application stream active the order is Wi-Fi (70) > Wi-Fi Aware (60)
+  > Wi-Fi Direct (50) > direct Iroh (40) > TCP (30) > Relay (25) > Bluetooth
+  (15). Without a stream, only Relay and Bluetooth trade places: Bluetooth (20)
+  is preferred over spending relay bandwidth, while Iroh and TCP still outrank
+  Bluetooth. Every LAN path outranks every internet path, so a peer on Iroh or
+  Relay keeps looking for a shared Wi-Fi network or a P2P Wi-Fi link.
+- Bluetooth is never allowed to supersede an active internet path while a
+  stream is open, and a routed path may supersede an active Bluetooth link as
+  soon as it is available. A warm relay and direct Iroh backup are kept while
+  an internet stream runs so a route change becomes a rebind rather than a cold
+  dial; `reviewStreamPaths` promotes the best warm standby after a stream has
+  stayed open briefly.
+- No active session is treated as final. Every slower local or internet link
+  keeps probing for a shared Wi-Fi network (the only path above Wi-Fi Direct),
+  and Wi-Fi Direct is tried for Bluetooth, Iroh and Relay sessions even without
+  a fresh BLE sighting as long as the peer has not been seen on a shared LAN.
+  If a shared network appears later, the Wi-Fi link upgrades over Wi-Fi Direct
+  too. Only switching to plain Wi-Fi stops the LAN upgrade loop. Probes back
+  off while the app is idle instead of dialing saved contacts.
+- Between two links of the same transport the duplicate loser is always
+  closed; the lexicographically smaller ContactID keeps its outbound
+  connection. This prevents two simultaneous dials from leaving two active
+  sessions or a same-transport standby fighting the winner.
+- A stream is reopened by token across a path change. `closeStreamHandle`
+  sends `CLOSE` to the peer while the link is still alive, so a local failure
+  (data gap, overflow, removal) closes the matching stream on the other side
+  instead of leaving it active. The connection-type hint reports `none` while
+  any stream for the contact is unbound; it returns to direct or relayed only
+  after the stream is attached to a live path, which lets both call apps enter
+  and leave reconnect together.
 
 ### Authentication and session admission
 
@@ -390,9 +405,10 @@ responder one DH. Mithaq therefore rejects it cheaply:
 - Each stream has a bounded (2 MiB) ordered buffer with back-pressure. Overflow
   closes the stream instead of growing without bound.
 - `AVAILABILITY` advertises the registered app IDs to the peer.
-- Simultaneous dials are resolved deterministically: a faster transport wins;
-  between links of the same kind the lexicographically smaller ContactID keeps
-  its outbound connection and the other side closes its outbound.
+- Simultaneous dials are resolved deterministically: the better transport
+  wins; between links of the same kind the lexicographically smaller
+  ContactID keeps its outbound connection and the duplicate loser is closed on
+  both sides.
 
 ### Application access
 
@@ -425,7 +441,11 @@ contact reachability changes and direct/relayed type changes. The hint is
 deliberately small: `0` none, `1` direct (local Wi-Fi, Wi-Fi Direct,
 Bluetooth or direct Iroh), `2` relayed. It says nothing about encryption, and the
 type can change mid-session, so apps must react to the callback rather than
-cache the value. Callbacks run on binder threads and must not block.
+cache the value. During path failover the hint drops to `none` while any stream
+for that contact is unbound and is reported again only after the stream is
+reopened on a live path (or closed), so apps can enter reconnect even when the
+replacement session has the same direct/relayed kind. Callbacks run on binder
+threads and must not block.
 
 ## M1 status
 
