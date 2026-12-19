@@ -2,23 +2,35 @@ package com.iamfaizankhalid.mithaq.core.transport
 
 import android.content.Context
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
+import com.iamfaizankhalid.mithaq.core.net.addressHost
+import com.iamfaizankhalid.mithaq.core.net.sanitizeDialAddresses
+import com.iamfaizankhalid.mithaq.core.net.sanitizeTicketAddresses
 import computer.iroh.BiStream
 import computer.iroh.Connection
 import computer.iroh.EndpointAddr
 import computer.iroh.EndpointId
 import computer.iroh.EndpointOptions
+import computer.iroh.Incoming
 import computer.iroh.RelayConfig
 import computer.iroh.RelayMode
 import computer.iroh.presetMinimal
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -29,6 +41,7 @@ import java.net.SocketTimeoutException
 import java.security.SecureRandom
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Internet transport backed by iroh: dial a peer by its public endpoint id and
@@ -41,10 +54,14 @@ class IrohTransport(
     private val log: (String) -> Unit,
 ) {
     private val keyFile = File(context.filesDir, "iroh-identity.bin")
+    private val lifecycle = Mutex()
+    private val stateLock = Any()
     @Volatile private var ready = CompletableDeferred<Boolean>()
-    private val starting = AtomicBoolean(false)
-    private var endpoint: computer.iroh.Endpoint? = null
+    @Volatile private var endpoint: computer.iroh.Endpoint? = null
+    @Volatile private var endpointStop: CompletableDeferred<Unit>? = null
+    private val activeDials = AtomicInteger(0)
     private var acceptJob: Job? = null
+    @Volatile private var running = false
     @Volatile private var lastLoggedTicket: String? = null
     @Volatile private var relayEnabled = false
     @Volatile private var relayUrls: List<String> = emptyList()
@@ -63,61 +80,193 @@ class IrohTransport(
 
     fun start(onIncoming: (IrohChannel) -> Unit) {
         incomingCallback = onIncoming
-        if (endpoint != null || !starting.compareAndSet(false, true)) return
-        ready = CompletableDeferred()
+        val pending = synchronized(stateLock) {
+            running = true
+            if (endpoint != null) return
+            newReady()
+        }
         scope.launch(Dispatchers.IO) {
-            try {
-                computer.iroh.IrohAndroid.installAndroidContext(context)
-                val key = loadOrCreateKey()
-                val options = EndpointOptions(
-                    // The n0 preset bundles DNS/pkarr address discovery.
-                    // Mithaq exchanges tickets itself, so that discovery is
-                    // redundant and its background publish/lookup traffic
-                    // is what leaves the device without a user action.
-                    // Minimal keeps the crypto provider; relayMode below
-                    // still selects the default relays.
-                    preset = presetMinimal(),
-                    secretKey = key,
-                    alpns = listOf(ALPN),
-                    relayMode = if (relayEnabled && relayUrls.isNotEmpty()) {
-                        // The selected set is explicit, so a relay the user
-                        // unchecked is never probed or used.
-                        RelayMode.customFromUrls(relayUrls)
-                    } else {
-                        RelayMode.disabled()
-                    },
-                )
-                // A random UDP port makes every stored ticket stale after a
-                // restart: the peer ID stays, but no advertised address is
-                // reachable. Pin the port so an old ticket still dials the
-                // same endpoint; fall back to an ephemeral port if the fixed
-                // one is taken by another app.
-                val bound = runCatching {
-                    computer.iroh.Endpoint.bind(options.copy(bindAddr = "$IROH_BIND_ADDRESS:$IROH_BIND_PORT"))
-                }.getOrElse {
-                    log("iroh: fixed UDP port $IROH_BIND_PORT unavailable (${it.message})")
-                    computer.iroh.Endpoint.bind(options)
+            lifecycle.withLock {
+                if (!running || endpoint != null) {
+                    pending.complete(endpoint != null)
+                    return@withLock
                 }
-                endpoint = bound
-                ready.complete(true)
-                log("iroh: endpoint ${bound.id()}")
-                log("iroh: bound sockets ${bound.boundSockets()}")
-                acceptJob = scope.launch(Dispatchers.IO) { acceptLoop(bound, onIncoming) }
-                boundUdpPort(bound)?.let { port -> onBound?.invoke(port) }
-            } catch (error: Throwable) {
-                ready.complete(false)
-                log("iroh: bind failed: ${error.message}")
-            } finally {
-                starting.set(false)
+                bindLocked("start", pending)
             }
         }
     }
 
+    /**
+     * Recreates the endpoint after Android's default network changes. The
+     * iroh FFI in use has no direct `network_change()` call, and a fresh
+     * endpoint bound to the same identity key and UDP port clears stale
+     * sockets, relay paths and address observations left on the old network.
+     */
+    suspend fun rebind(reason: String): Boolean {
+        if (!running) return false
+        return lifecycle.withLock {
+            // Once the old endpoint is torn down the rebind has to finish,
+            // otherwise a rapid second callback could strand the transport
+            // with no endpoint at all.
+            withContext(NonCancellable) {
+                if (!running) return@withContext false
+                log("iroh: rebinding after $reason")
+                val pending = newReady()
+                val old: computer.iroh.Endpoint?
+                val oldStop: CompletableDeferred<Unit>?
+                val oldAccept: Job?
+                synchronized(stateLock) {
+                    old = endpoint
+                    oldStop = endpointStop
+                    oldAccept = acceptJob
+                    endpoint = null
+                    endpointStop = null
+                    acceptJob = null
+                }
+                oldAccept?.cancel()
+                oldStop?.complete(Unit)
+                if (oldAccept != null) withTimeoutOrNull(1_000) { oldAccept.join() }
+                externalLock.withLock { externalAddrs = emptySet() }
+                if (old != null) closeEndpoint(old)
+                if (!running) {
+                    pending.complete(false)
+                    return@withContext false
+                }
+                bindLocked(reason, pending)
+            }
+        }
+    }
+
+    private fun newReady(): CompletableDeferred<Boolean> =
+        CompletableDeferred<Boolean>().also { ready = it }
+
+    private suspend fun bindLocked(
+        reason: String,
+        pending: CompletableDeferred<Boolean> = newReady(),
+    ): Boolean {
+        if (!running) {
+            pending.complete(false)
+            return false
+        }
+        return try {
+            computer.iroh.IrohAndroid.installAndroidContext(context)
+            val key = loadOrCreateKey()
+            val options = EndpointOptions(
+                // The n0 preset bundles DNS/pkarr address discovery.
+                // Mithaq exchanges tickets itself, so that discovery is
+                // redundant and its background publish/lookup traffic
+                // is what leaves the device without a user action.
+                // Minimal keeps the crypto provider; relayMode below
+                // still selects the default relays.
+                preset = presetMinimal(),
+                secretKey = key,
+                alpns = listOf(ALPN),
+                relayMode = if (relayEnabled && relayUrls.isNotEmpty()) {
+                    // The selected set is explicit, so a relay the user
+                    // unchecked is never probed or used.
+                    RelayMode.customFromUrls(relayUrls)
+                } else {
+                    RelayMode.disabled()
+                },
+            )
+            // A random UDP port makes every stored ticket stale after a
+            // restart: the peer ID stays, but no advertised address is
+            // reachable. Pin the port so an old ticket still dials the
+            // same endpoint; fall back to an ephemeral port if the fixed
+            // one is taken by another app.
+            var fixed: computer.iroh.Endpoint? = null
+            var fixedError: Throwable? = null
+            val fixedStartedAt = System.currentTimeMillis()
+            for (attempt in 0 until 60) {
+                try {
+                    fixed = computer.iroh.Endpoint.bind(
+                        options.copy(bindAddr = "$IROH_BIND_ADDRESS:$IROH_BIND_PORT"),
+                    )
+                    break
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    fixedError = error
+                    if (attempt < 59) delay(100)
+                }
+            }
+            val bound = fixed ?: run {
+                val detail = fixedError?.let { "${it.javaClass.simpleName}: ${it.message}" }
+                val waited = System.currentTimeMillis() - fixedStartedAt
+                log("iroh: fixed UDP port $IROH_BIND_PORT unavailable after ${waited}ms ($detail)")
+                computer.iroh.Endpoint.bind(options)
+            }
+            val stop = CompletableDeferred<Unit>()
+            val installed = synchronized(stateLock) {
+                if (!running) {
+                    false
+                } else {
+                    endpoint = bound
+                    endpointStop = stop
+                    val callback = incomingCallback
+                    acceptJob?.cancel()
+                    acceptJob = if (callback != null) {
+                        scope.launch(Dispatchers.IO) { acceptLoop(bound, stop, callback) }
+                    } else {
+                        null
+                    }
+                    true
+                }
+            }
+            if (!installed) {
+                closeEndpoint(bound)
+                pending.complete(false)
+                return false
+            }
+            pending.complete(true)
+            log("iroh: endpoint ${bound.id()}" + if (reason == "start") "" else " ($reason)")
+            log("iroh: bound sockets ${bound.boundSockets()}")
+            boundUdpPort(bound)?.let { port -> onBound?.invoke(port) }
+            true
+        } catch (cancelled: CancellationException) {
+            pending.complete(false)
+            throw cancelled
+        } catch (error: Throwable) {
+            pending.complete(false)
+            log("iroh: bind failed: ${error.message}")
+            false
+        }
+    }
+
+    private suspend fun closeEndpoint(bound: computer.iroh.Endpoint) {
+        withContext(NonCancellable) {
+            val startedAt = System.currentTimeMillis()
+            // Pending connect futures clone the native endpoint, and iroh
+            // only releases the UDP socket once every clone is dropped. Wait
+            // for retired dials to unwind so the fixed port frees immediately.
+            while (activeDials.get() > 0 && System.currentTimeMillis() - startedAt < 1_500) {
+                delay(20)
+            }
+            try {
+                withTimeoutOrNull(4_000) { bound.shutdown() }
+            } catch (_: Throwable) {
+                // The endpoint may already be closed or an in-flight bind failed.
+            }
+            runCatching { bound.close() }
+            log("iroh: closed previous endpoint in ${System.currentTimeMillis() - startedAt}ms")
+        }
+    }
+
     suspend fun awaitReady(timeoutMs: Long): Boolean {
-        if (endpoint != null) return true
-        return runCatching {
-            withTimeout(timeoutMs) { ready.await() }
-        }.getOrDefault(false)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            if (endpoint != null) return true
+            val pending = ready
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) return false
+            val result = try {
+                withTimeoutOrNull(remaining) { pending.await() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            }
+            if (result == null || !result) return false
+            if (endpoint != null) return true
+        }
     }
 
     /** A self-contained address ticket that another device can dial directly. */
@@ -125,7 +274,10 @@ class IrohTransport(
         val bound = endpoint ?: return null
         return runCatching {
             val addr = bound.addr()
-            val direct = addr.directAddresses()
+            val direct = sanitizeTicketAddresses(
+                addr.directAddresses(),
+                externalAddrs.mapTo(HashSet()) { addressHost(it) },
+            )
             val relay = addr.relayUrl()
             val ticket = JSONObject()
                 .put("id", addr.id().toString())
@@ -162,13 +314,15 @@ class IrohTransport(
      */
     fun setExternalAddress(host: String, port: Int) {
         if (host.isBlank() || port !in 1..65535) return
-        val wanted = "$host:$port"
+        val hostText = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+        val wanted = "$hostText:$port"
         scope.launch(Dispatchers.IO) {
-            val bound = endpoint ?: return@launch
             externalLock.withLock {
+                val bound = endpoint ?: return@withLock
                 val stale = externalAddrs - wanted
                 stale.forEach { runCatching { bound.removeExternalAddr(it) } }
                 val added = runCatching { bound.addExternalAddr(wanted) }.isSuccess
+                if (endpoint !== bound) return@withLock
                 externalAddrs = if (added) setOf(wanted) else externalAddrs - wanted
                 if (added && stale.isEmpty()) log("iroh: external address $wanted")
             }
@@ -178,10 +332,10 @@ class IrohTransport(
     /** Drops a mapping this device published earlier. */
     fun clearExternalAddress() {
         scope.launch(Dispatchers.IO) {
-            val bound = endpoint ?: return@launch
             externalLock.withLock {
+                val bound = endpoint ?: return@withLock
                 externalAddrs.forEach { runCatching { bound.removeExternalAddr(it) } }
-                externalAddrs = emptySet()
+                if (endpoint === bound) externalAddrs = emptySet()
             }
         }
     }
@@ -221,14 +375,12 @@ class IrohTransport(
             // socket has to be recreated. Active streams keep their own sessions
             // and rebound paths are picked up by the connection manager.
             val callback = incomingCallback
-            acceptJob?.cancel()
-            acceptJob = null
-            val old = endpoint
-            endpoint = null
-            externalAddrs = emptySet()
             scope.launch(Dispatchers.IO) {
-                if (old != null) runCatching { old.close() }
-                if (callback != null) start(callback)
+                if (running) {
+                    rebind("relay mode changed")
+                } else if (callback != null) {
+                    start(callback)
+                }
             }
             return
         }
@@ -258,7 +410,6 @@ class IrohTransport(
         timeoutMs: Long,
         relayOnly: Boolean = false,
     ): IrohChannel = withTimeout(timeoutMs) {
-        val bound = endpoint ?: throw IOException("iroh is not ready")
         val address = parseAddress(ticket)
         val target = if (relayOnly) {
             val relay = address.relayUrl()
@@ -267,30 +418,104 @@ class IrohTransport(
         } else {
             address
         }
-        log("iroh: dial relay=${target.relayUrl() ?: "none"} addrs=${target.directAddresses()}")
-        val conn = bound.connect(target, ALPN)
-        val bi = conn.openBi()
-        IrohChannel(conn, bi, scope, log).also {
-            it.logPaths()
-            it.watchPaths()
+        while (true) {
+            val bound: computer.iroh.Endpoint?
+            val stop: CompletableDeferred<Unit>?
+            synchronized(stateLock) {
+                bound = endpoint
+                stop = endpointStop
+            }
+            if (bound == null || stop == null) {
+                if (!awaitReady(minOf(timeoutMs, 5_000L))) {
+                    throw IOException("iroh is not ready")
+                }
+                continue
+            }
+            log("iroh: dial relay=${target.relayUrl() ?: "none"} addrs=${target.directAddresses()}")
+            val conn = try {
+                connectWithRetire(bound, stop, target)
+            } catch (_: EndpointRetiredException) {
+                // Network changed mid-dial; retry on the rebound endpoint.
+                continue
+            }
+            val bi = conn.openBi()
+            val channel = IrohChannel(conn, bi, scope, log)
+            channel.logPaths()
+            channel.watchPaths()
+            return@withTimeout channel
+        }
+        @Suppress("UNREACHABLE_CODE")
+        error("unreachable")
+    }
+
+    private suspend fun connectWithRetire(
+        bound: computer.iroh.Endpoint,
+        stop: CompletableDeferred<Unit>,
+        target: EndpointAddr,
+    ): Connection {
+        activeDials.incrementAndGet()
+        try {
+            return coroutineScope {
+                val dial = async { bound.connect(target, ALPN) }
+                val retired = async { stop.await() }
+                try {
+                    select<Connection> {
+                        dial.onAwait { it }
+                        retired.onAwait { throw EndpointRetiredException() }
+                    }
+                } finally {
+                    dial.cancel()
+                    retired.cancel()
+                }
+            }
+        } finally {
+            activeDials.decrementAndGet()
         }
     }
 
     fun stop() {
-        acceptJob?.cancel()
-        acceptJob = null
-        val bound = endpoint
-        endpoint = null
+        val old: computer.iroh.Endpoint?
+        val oldStop: CompletableDeferred<Unit>?
+        val oldAccept: Job?
+        synchronized(stateLock) {
+            running = false
+            old = endpoint
+            oldStop = endpointStop
+            oldAccept = acceptJob
+            endpoint = null
+            endpointStop = null
+            acceptJob = null
+        }
+        oldAccept?.cancel()
+        oldStop?.complete(Unit)
         externalAddrs = emptySet()
-        if (bound != null) scope.launch(Dispatchers.IO) { runCatching { bound.close() } }
+        ready.complete(false)
+        if (old != null) {
+            scope.launch(Dispatchers.IO) {
+                lifecycle.withLock {
+                    withTimeoutOrNull(1_000) { oldAccept?.join() }
+                    closeEndpoint(old)
+                }
+            }
+        }
     }
 
     private suspend fun acceptLoop(
         bound: computer.iroh.Endpoint,
+        stop: CompletableDeferred<Unit>,
         onIncoming: (IrohChannel) -> Unit,
     ) {
         while (true) {
-            val incoming = runCatching { bound.acceptNext() }.getOrNull() ?: return
+            val incoming = coroutineScope {
+                val accept = async { runCatching { bound.acceptNext() }.getOrNull() }
+                val retired = async { stop.await() }
+                val next = select<Incoming?> {
+                    accept.onAwait { it }
+                    retired.onAwait { null }
+                }
+                if (next == null) accept.cancel() else retired.cancel()
+                next
+            } ?: return
             scope.launch(Dispatchers.IO) {
                 runCatching {
                     val accepting = incoming.accept()
@@ -313,10 +538,11 @@ class IrohTransport(
             ?: return EndpointAddr(EndpointId.fromString(trimmed), null, emptyList())
         val id = EndpointId.fromString(json.getString("id"))
         val relay = json.optString("relay").takeIf { it.isNotEmpty() }
-        val addresses = buildList {
+        val advertised = buildList {
             val array = json.optJSONArray("addrs") ?: JSONArray()
             for (i in 0 until array.length()) add(array.optString(i))
         }
+        val addresses = sanitizeDialAddresses(advertised)
         return EndpointAddr(id, relay, addresses)
     }
 
@@ -358,6 +584,8 @@ class IrohTransport(
 
 /** The active path of a session, described by transport and address. */
 data class ConnectionPathInfo(val kind: String, val address: String)
+
+private class EndpointRetiredException : IOException("iroh endpoint is being rebound")
 
 /**
  * Adapts one iroh QUIC bi-directional stream to the blocking byte channel the
@@ -501,37 +729,53 @@ class IrohChannel(
 
 /** A bounded, blocking byte pipe with a timeout-aware read. */
 private class BytePipe {
-    private val lock = Object()
+    private val lock = java.util.concurrent.locks.ReentrantLock()
+    private val changed = lock.newCondition()
     private val chunks = ArrayDeque<ByteArray>()
     private var closed = false
 
-    val isClosed: Boolean get() = synchronized(lock) { closed }
+    val isClosed: Boolean
+        get() {
+            lock.lock()
+            try {
+                return closed
+            } finally {
+                lock.unlock()
+            }
+        }
 
     fun push(data: ByteArray) {
-        synchronized(lock) {
+        lock.lock()
+        try {
             if (closed) return
             chunks.addLast(data)
-            lock.notifyAll()
+            changed.signalAll()
+        } finally {
+            lock.unlock()
         }
     }
 
     fun close() {
-        synchronized(lock) {
+        lock.lock()
+        try {
             closed = true
-            lock.notifyAll()
+            changed.signalAll()
+        } finally {
+            lock.unlock()
         }
     }
 
     fun read(maxBytes: Int, timeoutMs: Long): ByteArray? {
-        synchronized(lock) {
+        lock.lock()
+        try {
             val deadline = if (timeoutMs > 0) System.currentTimeMillis() + timeoutMs else 0L
             while (chunks.isEmpty() && !closed) {
                 if (deadline == 0L) {
-                    lock.wait()
+                    changed.await()
                 } else {
                     val remaining = deadline - System.currentTimeMillis()
                     if (remaining <= 0) return null
-                    lock.wait(remaining)
+                    changed.await(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
                 }
             }
             if (chunks.isEmpty()) return null
@@ -540,6 +784,8 @@ private class BytePipe {
             val head = first.copyOfRange(0, maxBytes)
             chunks.addFirst(first.copyOfRange(maxBytes, first.size))
             return head
+        } finally {
+            lock.unlock()
         }
     }
 }

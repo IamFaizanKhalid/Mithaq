@@ -1,0 +1,207 @@
+package com.iamfaizankhalid.mithaq.core.contacts
+
+import com.iamfaizankhalid.mithaq.core.identity.Identity
+import org.json.JSONArray
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+
+class ContactStoreRotationTest {
+    private fun store(): ContactStore {
+        val dir = Files.createTempDirectory("mithaq-contacts-test").toFile()
+        return ContactStore(dir)
+    }
+
+    private fun addPeer(
+        store: ContactStore,
+        identity: Identity,
+        name: String = "Peer",
+    ): Contact {
+        val result = store.add(
+            identity.contactId,
+            name,
+            identity.publicKey,
+            null,
+            approved = true,
+            signingKey = identity.signingPublicKey,
+        )
+        assertTrue(result is AddContactResult.Added)
+        return (result as AddContactResult.Added).contact
+    }
+
+    @Test
+    fun validMoveRekeysContactKeepsTombstoneAndShowsNotice() {
+        val store = store()
+        val a0 = Identity.generate()
+        val a1 = Identity.successorOf(a0)
+        addPeer(store, a0)
+        val updated = store.applyRotationChain(a0.contactId, a1.publicKey, a1.rotationChain)
+        assertNotNull(updated)
+        assertEquals(a1.contactId, updated!!.contactId)
+        assertEquals(1L, updated.rotationSeq)
+        assertTrue(updated.publicKey.contentEquals(a1.publicKey))
+        assertTrue(updated.signingKey!!.contentEquals(a1.signingPublicKey))
+        assertEquals(listOf(a0.contactId), updated.previousKeys.map { it.contactId })
+        assertTrue(updated.previousKeys.single().publicKey.contentEquals(a0.publicKey))
+        assertNotNull(updated.rotationNotice)
+        assertEquals(a0.contactId, updated.rotationNotice!!.oldContactId)
+        assertEquals(a1.contactId, updated.rotationNotice!!.newContactId)
+        assertTrue(updated.rotationNotice!!.oldFingerprint.isNotBlank())
+        assertTrue(updated.rotationNotice!!.newFingerprint.isNotBlank())
+        assertNull(store.get(a0.contactId))
+        assertEquals(a1.contactId, store.resolve(a0.contactId)?.contactId)
+        assertTrue(store.resolvedRetiredKey(a0.contactId, a0.publicKey) != null)
+    }
+
+    @Test
+    fun sameSuccessorAgainIsIdempotentAndCompetingOneFlagsConflict() {
+        val store = store()
+        val a0 = Identity.generate()
+        val first = Identity.successorOf(a0)
+        val second = Identity.successorOf(a0)
+        addPeer(store, a0)
+        assertNotNull(store.applyRotationChain(a0.contactId, first.publicKey, first.rotationChain))
+        val again = store.applyRotationChain(a0.contactId, first.publicKey, first.rotationChain)
+        assertEquals(first.contactId, again?.contactId)
+        assertNull(store.applyRotationChain(a0.contactId, second.publicKey, second.rotationChain))
+        val stored = store.get(first.contactId)
+        assertNotNull(stored)
+        assertEquals(first.contactId, stored!!.contactId)
+        assertTrue(stored.rotationConflict)
+        assertTrue(stored.publicKey.contentEquals(first.publicKey))
+        assertEquals(1L, stored.rotationSeq)
+    }
+
+    @Test
+    fun forgedOrMissingProofIsRejected() {
+        val store = store()
+        val a0 = Identity.generate()
+        val a1 = Identity.successorOf(a0)
+        val stranger = Identity.generate()
+        addPeer(store, a0)
+        assertNull(store.applyRotationChain(a0.contactId, a1.publicKey, emptyList()))
+        val forged = a1.rotationChain.single().copy(issuedAt = 999L)
+        assertNull(store.applyRotationChain(a0.contactId, a1.publicKey, listOf(forged)))
+        assertNull(
+            store.applyRotationChain(
+                a0.contactId,
+                a1.publicKey,
+                listOf(
+                    a1.rotationChain.single().copy(
+                        signature = stranger.signingPrivateKey + ByteArray(32),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(a0.contactId, store.get(a0.contactId)?.contactId)
+        assertFalse(store.get(a0.contactId)!!.rotationConflict)
+    }
+
+    @Test
+    fun contactsWithoutIdentityRestoreUnpairedUntilPairedAgain() {
+        val source = store()
+        val peer = Identity.generate()
+        val original = addPeer(source, peer)
+        val backup = JSONArray().put(original.toBackupJson())
+
+        val target = store()
+        assertEquals(1, target.restoreFromBackup(backup, unpaired = true))
+        val unpaired = target.get(peer.contactId)!!
+        assertTrue(unpaired.unpaired)
+        assertFalse(unpaired.approved)
+        assertNull(unpaired.signingKey)
+        assertTrue(unpaired.previousKeys.isEmpty())
+        assertTrue(unpaired.rotationChain.isEmpty())
+
+        val paired = store()
+        assertEquals(
+            1,
+            paired.restoreFromBackup(backup, unpaired = false, awaitingMyRotation = true),
+        )
+        val active = paired.get(peer.contactId)!!
+        assertFalse(active.unpaired)
+        assertTrue(active.approved)
+        assertTrue(active.awaitingMyRotation)
+        assertTrue(active.signingKey!!.contentEquals(peer.signingPublicKey))
+    }
+
+    @Test
+    fun awaitingMarkerClearsOnlyAfterPeerProvesItLearnedNewIdentity() {
+        val store = store()
+        val a0 = Identity.generate()
+        val a1 = Identity.successorOf(a0)
+        addPeer(store, a0)
+        val backup = JSONArray().put(store.get(a0.contactId)!!.toBackupJson())
+        val restored = store()
+        restored.restoreFromBackup(backup, unpaired = false, awaitingMyRotation = true)
+        restored.markAllAwaitingMyRotation()
+        assertTrue(restored.get(a0.contactId)!!.awaitingMyRotation)
+        restored.markMyRotationDelivered(a0.contactId)
+        assertFalse(restored.get(a0.contactId)!!.awaitingMyRotation)
+    }
+
+    @Test
+    fun signingKeyIsPinnedOnceLearned() {
+        val store = store()
+        val peer = Identity.generate()
+        val contact = addPeer(store, peer)
+        val replacement = Identity.generate()
+        assertTrue(store.setSigningKey(contact.contactId, peer.signingPublicKey))
+        assertFalse(store.setSigningKey(contact.contactId, replacement.signingPublicKey))
+        assertTrue(store.get(contact.contactId)!!.signingKey!!.contentEquals(peer.signingPublicKey))
+    }
+
+    @Test
+    fun multiStepChainAppliesFromAnAlreadyRotatedContact() {
+        val store = store()
+        val a0 = Identity.generate()
+        val a1 = Identity.successorOf(a0)
+        val a2 = Identity.successorOf(a1)
+        addPeer(store, a0)
+        val first = store.applyRotationChain(a0.contactId, a1.publicKey, a1.rotationChain)
+        assertNotNull(first)
+        assertEquals(a1.contactId, first!!.contactId)
+        val second = store.applyRotationChain(a1.contactId, a2.publicKey, a2.rotationChain)
+        assertNotNull(second)
+        assertEquals(a2.contactId, second!!.contactId)
+        assertEquals(2L, second.rotationSeq)
+        assertEquals(listOf(a0.contactId, a1.contactId), second.previousKeys.map { it.contactId })
+    }
+
+    @Test
+    fun rotationClearsStaleEndpointsAndAcceptsFreshOnes() {
+        val store = store()
+        val a0 = Identity.generate()
+        val a1 = Identity.successorOf(a0)
+        addPeer(store, a0)
+        store.updateEndpoint(a0.contactId, Endpoint("192.168.1.5", 47821))
+        store.setIroh(a0.contactId, "{\"id\":\"old\"}")
+        val rotated = store.applyRotationChain(a0.contactId, a1.publicKey, a1.rotationChain)
+        assertNotNull(rotated)
+        assertNull(rotated!!.lastEndpoint)
+        assertNull(rotated.irohTicket)
+        store.updateEndpoint(a1.contactId, Endpoint("192.168.1.9", 47821))
+        store.setIroh(a1.contactId, "{\"id\":\"new\"}")
+        val refreshed = store.get(a1.contactId)!!
+        assertEquals(Endpoint("192.168.1.9", 47821), refreshed.lastEndpoint)
+        assertEquals("{\"id\":\"new\"}", refreshed.irohTicket)
+    }
+
+    @Test
+    fun dismissesNotice() {
+        val store = store()
+        val a0 = Identity.generate()
+        val a1 = Identity.successorOf(a0)
+        addPeer(store, a0)
+        store.applyRotationChain(a0.contactId, a1.publicKey, a1.rotationChain)
+        assertNotNull(store.get(a1.contactId)!!.rotationNotice)
+        store.dismissRotationNotice(a1.contactId)
+        assertNull(store.get(a1.contactId)!!.rotationNotice)
+        assertEquals(listOf(a0.contactId), store.get(a1.contactId)!!.previousKeys.map { it.contactId })
+    }
+}

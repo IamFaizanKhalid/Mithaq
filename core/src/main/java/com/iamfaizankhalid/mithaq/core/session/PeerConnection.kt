@@ -110,6 +110,12 @@ interface PeerConnectionHost {
     fun onReachability(contactId: String, code: Int)
     fun onLog(message: String)
 
+    /**
+     * A contact proved this identity was moved to a newer device. The old
+     * installation must stop using the superseded identity.
+     */
+    fun onIdentitySuperseded() = Unit
+
     /** An authenticated peer asked to become a contact. */
     fun onContactRequest(connection: PeerConnection, payload: ByteArray) = Unit
 
@@ -170,6 +176,8 @@ class PeerConnection(
     codec: EncryptedFrameCodec,
     private val handshakeHash: ByteArray,
     private val host: PeerConnectionHost,
+    /** Ed25519 key the peer presented and bound to its Noise static key. */
+    val remoteSigningKey: ByteArray? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val codec = codec

@@ -2,6 +2,7 @@ package com.iamfaizankhalid.mithaq.core.rendezvous
 
 import android.content.Context
 import org.json.JSONArray
+import org.json.JSONObject
 
 /** Saved rendezvous servers, with the public one always available. */
 class ServerStore(context: Context) {
@@ -54,6 +55,32 @@ class ServerStore(context: Context) {
             prefs.edit().putString(KEY_SELECTED, RendezvousClient.DEFAULT_SERVER).apply()
         }
         return true
+    }
+
+    /** Portable rendezvous settings for a settings backup. */
+    fun exportState(): JSONObject = JSONObject()
+        .put("servers", JSONArray(servers().filterNot { it == RendezvousClient.DEFAULT_SERVER }))
+        .put("selected", selected())
+
+    fun importState(state: JSONObject) {
+        val servers = strings(state.optJSONArray("servers"))
+            .map(::normalize)
+            .filter { it.isNotEmpty() && it != RendezvousClient.DEFAULT_SERVER }
+            .distinct()
+        val selected = normalize(state.optString("selected"))
+        val edit = prefs.edit()
+            .putString(KEY_SERVERS, JSONArray(servers).toString())
+        if (selected.isNotEmpty() && (selected == RendezvousClient.DEFAULT_SERVER || selected in servers)) {
+            edit.putString(KEY_SELECTED, selected)
+        } else {
+            edit.remove(KEY_SELECTED)
+        }
+        edit.apply()
+    }
+
+    private fun strings(array: JSONArray?): List<String> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { array.optString(it).takeIf(String::isNotEmpty) }
     }
 
     private fun normalize(url: String): String = ServerUrls.server(url)

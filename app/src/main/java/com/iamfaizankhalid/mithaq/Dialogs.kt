@@ -839,6 +839,75 @@ internal fun ContactDialog(
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    contact.rotationNotice?.let { notice ->
+                        item {
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                ),
+                            ) {
+                                Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                                    Text(
+                                        "${contact.displayName} moved to a new identity",
+                                        style = MaterialTheme.typography.titleSmall,
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        "This was signed by their previous key. " +
+                                            "Old fingerprint: ${notice.oldFingerprint}\n" +
+                                            "New fingerprint: ${notice.newFingerprint}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextButton(
+                                            onClick = {
+                                                engine.dismissRotationNotice(
+                                                    contact.contactId,
+                                                )
+                                            },
+                                        ) { Text("OK") }
+                                        TextButton(
+                                            onClick = {
+                                                engine.rejectRotation(contact.contactId)
+                                                onNotify("Contact removed")
+                                                onDismiss()
+                                            },
+                                        ) { Text("This wasn't ${contact.displayName}") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (contact.rotationConflict) {
+                        item {
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                                ),
+                            ) {
+                                Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                                    Text(
+                                        "Conflicting identity move detected",
+                                        style = MaterialTheme.typography.titleSmall,
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        "Two different new identities claim to come from " +
+                                            "${contact.displayName}. Their old key is still " +
+                                            "listed so you can verify face to face.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    TextButton(
+                                        onClick = {
+                                            engine.dismissRotationNotice(contact.contactId)
+                                        },
+                                    ) { Text("Dismiss") }
+                                }
+                            }
+                        }
+                    }
                     item {
                         Column(
                             modifier = Modifier.fillMaxWidth(),

@@ -38,18 +38,111 @@ Iroh        IrohTransport (QUIC; direct or selected relays, mapped UDP port)
 No socket or Noise type escapes a transport adapter. `MithaqEngine` is a
 process-wide singleton shared by the UI and the bound service.
 
-### Identity
+### Identity and rotation
 
-- One long-lived X25519 key pair per installation (`identity.json`).
-- `ContactID = base32(SHA-256(publicKey)[0..16])`, 26 upper-case characters.
-- Invite codes (`MTHQ1.<base64url>`) carry `{v, id, name, key}`. Adding a contact
-  recomputes the ContactID from the key and rejects a mismatch.
+Mithaq follows a "phone number" model: a person has one stable identity that
+is active on only one device at a time. There is no Mithaq-hosted server and
+no root/device split.
+
+- Each identity is an X25519 key pair (Noise static key) plus an Ed25519 key
+  pair (signing key). `ContactID = base32(SHA-256(x25519PublicKey)[0..16])`,
+  26 upper-case characters; the signing key is carried alongside it.
+- `identity.json` is format version 1: X25519 private/public plus Ed25519
+  private/public, `seq`, and a `rotationChain` of signed `KeyRotation`
+  records. Pre-rotation identity files and backups are not migrated; an
+  incompatible file is discarded and a fresh identity is created.
+- A rotation record is `{from, to, toPublicKey, toSigningKey, seq, issuedAt,
+  signature}` and is signed by the old Ed25519 key over a domain-separated
+  encoding (`MTHQ-ROT1`). `seq` advances by exactly one per move; the old key
+  becomes a tombstone in `previousKeys` and is never deleted. One contiguous
+  move is applied automatically; gaps or missing proof are rejected and fall
+  back to a normal pairing request.
+- Restoring an identity from a backup never makes the backed-up key active.
+  `Identity.successorOf(old)` generates a fresh X25519+Ed25519 pair, signs
+  the move to it with `old`'s Ed25519 key, persists the successor, and keeps
+  the old key only as part of the signed chain. Restoring the same backup
+  twice produces two competing successors with the same `seq`; contacts that
+  see both flag a conflict and do not silently replace the current key.
+- Contacts are informed, not asked to confirm. A valid signed move rekeys the
+  contact record (`contacts.resolve()` follows tombstones, `applyRotationChain`
+  verifies locally) and shows a dismissible notice with old/new fingerprints
+  plus a **"This wasn't X"** action that removes the contact. Invalid proof
+  becomes an ordinary pairing request. A contact's signing key is learned once
+  and is never silently overwritten; a different signing key under the same
+  static key rejects the handshake.
+- Invite codes (`MTHQ1.<base64url>`), pairing tickets, hotspot codes, LAN/mDNS
+  cards and Bluetooth cards carry the current X25519 public key plus the
+  Ed25519 signing key (`sign`). Adding a contact recomputes the ContactID and
+  rejects a mismatch.
+
+### Noise payloads and identity moves
+
+- Noise remains `Noise_IK_25519_ChaChaPoly_BLAKE2s`. The handshake payload is
+  an `IdentityHandshake` envelope: optional `signatures` (Ed25519 public key)
+  bound by the Noise-authenticated X25519 static key, plus optional signed
+  rotation records. Older/empty payloads are treated as no signing key and no
+  chain.
+- Outbound to a contact restored from backup marks the contact
+  `awaitingMyRotation`; the routing prefix and prologue use the last known old
+  ContactID and msg1 carries the signed chain. The responder verifies the
+  chain against its stored contact and signing key, rekeys the contact to the
+  new ContactID, stores the old key as a tombstone, and completes the
+  handshake. Once the handshake completes the initiator marks the move
+  delivered and uses its new ContactID normally.
+- An old device that reconnects with a retired key is allowed to finish the
+  handshake so the responder can deliver the signed chain in msg2. The old
+  device verifies that the record was signed by its own key and moved away
+  from it, then becomes `identityLocked`: it stops the engine, hides normal
+  UI and offers restore-from-backup. There is no remote wipe.
+- A responder that has itself rotated also includes its own signed chain in
+  msg2. The initiator verifies and applies it exactly like a chain in msg1, and
+  a Bluetooth dialer may present a fresh card from a successor as long as the
+  signed chain in the Noise payload proves the move; without that proof the
+  card is rejected as an identity change.
+- LAN/BLE/Wi-Fi Direct/Wi-Fi Aware paths all converge on the same Noise
+  handshake and identity resolution. Inbound prologues use the previous
+  ContactID when we restored and that contact has not learned our move yet.
+- After a move, stale endpoints/tickets for the old device are cleared and the
+  live session immediately exchanges fresh endpoint tickets to repopulate them.
+- Known edge: if both sides restored from backup before either learned the
+  other's move, each still pins the other's old X25519 static key, so Noise IK
+  cannot complete from stale contact data alone. One side needs a fresh invite,
+  a nearby card from the successor (verified via its signed chain), or to pair
+  again. A contact still holding only an old key cannot dial a rotated
+  responder until the move has reached it; the rotated device delivers the
+  move when it initiates.
+
+### Backup and restore
+
+- Backup bundles keep the v1 prefixes: `mithaq-key:v1:` (plain) and
+  `mithaq-key:v1e:` (AES-GCM encrypted). A bundle is a manifest of four
+  optional sections: Identity (X25519 + Ed25519 keys, seq, rotation chain,
+  display name), Contacts (portable entries with signing keys, sequence,
+  tombstones and chain, never runtime endpoints/tickets), Settings (Mithaq
+  preferences, relays, servers, STUN choices) and Dependent app settings
+  (opaque namespaced blobs).
+- A password is mandatory when Identity is included and optional for
+  contacts/settings-only bundles. Identity entries require all four keys
+  (`sk`, `pk`, `ssk`, `spk`); older backups without signing keys are rejected.
+  The user picks what to back up and what to restore.
+- Restoring contacts with identity keeps them active and marks them to receive
+  the signed move on first contact. Restoring contacts without identity stores
+  them as `unpaired` address-book entries (`approved=false`, `unpaired=true`,
+  no signing key/chain/endpoints) that are never dialled and must pair again.
+  Restoring a contacts-only backup over existing unpaired entries upgrades
+  them only when identity is also restored.
+- `exportAppSettings`/`importAppSettings` are namespaced opaque hooks until
+  dependent apps provide real blobs.
+- "My devices" is deferred; if added later it will be a local grouping of
+  separate identities, not one identity shared across devices.
 
 ### Discovery
 
 - A passive UDP listener on 47820 answers probes. A device that has "Visible to
   nearby devices" on (default) answers any LAN peer with an unsigned identity
-  card `{id, name, key, port}`. With it off, only known contacts are answered.
+  card `{id, name, key, sign, port, kind}`. With it off, only known contacts are
+  answered. `key` is the X25519 identity key and `sign` is the Ed25519 signing
+  key; both are bound by the Noise handshake.
 - IPv6 link-local multicast is probed and joined on every capable interface, so
   a dual-stack LAN works even when IPv4 broadcast is filtered. A global IPv6
   address is tried before IPv4 because it needs no NAT.
@@ -104,9 +197,10 @@ process-wide singleton shared by the UI and the bound service.
 
 ### Pairing codes and rendezvous
 
-- Rendezvous is on by default and only shortens an introduction to a code.
-  It requires Iroh and carries no traffic after pairing. Turning it off keeps
-  invite codes and direct connections working.
+- Rendezvous (`rendezvous.wisp.mooo.com`) exists only for first-time pairing
+  with a 6-character code. It requires Iroh and carries no traffic after
+  pairing; it is never used for endpoint lookup or background refresh.
+  Turning it off keeps invite codes and direct connections working.
 - A code is created only when the phone has a usable path for the other side:
   a selected relay when Relay is on, or a public direct address. Otherwise
   Mithaq explains that the other device cannot reach this phone yet.
@@ -220,10 +314,15 @@ process-wide singleton shared by the UI and the bound service.
 
 ### Authentication and session admission
 
-- The dialer writes its 16-byte ContactID, then Noise IK msg1.
-- The responder maps the ContactID to a stored, non-blocked contact. An unknown
-  ContactID is accepted only while this device is visible; it later verifies
-  the revealed static key against the key in the identity card.
+- The dialer writes its 16-byte ContactID (or, while delivering a signed move,
+  the old ContactID the peer knew), then Noise IK msg1 with an
+  `IdentityHandshake` payload.
+- The responder resolves the prefix through current contacts and tombstones.
+  An unknown ContactID is accepted only while this device is visible; it later
+  verifies the revealed static key against the key in the identity card. For
+  a known contact, a changed static key is accepted only with a valid signed
+  rotation chain; a retired key is accepted only so msg2 can deliver the proof
+  that locks the old device. A conflicting successor is flagged and rejected.
 - Both sides check `ContactID(pubkey)` and the prologue IDs before `split()`.
 - After `split()`, each side sends `HELLO` containing the handshake hash; a
   mismatch closes the connection. This is a cheap cross-check on top of the
@@ -242,7 +341,8 @@ process-wide singleton shared by the UI and the bound service.
 - Nothing is shared before approval: `AVAILABILITY`, stream opens, and
   incoming stream requests are rejected while a contact is unapproved. The
   requester sees "Waiting for approval"; the recipient sees "Wants to
-  connect".
+  connect". Contacts restored without identity are `unpaired` and rejected on
+  inbound until they pair again.
 - Unknown requesters must first solve an 18-bit SHA-256 proof of work issued
   in `CONTACT_CHALLENGE`; known identities skip the challenge. The solution
   is bound to the connection's nonce and must arrive within 10 s.
@@ -323,16 +423,18 @@ cache the value. Callbacks run on binder threads and must not block.
 
 ## M1 status
 
-Working: identity and invite codes, contact exchange, on-demand LAN discovery
-over broadcast, IPv6 multicast and mDNS, authenticated Noise sessions,
-reachability, app registration, availability broadcast, virtual streams,
-Bluetooth L2CAP with RFCOMM fallback and long-range scanning, Wi-Fi Aware,
-Wi-Fi Direct on a preferred high band, a local-only hotspot joined by QR, Iroh
-internet paths with optional relays and a mapped UDP port, automatic path
-upgrade, contact-request approval with proof of work and rate limits, and the
-Mithaq UI (identity, contacts, requests, discovery, registered apps, activity
-log).
+Working: identity with Ed25519 signing and signed key rotation, selective
+backup/restore with unpaired contacts and old-device locking, invite codes,
+contact exchange, on-demand LAN discovery over broadcast, IPv6 multicast and
+mDNS, authenticated Noise sessions with identity-move payloads, reachability,
+app registration, availability broadcast, virtual streams, Bluetooth L2CAP
+with RFCOMM fallback and long-range scanning, Wi-Fi Aware, Wi-Fi Direct on a
+preferred high band, a local-only hotspot joined by QR, Iroh internet paths
+with optional relays and a mapped UDP port, automatic path upgrade,
+contact-request approval with proof of work and rate limits, and the Mithaq UI
+(identity, contacts, requests, discovery, registered apps, activity log).
 
-Not yet: routing across non-adjacent peers, persistent availability sync
-across restarts, per-app stream quotas, and per-app network permissions (see
-[`FUTURE.md`](FUTURE.md)).
+Not yet: My devices (deferred; if built it is a group of separate identities),
+optional signed endpoint records on public infrastructure, routing across
+non-adjacent peers, persistent availability sync across restarts, per-app
+stream quotas, and per-app network permissions (see [`FUTURE.md`](FUTURE.md)).

@@ -152,6 +152,7 @@ import com.iamfaizankhalid.mithaq.core.HotspotShare
 import com.iamfaizankhalid.mithaq.core.PathView
 import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
+import com.iamfaizankhalid.mithaq.core.RestoreSummary
 import com.iamfaizankhalid.mithaq.core.net.NatConfidence
 import com.iamfaizankhalid.mithaq.core.net.StunServer
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
@@ -193,25 +194,56 @@ internal fun BackupIdentityScreen(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    var protect by remember { mutableStateOf(false) }
+    var includeIdentity by remember { mutableStateOf(true) }
+    var includeContacts by remember { mutableStateOf(true) }
+    var includeSettings by remember { mutableStateOf(true) }
+    var includeAppSettings by remember { mutableStateOf(true) }
+    var protect by remember { mutableStateOf(true) }
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
-    var code by remember {
-        mutableStateOf(runCatching { engine.exportIdentity("") }.getOrDefault(""))
+    var code by remember { mutableStateOf("") }
+
+    val selection = IdentityBackup.Selection(
+        identity = includeIdentity,
+        contacts = includeContacts,
+        settings = includeSettings,
+        appSettings = includeAppSettings,
+    )
+    // Identity keys always require a password; the other sections stay
+    // optional to encrypt, matching the original backup flow.
+    val passwordRequired = includeIdentity
+    val protected = protect || passwordRequired
+    val passwordTooShort = protected && password.length < 6
+    val passwordsDiffer = protected && confirm.isNotEmpty() && confirm != password
+
+    fun clearOutput() {
+        code = ""
+        error = null
     }
-    val passwordTooShort = protect && password.length < 6
-    val passwordsDiffer = protect && confirm.isNotEmpty() && confirm != password
 
     fun showBackup() {
-        when {
-            password.length < 6 -> error = "Use at least 6 characters."
-            password != confirm -> error = "Passwords don't match."
-            else -> {
-                code = runCatching { engine.exportIdentity(password) }.getOrDefault("")
-                error = null
+        if (!selection.any) {
+            error = "Choose at least one thing to back up."
+            return
+        }
+        if (protected) {
+            if (password.length < 6) {
+                error = "Use at least 6 characters."
+                return
+            }
+            if (password != confirm) {
+                error = "Passwords don't match."
+                return
             }
         }
+        code = runCatching {
+            engine.exportBackup(if (protected) password else "", selection)
+        }.getOrElse {
+            error = it.message ?: "Could not create the backup."
+            ""
+        }
+        if (code.isNotBlank()) error = null
     }
 
     val saveFile = rememberLauncherForActivityResult(
@@ -223,11 +255,11 @@ internal fun BackupIdentityScreen(
                 it.write(code.toByteArray(Charsets.UTF_8))
             } != null
         }.getOrDefault(false)
-        onNotify(if (saved) "Identity backup saved" else "Could not save the backup")
+        onNotify(if (saved) "Backup saved" else "Could not save the backup")
     }
 
     ScreenDialog(onDismiss = onDismiss) {
-        ScreenHeader("Back up identity", onDismiss)
+        ScreenHeader("Back up", onDismiss)
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
@@ -235,38 +267,84 @@ internal fun BackupIdentityScreen(
         ) {
             item {
                 Text(
-                    "Save this to keep the same identity after reinstalling or moving to a new device. " +
-                        "Restore it there and the people who saved you can still reach you — no need " +
-                        "to re-pair or share a new code.",
+                    "Choose what to save. Restoring identity keys creates a new active " +
+                        "identity on the new device; the old key only signs the move so people " +
+                        "who saved you can reach you again. Contacts and settings can be restored " +
+                        "on their own, even without identity keys.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             item {
-                Card(
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(
-                        1.dp,
-                        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.3f),
-                    ),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                    ),
-                ) {
-                    Row(Modifier.fillMaxWidth().padding(16.dp)) {
-                        Text(
-                            "⚠",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            "This code is your private key. Anyone who gets it can impersonate " +
-                                "this device. Keep it secret — protect it with a password if " +
-                                "you'll store it anywhere shared.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                        )
+                SettingsCard {
+                    BackupSectionRow(
+                        title = "Identity",
+                        subtitle = "Lets people who saved you reach the new device after you restore.",
+                        checked = includeIdentity,
+                        onCheckedChange = {
+                            includeIdentity = it
+                            if (it) protect = true
+                            clearOutput()
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    BackupSectionRow(
+                        title = "Contacts",
+                        subtitle = "Saved contacts, labels and aliases.",
+                        checked = includeContacts,
+                        onCheckedChange = {
+                            includeContacts = it
+                            clearOutput()
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    BackupSectionRow(
+                        title = "Settings",
+                        subtitle = "Mithaq settings, relays, servers and STUN choices.",
+                        checked = includeSettings,
+                        onCheckedChange = {
+                            includeSettings = it
+                            clearOutput()
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    BackupSectionRow(
+                        title = "Dependent app settings",
+                        subtitle = "Settings stored by connected apps that depend on Mithaq.",
+                        checked = includeAppSettings,
+                        onCheckedChange = {
+                            includeAppSettings = it
+                            clearOutput()
+                        },
+                    )
+                }
+            }
+            if (includeIdentity) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.tertiary.copy(alpha = 0.3f),
+                        ),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        ),
+                    ) {
+                        Row(Modifier.fillMaxWidth().padding(16.dp)) {
+                            Text(
+                                "⚠",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                "Identity keys can impersonate this device. Keep the backup " +
+                                    "secret — it is always encrypted with a password.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                        }
                     }
                 }
             }
@@ -280,29 +358,29 @@ internal fun BackupIdentityScreen(
                         Column(Modifier.weight(1f)) {
                             Text("Protect with a password", style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                "Encrypts the code and file. You'll enter this password when restoring.",
+                                if (passwordRequired) {
+                                    "Required when identity keys are included. You'll enter this password when restoring."
+                                } else {
+                                    "Encrypts the code and file. You'll enter this password when restoring."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         Switch(
-                            checked = protect,
+                            checked = protected,
+                            enabled = !passwordRequired,
                             onCheckedChange = { checked ->
                                 protect = checked
                                 password = ""
                                 confirm = ""
-                                error = null
-                                code = if (checked) {
-                                    ""
-                                } else {
-                                    runCatching { engine.exportIdentity("") }.getOrDefault("")
-                                }
+                                clearOutput()
                             },
                         )
                     }
-                    if (protect) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        if (protected) {
                             OutlinedTextField(
                                 value = password,
                                 onValueChange = {
@@ -330,24 +408,25 @@ internal fun BackupIdentityScreen(
                                 visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                            if (passwordTooShort || passwordsDiffer || error != null) {
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    error ?: if (passwordTooShort) {
-                                        "Use at least 6 characters."
-                                    } else {
-                                        "Passwords don't match."
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                )
-                            }
-                            Spacer(Modifier.height(14.dp))
-                            Button(
-                                onClick = { showBackup() },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { Text("Show backup") }
                         }
+                        if (passwordTooShort || passwordsDiffer || error != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                error ?: if (passwordTooShort) {
+                                    "Use at least 6 characters."
+                                } else {
+                                    "Passwords don't match."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Button(
+                            onClick = { showBackup() },
+                            enabled = selection.any,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Show backup") }
                     }
                 }
             }
@@ -410,7 +489,15 @@ internal fun BackupIdentityScreen(
                 }
                 item {
                     OutlinedButton(
-                        onClick = { saveFile.launch("mithaq-identity.mithaqkey") },
+                        onClick = {
+                            saveFile.launch(
+                                if (includeIdentity) {
+                                    "mithaq-identity.mithaqkey"
+                                } else {
+                                    "mithaq-backup.mithaqkey"
+                                },
+                            )
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Icon(
@@ -422,16 +509,43 @@ internal fun BackupIdentityScreen(
                         Text("Save to file")
                     }
                 }
-            } else if (protect) {
+            } else {
                 item {
                     Text(
-                        "Set a password above, then tap \"Show backup\".",
+                        "Choose what to include above, then tap \"Show backup\".",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
             item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun BackupSectionRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(checked = checked, onCheckedChange = onCheckedChange)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -446,31 +560,52 @@ internal fun RestoreIdentityScreen(
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
-    var restored by remember { mutableStateOf(false) }
+    var bundle by remember { mutableStateOf<IdentityBackup.Bundle?>(null) }
+    var includeIdentity by remember { mutableStateOf(true) }
+    var includeContacts by remember { mutableStateOf(true) }
+    var includeSettings by remember { mutableStateOf(true) }
+    var includeAppSettings by remember { mutableStateOf(true) }
+    var summary by remember { mutableStateOf<RestoreSummary?>(null) }
     var showScanner by remember { mutableStateOf(false) }
     var showConfirm by remember { mutableStateOf(false) }
     val needsPassword = IdentityBackup.isEncrypted(code)
+    val inspected = bundle
+
+    val selection = IdentityBackup.Selection(
+        identity = includeIdentity && inspected?.hasIdentity == true,
+        contacts = includeContacts && inspected?.hasContacts == true,
+        settings = includeSettings && inspected?.hasSettings == true,
+        appSettings = includeAppSettings && inspected?.hasAppSettings == true,
+    )
 
     fun setCode(value: String) {
         code = value.trim()
         error = null
+        bundle = null
         if (!IdentityBackup.isEncrypted(code)) password = ""
     }
 
-    fun restore() {
+    fun inspect() {
         if (!IdentityBackup.looksLikeBackup(code)) {
-            error = "That doesn't look like a Mithaq identity backup."
+            error = "That doesn't look like a Mithaq backup."
             return
         }
         if (needsPassword && password.isBlank()) {
             error = "Enter the password for this backup."
             return
         }
-        error = null
-        engine.restoreIdentity(code, password)
+        IdentityBackup.decode(code, password)
             .onSuccess {
-                restored = true
-                onNotify("Identity restored")
+                bundle = it
+                includeIdentity = it.hasIdentity
+                includeContacts = it.hasContacts
+                includeSettings = it.hasSettings
+                includeAppSettings = it.hasAppSettings
+                error = if (it.hasIdentity || it.hasContacts || it.hasSettings || it.hasAppSettings) {
+                    null
+                } else {
+                    "This backup has nothing to restore."
+                }
             }
             .onFailure {
                 error = when {
@@ -478,8 +613,27 @@ internal fun RestoreIdentityScreen(
                         "Wrong password. Check it and try again."
                     needsPassword ->
                         "Could not decrypt this backup. Check the password and try again."
-                    else ->
-                        "This backup is damaged or incomplete."
+                    else -> it.message ?: "This backup is damaged or incomplete."
+                }
+            }
+    }
+
+    fun restore() {
+        if (!selection.any) {
+            error = "Choose at least one thing to restore."
+            return
+        }
+        error = null
+        engine.restoreBackup(code, password, selection)
+            .onSuccess {
+                summary = it
+                onNotify("Restore complete")
+            }
+            .onFailure {
+                error = when {
+                    it is IdentityBackup.WrongPasswordException ->
+                        "Wrong password. Check it and try again."
+                    else -> it.message ?: "This backup is damaged or incomplete."
                 }
             }
     }
@@ -496,7 +650,7 @@ internal fun RestoreIdentityScreen(
         if (text.isNullOrBlank()) {
             error = "Could not read that file."
         } else if (!IdentityBackup.looksLikeBackup(text)) {
-            error = "That file isn't a Mithaq identity backup."
+            error = "That file isn't a Mithaq backup."
         } else {
             setCode(text)
         }
@@ -508,7 +662,7 @@ internal fun RestoreIdentityScreen(
     }
 
     ScreenDialog(onDismiss = onDismiss) {
-        ScreenHeader("Restore identity", onDismiss)
+        ScreenHeader("Restore", onDismiss)
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
@@ -577,6 +731,7 @@ internal fun RestoreIdentityScreen(
                         onValueChange = {
                             password = it
                             error = null
+                            bundle = null
                         },
                         singleLine = true,
                         label = { Text("Password") },
@@ -586,23 +741,128 @@ internal fun RestoreIdentityScreen(
                     )
                 }
             }
-            error?.let {
-                item {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            if (inspected == null) {
+                error?.let {
+                    item {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
                 }
-            }
-            item {
-                Button(
-                    onClick = {
-                        if (!IdentityBackup.looksLikeBackup(code)) {
-                            error = "That doesn't look like a Mithaq identity backup."
-                        } else {
-                            showConfirm = true
+                item {
+                    Button(
+                        onClick = { inspect() },
+                        enabled = IdentityBackup.looksLikeBackup(code),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Continue") }
+                }
+            } else {
+                item {
+                    Text(
+                        "Choose what to restore from this backup.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                item {
+                    SettingsCard {
+                        if (inspected.hasIdentity) {
+                            BackupSectionRow(
+                                title = "Identity",
+                                subtitle = "Creates a new active identity here; the backed-up key only signs the move. Mithaq restarts after restoring.",
+                                checked = includeIdentity,
+                                onCheckedChange = {
+                                    includeIdentity = it
+                                    error = null
+                                },
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         }
-                    },
-                    enabled = code.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("Restore identity") }
+                        if (inspected.hasContacts) {
+                            BackupSectionRow(
+                                title = "Contacts",
+                                subtitle = if (includeIdentity) {
+                                    "Kept as contacts; they are informed of the move on your next connection, not asked to confirm."
+                                } else {
+                                    "Added to your address book as \"not a contact\". Pair again to connect."
+                                },
+                                checked = includeContacts,
+                                onCheckedChange = {
+                                    includeContacts = it
+                                    error = null
+                                },
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                        if (inspected.hasSettings) {
+                            BackupSectionRow(
+                                title = "Settings",
+                                subtitle = "Mithaq settings, relays, servers and STUN choices.",
+                                checked = includeSettings,
+                                onCheckedChange = {
+                                    includeSettings = it
+                                    error = null
+                                },
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                        if (inspected.hasAppSettings) {
+                            BackupSectionRow(
+                                title = "Dependent app settings",
+                                subtitle = "Settings stored by connected apps that depend on Mithaq.",
+                                checked = includeAppSettings,
+                                onCheckedChange = {
+                                    includeAppSettings = it
+                                    error = null
+                                },
+                            )
+                        }
+                    }
+                }
+                if (includeContacts && !(includeIdentity && inspected.hasIdentity)) {
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(20.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.3f),
+                            ),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            ),
+                        ) {
+                            Text(
+                                "Contacts restored without identity keys are kept only as " +
+                                    "address-book entries marked \"not a contact\". They are " +
+                                    "never contacted automatically; pair with them again to connect.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    }
+                }
+                error?.let {
+                    item {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                item {
+                    Button(
+                        onClick = {
+                            if (selection.identity) showConfirm = true else restore()
+                        },
+                        enabled = selection.any,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(if (selection.identity) "Restore identity" else "Restore selected") }
+                }
+                item {
+                    TextButton(
+                        onClick = {
+                            bundle = null
+                            error = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Use a different backup") }
+                }
             }
             item { Spacer(Modifier.height(24.dp)) }
         }
@@ -615,7 +875,7 @@ internal fun RestoreIdentityScreen(
                 if (IdentityBackup.looksLikeBackup(it)) {
                     setCode(it)
                 } else {
-                    error = "That QR code isn't a Mithaq identity backup."
+                    error = "That QR code isn't a Mithaq backup."
                 }
             },
             onDismiss = { showScanner = false },
@@ -625,13 +885,17 @@ internal fun RestoreIdentityScreen(
     if (showConfirm) {
         AlertDialog(
             onDismissRequest = { showConfirm = false },
-            title = { Text("Replace this device's identity?") },
+            title = { Text("Restore as a new device identity?") },
             text = {
                 Text(
-                    "The current identity will be overwritten. If you haven't backed " +
-                        "it up, people who saved this device will need to pair again.\n\n" +
-                        "Use a restored identity on only one device at a time. If the old " +
-                        "device still uses this key, the two will conflict.",
+                    "This device gets a fresh active identity. The backup's old key signs " +
+                        "a move record so your contacts can accept it automatically—they are " +
+                        "informed, not asked to confirm.\n\n" +
+                        "The old device cannot be revoked remotely: it locks itself the next " +
+                        "time it connects to a contact that knows about the move. If you haven't " +
+                        "backed up the current identity, people who saved this device will need " +
+                        "to pair again. Use a restored identity on only one device at a time; " +
+                        "restoring the same backup twice creates conflicting successors.",
                 )
             },
             dismissButton = {
@@ -646,23 +910,55 @@ internal fun RestoreIdentityScreen(
         )
     }
 
-    if (restored) {
-        AlertDialog(
-            onDismissRequest = { },
-            title = { Text("Identity restored") },
-            text = {
-                Text(
-                    "Mithaq will restart to use the restored identity. Your contacts and " +
-                        "settings stay on this device.",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    android.os.Process.killProcess(android.os.Process.myPid())
-                }) { Text("Restart Mithaq") }
-            },
-        )
+    summary?.let { done ->
+        if (done.identityRestored) {
+            AlertDialog(
+                onDismissRequest = { },
+                title = { Text("New device identity ready") },
+                text = {
+                    Text(
+                        "Mithaq will restart to use the new active identity. The old key " +
+                            "is kept only to sign the move to it." + summarizeRestore(done),
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        android.os.Process.killProcess(android.os.Process.myPid())
+                    }) { Text("Restart Mithaq") }
+                },
+            )
+        } else {
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                title = { Text("Restore complete") },
+                text = {
+                    Text(
+                        summarizeRestore(done).trimStart().ifEmpty { "Nothing changed." },
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = onDismiss) { Text("Done") }
+                },
+            )
+        }
     }
+}
+
+private fun summarizeRestore(summary: RestoreSummary): String {
+    val parts = mutableListOf<String>()
+    if (summary.identityRestored) parts += "New device identity created."
+    if (summary.contactsRestored > 0) {
+        parts += if (summary.contactsUnpaired) {
+            "${summary.contactsRestored} contact(s) added to your address book as \"not a contact\". Pair again to connect."
+        } else {
+            "${summary.contactsRestored} contact(s) restored; they will be informed of the move on the next connection."
+        }
+    }
+    if (summary.settingsRestored) parts += "Settings restored."
+    if (summary.appSettingsRestored > 0) {
+        parts += "${summary.appSettingsRestored} dependent app setting(s) restored."
+    }
+    return if (parts.isEmpty()) "" else "\n\n" + parts.joinToString(" ")
 }
 
 @Composable
@@ -1081,6 +1377,41 @@ internal fun ShareAddressCard(address: String, onCopy: () -> Unit) {
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+        }
+    }
+}
+
+/**
+ * Shown when a contact presented a valid signed move away from this device's
+ * identity. The old installation cannot be revoked remotely, so it stops
+ * itself here and lets the user restore a newer backup if they have one.
+ */
+@Composable
+internal fun IdentityLockedScreen(onRestore: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        BrandMark(size = 56.dp)
+        Spacer(Modifier.height(18.dp))
+        Text(
+            "This identity moved to another device",
+            style = MaterialTheme.typography.headlineSmall,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "A contact verified a signed move from this identity's key to a newer " +
+                "device, so this copy is now locked and will not connect. If you have " +
+                "a newer backup, restore it to continue on this device.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(20.dp))
+        Button(onClick = onRestore) {
+            Text("Restore from backup")
         }
     }
 }

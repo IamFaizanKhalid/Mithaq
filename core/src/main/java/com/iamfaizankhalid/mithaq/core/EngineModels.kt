@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
-import android.util.Base64
+import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.core.contacts.Contact
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
@@ -14,6 +14,7 @@ import com.iamfaizankhalid.mithaq.core.contacts.Person
 import com.iamfaizankhalid.mithaq.core.contacts.PersonStore
 import com.iamfaizankhalid.mithaq.core.contacts.ProfileStore
 import com.iamfaizankhalid.mithaq.core.contacts.RequestNotifier
+import com.iamfaizankhalid.mithaq.core.contacts.RotationNotice
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
@@ -106,6 +107,12 @@ data class ContactView(
     val rejected: Boolean = false,
     /** The peer removed this device; it stays visible but is not a contact. */
     val removedByPeer: Boolean = false,
+    /** Restored from a contacts-only backup; must be paired fresh. */
+    val unpaired: Boolean = false,
+    /** A valid signed move changed this contact's identity; dismissible notice. */
+    val rotationNotice: RotationNotice? = null,
+    /** Two different successors were seen for the same sequence. */
+    val rotationConflict: Boolean = false,
     val requestedAtEpochMs: Long = 0L,
     val paths: List<PathView> = emptyList(),
     val phoneContactId: Long = 0L,
@@ -149,6 +156,7 @@ data class ContactGroupView(
     val requestQueued: Boolean = false,
     val rejected: Boolean = false,
     val removedByPeer: Boolean = false,
+    val unpaired: Boolean = false,
     val nearby: Boolean,
     val addedAtEpochMs: Long = 0L,
     val lastConnectedAtEpochMs: Long = 0L,
@@ -291,6 +299,15 @@ object DiagStatus {
     const val RUNNING = 4
 }
 
+/** What a selective restore actually changed on this device. */
+data class RestoreSummary(
+    val identityRestored: Boolean = false,
+    val contactsRestored: Int = 0,
+    val contactsUnpaired: Boolean = false,
+    val settingsRestored: Boolean = false,
+    val appSettingsRestored: Int = 0,
+)
+
 data class EngineSnapshot(
     val contactId: String,
     val displayName: String,
@@ -322,4 +339,6 @@ data class EngineSnapshot(
      * existing contact. Dismissing leaves it as its own contact.
      */
     val pendingGrouping: String? = null,
+    /** A contact proved this identity moved to a newer device; stop using it. */
+    val identityLocked: Boolean = false,
 )

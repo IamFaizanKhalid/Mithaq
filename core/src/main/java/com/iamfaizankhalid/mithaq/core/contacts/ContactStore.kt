@@ -1,8 +1,11 @@
 package com.iamfaizankhalid.mithaq.core.contacts
 
 import android.content.Context
-import android.util.Base64
+import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
+import com.iamfaizankhalid.mithaq.core.identity.KeyRotation
+import com.iamfaizankhalid.mithaq.core.identity.toJson
+import com.iamfaizankhalid.mithaq.core.identity.verifyRotationChain
 import com.iamfaizankhalid.mithaq.core.net.isGlobalIpv6Host
 import com.iamfaizankhalid.mithaq.core.util.sha256
 import org.json.JSONArray
@@ -13,10 +16,87 @@ data class Endpoint(val host: String, val port: Int) {
     fun label(): String = if (host.contains(':')) "[$host]:$port" else "$host:$port"
 }
 
+/** A key this contact used before a signed rotation. Kept forever. */
+data class PreviousKey(
+    val contactId: String,
+    val publicKey: ByteArray,
+    val signingKey: ByteArray? = null,
+    val seq: Long = 0L,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("contactId", contactId)
+        .put("publicKey", Base64.encodeToString(publicKey, Base64.NO_WRAP))
+        .put("seq", seq)
+        .apply {
+            signingKey?.let { put("signingKey", Base64.encodeToString(it, Base64.NO_WRAP)) }
+        }
+
+    companion object {
+        fun fromJson(json: JSONObject): PreviousKey? = runCatching {
+            val contactId = json.getString("contactId")
+            if (!ContactId.isWellFormed(contactId)) return null
+            val publicKey = Base64.decode(json.getString("publicKey"), Base64.NO_WRAP)
+            if (publicKey.size != 32) return null
+            if (ContactId.fromPublicKey(publicKey) != contactId) return null
+            val signing = json.optString("signingKey")
+                .takeIf { it.isNotEmpty() }
+                ?.let { Base64.decode(it, Base64.NO_WRAP) }
+                ?.takeIf { it.size == 32 }
+            PreviousKey(contactId, publicKey, signing, json.optLong("seq", 0L))
+        }.getOrNull()
+    }
+}
+
+/** Informational notice shown after a signed identity move was applied. */
+data class RotationNotice(
+    val oldContactId: String,
+    val newContactId: String,
+    val oldFingerprint: String,
+    val newFingerprint: String,
+    val atEpochMs: Long,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("oldId", oldContactId)
+        .put("newId", newContactId)
+        .put("oldFingerprint", oldFingerprint)
+        .put("newFingerprint", newFingerprint)
+        .put("at", atEpochMs)
+
+    companion object {
+        fun fromJson(json: JSONObject): RotationNotice? = runCatching {
+            RotationNotice(
+                oldContactId = json.getString("oldId"),
+                newContactId = json.getString("newId"),
+                oldFingerprint = json.optString("oldFingerprint"),
+                newFingerprint = json.optString("newFingerprint"),
+                atEpochMs = json.optLong("at", 0L),
+            )
+        }.getOrNull()
+    }
+}
+
 data class Contact(
     val contactId: String,
     val displayName: String,
     val publicKey: ByteArray,
+    /** Ed25519 public key used to verify signed identity moves. */
+    val signingKey: ByteArray? = null,
+    /** Current rotation sequence of the contact's identity. */
+    val rotationSeq: Long = 0L,
+    /** Keys the contact retired by signed rotation. Never deleted. */
+    val previousKeys: List<PreviousKey> = emptyList(),
+    /** Signed moves this device applied to this contact, oldest first. */
+    val rotationChain: List<KeyRotation> = emptyList(),
+    /** Latest applied move, shown once as an informational notice. */
+    val rotationNotice: RotationNotice? = null,
+    /** A competing successor was seen for the same sequence. */
+    val rotationConflict: Boolean = false,
+    /**
+     * Local marker: this contact knew our previous identity before a restore,
+     * so the next handshake carries our signed move and uses the old id in
+     * the prologue.
+     */
+    val awaitingMyRotation: Boolean = false,
     val addedAtEpochMs: Long,
     val lastEndpoint: Endpoint? = null,
     val blocked: Boolean = false,
@@ -33,6 +113,12 @@ data class Contact(
     val requestQueued: Boolean = false,
     /** True after the peer removed this device from its own contact book. */
     val removedByPeer: Boolean = false,
+    /**
+     * Restored from a contacts-only backup. The entry is an address-book
+     * record, not a trusted contact: it is never dialled, never shown as
+     * reachable and must be paired fresh before it can connect.
+     */
+    val unpaired: Boolean = false,
     val requestEndpoint: Endpoint? = null,
     val requestTransport: String? = null,
     val requestedAtEpochMs: Long = 0L,
@@ -67,6 +153,15 @@ data class Contact(
         .put("contactId", contactId)
         .put("displayName", displayName)
         .put("publicKey", Base64.encodeToString(publicKey, Base64.NO_WRAP))
+        .put("rotationSeq", rotationSeq)
+        .put("rotationConflict", rotationConflict)
+        .put("awaitingMyRotation", awaitingMyRotation)
+        .put("previousKeys", JSONArray().apply { previousKeys.forEach { put(it.toJson()) } })
+        .put("rotationChain", JSONArray().apply { rotationChain.forEach { put(it.toJson()) } })
+        .apply {
+            signingKey?.let { put("signingKey", Base64.encodeToString(it, Base64.NO_WRAP)) }
+            rotationNotice?.let { put("rotationNotice", it.toJson()) }
+        }
         .put("addedAt", addedAtEpochMs)
         .put("blocked", blocked)
         .put("lastConnectedAt", lastConnectedAtEpochMs)
@@ -76,6 +171,7 @@ data class Contact(
         .put("rejected", rejected)
         .put("requestQueued", requestQueued)
         .put("removedByPeer", removedByPeer)
+        .put("unpaired", unpaired)
         .put("requestedAt", requestedAtEpochMs)
         .put("requestAttempt", requestAttempt)
         .put("remoteApps", JSONArray(remoteApps))
@@ -103,6 +199,29 @@ data class Contact(
             requestTransport?.let { put("requestTransport", it) }
         }
 
+    /**
+     * Portable contact data for a backup: identity keys and labels only.
+     * Endpoints, tickets, grants, pending requests and connection history are
+     * deliberately left out so a restored entry never inherits stale state.
+     */
+    fun toBackupJson(): JSONObject = Contact(
+        contactId = contactId,
+        displayName = displayName,
+        publicKey = publicKey,
+        signingKey = signingKey,
+        rotationSeq = rotationSeq,
+        previousKeys = previousKeys,
+        rotationChain = rotationChain,
+        addedAtEpochMs = addedAtEpochMs,
+        blocked = blocked,
+        alias = alias,
+        phoneContactId = phoneContactId,
+        phoneContactName = phoneContactName,
+        deviceKind = deviceKind,
+        personId = personId,
+        personName = personName,
+    ).toJson()
+
     companion object {
         fun fromJson(json: JSONObject): Contact {
             val host = json.optString("endpointHost").takeIf { it.isNotEmpty() }
@@ -113,6 +232,27 @@ data class Contact(
                 contactId = json.getString("contactId"),
                 displayName = json.optString("displayName", "").ifEmpty { json.getString("contactId") },
                 publicKey = Base64.decode(json.getString("publicKey"), Base64.NO_WRAP),
+                signingKey = json.optString("signingKey")
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { runCatching { Base64.decode(it, Base64.NO_WRAP) }.getOrNull() }
+                    ?.takeIf { it.size == 32 },
+                rotationSeq = json.optLong("rotationSeq", 0L),
+                previousKeys = runCatching {
+                    val array = json.optJSONArray("previousKeys") ?: JSONArray()
+                    (0 until array.length()).mapNotNull { index ->
+                        array.optJSONObject(index)?.let(PreviousKey::fromJson)
+                    }
+                }.getOrDefault(emptyList()),
+                rotationChain = runCatching {
+                    val array = json.optJSONArray("rotationChain") ?: JSONArray()
+                    (0 until array.length()).mapNotNull { index ->
+                        array.optJSONObject(index)?.let(KeyRotation::fromJson)
+                    }
+                }.getOrDefault(emptyList()),
+                rotationNotice = json.optJSONObject("rotationNotice")
+                    ?.let(RotationNotice::fromJson),
+                rotationConflict = json.optBoolean("rotationConflict", false),
+                awaitingMyRotation = json.optBoolean("awaitingMyRotation", false),
                 addedAtEpochMs = json.optLong("addedAt", 0L),
                 lastEndpoint = if (host != null && port > 0) Endpoint(host, port) else null,
                 blocked = json.optBoolean("blocked", false),
@@ -123,6 +263,7 @@ data class Contact(
                 rejected = json.optBoolean("rejected", false),
                 requestQueued = json.optBoolean("requestQueued", false),
                 removedByPeer = json.optBoolean("removedByPeer", false),
+                unpaired = json.optBoolean("unpaired", false),
                 requestEndpoint = if (requestHost != null && requestPort > 0) {
                     Endpoint(requestHost, requestPort)
                 } else {
@@ -153,9 +294,17 @@ data class Contact(
 }
 
 /** Durable contact book. Contacts are keyed by the 16-byte Mithaq ContactID. */
-class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
-    private val file = File(context.filesDir, "contacts.json")
-    private val removedFile = File(context.filesDir, "removed.json")
+class ContactStore private constructor(
+    directory: File,
+    private val onChange: () -> Unit,
+) {
+    constructor(context: Context, onChange: () -> Unit = {}) : this(context.filesDir, onChange)
+
+    /** JVM-only entry point used by unit tests with a temporary directory. */
+    internal constructor(directory: File) : this(directory, {})
+
+    private val file = File(directory, "contacts.json")
+    private val removedFile = File(directory, "removed.json")
     private val lock = Any()
     private val contacts = LinkedHashMap<String, Contact>()
 
@@ -271,6 +420,33 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
     }
 
     /** Records the device class a peer advertised, once it is known. */
+    /** Stores a previously unknown signing key without touching other state. */
+    /**
+     * Learns a contact's Ed25519 signing key when none is stored yet. An
+     * existing key is never overwritten here: changing it requires a signed
+     * rotation chain (see [applyRotationChain]). Returns false when the offered
+     * key conflicts with the stored one.
+     */
+    fun setSigningKey(contactId: String, signingKey: ByteArray?): Boolean {
+        if (signingKey == null || signingKey.size != 32) return true
+        var changed = false
+        var accepted = true
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return true
+            val stored = existing.signingKey
+            if (stored != null) {
+                accepted = stored.contentEquals(signingKey)
+                return@synchronized
+            }
+            if (existing.unpaired) return@synchronized
+            contacts[contactId] = existing.copy(signingKey = signingKey.copyOf())
+            changed = true
+            persist()
+        }
+        if (accepted && changed) onChange()
+        return accepted
+    }
+
     fun setDeviceKind(contactId: String, deviceKind: String) {
         val kind = deviceKind.trim()
         if (kind.isEmpty()) return
@@ -557,8 +733,10 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         transport: String,
         deviceKind: String = "",
         attempt: Long = 0L,
+        signingKey: ByteArray? = null,
     ): Contact? {
         if (ContactId.fromPublicKey(publicKey) != contactId) return null
+        val validSigningKey = signingKey?.takeIf { it.size == 32 }?.copyOf()
         val now = System.currentTimeMillis()
         val result = synchronized(lock) {
             // A request replaces a previous local removal: the user is being
@@ -577,6 +755,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     requestQueued = false,
                     blocked = true,
                     removedByPeer = false,
+                    unpaired = false,
                     requestEndpoint = endpoint,
                     requestTransport = transport,
                     requestedAtEpochMs = now,
@@ -586,6 +765,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                         existing.requestAttempt
                     },
                     deviceKind = deviceKind.ifBlank { existing.deviceKind },
+                    signingKey = validSigningKey ?: existing.signingKey,
                 )
                 contacts[contactId] = updated
                 persist()
@@ -595,6 +775,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     contactId = contactId,
                     displayName = displayName.ifBlank { contactId },
                     publicKey = publicKey,
+                    signingKey = validSigningKey,
                     addedAtEpochMs = now,
                     lastEndpoint = endpoint,
                     blocked = true,
@@ -632,6 +813,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                 rejected = false,
                 requestQueued = false,
                 removedByPeer = false,
+                unpaired = false,
             )
             persist()
         }
@@ -722,6 +904,253 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         }
     }
 
+    /**
+     * Restores portable contact entries from a backup.
+     *
+     * When [unpaired] is true (the backup did not include identity keys) each
+     * entry is stored as an address-book record only: it keeps its labels and
+     * keys for reference but is never dialled or trusted until paired fresh.
+     * Existing active contacts are never downgraded, and a restored active
+     * entry upgrades an existing unpaired one.
+     */
+    fun restoreFromBackup(
+        array: JSONArray,
+        unpaired: Boolean,
+        awaitingMyRotation: Boolean = false,
+    ): Int {
+        var changed = 0
+        synchronized(lock) {
+            for (index in 0 until array.length()) {
+                val json = array.optJSONObject(index) ?: continue
+                val parsed = runCatching { Contact.fromJson(json) }.getOrNull() ?: continue
+                if (!ContactId.isWellFormed(parsed.contactId)) continue
+                if (parsed.publicKey.size != 32) continue
+                if (ContactId.fromPublicKey(parsed.publicKey) != parsed.contactId) continue
+                val existing = contacts[parsed.contactId]
+                if (existing != null) {
+                    if (unpaired) continue
+                    if (!existing.unpaired) continue
+                    contacts[parsed.contactId] = normalizePerson(
+                        parsed.copy(
+                            unpaired = false,
+                            approved = true,
+                            rotationNotice = null,
+                            rotationConflict = false,
+                            awaitingMyRotation = awaitingMyRotation,
+                        ),
+                    )
+                    changed++
+                    continue
+                }
+                val restored = if (unpaired) {
+                    parsed.copy(
+                        unpaired = true,
+                        approved = false,
+                        pendingIncoming = false,
+                        pendingOutgoing = false,
+                        rejected = false,
+                        requestQueued = false,
+                        removedByPeer = false,
+                        signingKey = null,
+                        rotationSeq = 0L,
+                        previousKeys = emptyList(),
+                        rotationChain = emptyList(),
+                        rotationNotice = null,
+                        rotationConflict = false,
+                        awaitingMyRotation = false,
+                        lastEndpoint = null,
+                        irohTicket = null,
+                        lastConnectedAtEpochMs = 0L,
+                        requestEndpoint = null,
+                        requestTransport = null,
+                        requestedAtEpochMs = 0L,
+                        requestAttempt = 0L,
+                        remoteApps = emptyList(),
+                    )
+                } else {
+                    parsed.copy(
+                        unpaired = false,
+                        approved = true,
+                        rotationNotice = null,
+                        rotationConflict = false,
+                        awaitingMyRotation = awaitingMyRotation,
+                    )
+                }
+                contacts[restored.contactId] = normalizePerson(restored)
+                changed++
+            }
+            if (changed > 0) persist()
+        }
+        if (changed > 0) onChange()
+        return changed
+    }
+
+    /**
+     * Finds a contact by its current id or by any retired id it used before a
+     * signed rotation. The retired ids stay resolvable forever so a late
+     * handshake can still be routed and answered with the proof of the move.
+     */
+    fun resolve(contactId: String): Contact? = synchronized(lock) {
+        contacts[contactId] ?: contacts.values.firstOrNull { contact ->
+            contact.previousKeys.any { it.contactId == contactId } ||
+                contact.rotationChain.any { it.from == contactId }
+        }
+    }
+
+    /** Returns the contact and the retired key entry matching [contactId]. */
+    fun resolvedRetiredKey(contactId: String, key: ByteArray): Pair<Contact, PreviousKey>? =
+        synchronized(lock) {
+            for (contact in contacts.values) {
+                if (contact.unpaired) continue
+                val retired = contact.previousKeys.firstOrNull {
+                    it.contactId == contactId && it.publicKey.contentEquals(key)
+                }
+                if (retired != null) return@synchronized contact to retired
+            }
+            null
+        }
+
+    /**
+     * Verifies a signed move chain presented by [knownContactId]'s device and
+     * replaces the stored key with the proven current key. The old key becomes
+     * a tombstone in [Contact.previousKeys] and is never removed.
+     *
+     * Returns the updated contact on success, including when the chain only
+     * confirms the key already stored. Invalid, unsigned or skipped chains are
+     * rejected so the caller can fall back to a normal pairing request.
+     */
+    fun applyRotationChain(
+        knownContactId: String,
+        remoteKey: ByteArray,
+        chain: List<KeyRotation>,
+    ): Contact? {
+        if (chain.isEmpty()) return null
+        var result: Contact? = null
+        var noticeChanged = false
+        synchronized(lock) {
+            val existing = contacts[knownContactId]
+                ?: contacts.values.firstOrNull { contact ->
+                    contact.previousKeys.any { it.contactId == knownContactId } ||
+                        contact.rotationChain.any { it.from == knownContactId }
+                }
+                ?: return@synchronized
+            if (existing.unpaired) return@synchronized
+            if (remoteKey.contentEquals(existing.publicKey)) {
+                result = existing
+                return@synchronized
+            }
+            if (!existing.approved) return@synchronized
+            val signingKey = existing.signingKey ?: return@synchronized
+            // A different successor with the same or older sequence is a
+            // conflict (for example two restores of one backup). Never
+            // silently replace the current key; flag it for the user.
+            val conflict = chain.any { record ->
+                record.seq <= existing.rotationSeq &&
+                    record.to != existing.contactId &&
+                    (existing.previousKeys.any { it.contactId == record.from } ||
+                        existing.rotationChain.any { it.from == record.from })
+            }
+            if (conflict) {
+                if (!existing.rotationConflict) {
+                    val updated = existing.copy(rotationConflict = true)
+                    contacts[updated.contactId] = updated
+                    noticeChanged = true
+                    persist()
+                }
+                // Reject the competing successor; the user decides manually.
+                return@synchronized
+            }
+            val accepted = verifyRotationChain(
+                chain = chain,
+                knownContactId = existing.contactId,
+                knownSigningKey = signingKey,
+                knownSeq = existing.rotationSeq,
+            ) ?: return@synchronized
+            val last = accepted.last()
+            if (last.to != ContactId.fromPublicKey(remoteKey)) return@synchronized
+            if (contacts.containsKey(last.to) && last.to != existing.contactId) return@synchronized
+            var cursor = existing
+            val tombstones = existing.previousKeys.toMutableList()
+            for (record in accepted) {
+                if (tombstones.none { it.contactId == cursor.contactId }) {
+                    tombstones += PreviousKey(
+                        contactId = cursor.contactId,
+                        publicKey = cursor.publicKey,
+                        signingKey = cursor.signingKey,
+                        seq = cursor.rotationSeq,
+                    )
+                }
+                cursor = cursor.copy(
+                    contactId = record.to,
+                    publicKey = record.toPublicKey,
+                    signingKey = record.toSigningKey,
+                    rotationSeq = record.seq,
+                    previousKeys = tombstones.toList(),
+                    rotationChain = cursor.rotationChain + record,
+                    rotationNotice = RotationNotice(
+                        oldContactId = record.from,
+                        newContactId = record.to,
+                        oldFingerprint = fingerprintOf(cursor.publicKey),
+                        newFingerprint = fingerprintOf(record.toPublicKey),
+                        atEpochMs = System.currentTimeMillis(),
+                    ),
+                    rotationConflict = false,
+                    irohTicket = null,
+                    lastEndpoint = null,
+                    requestEndpoint = null,
+                    requestTransport = null,
+                )
+            }
+            contacts.remove(existing.contactId)
+            val updated = normalizePerson(cursor)
+            contacts[updated.contactId] = updated
+            persist()
+            result = updated
+        }
+        if (result != null || noticeChanged) onChange()
+        return result
+    }
+
+    fun dismissRotationNotice(contactId: String) {
+        val existing = get(contactId) ?: return
+        if (existing.rotationNotice == null && !existing.rotationConflict) return
+        synchronized(lock) {
+            val current = contacts[contactId] ?: return
+            contacts[contactId] = current.copy(rotationNotice = null, rotationConflict = false)
+            persist()
+        }
+        onChange()
+    }
+
+    /**
+     * Marks every known contact as still knowing the identity this device had
+     * before a restore, so the next handshake carries the signed move.
+     */
+    fun markAllAwaitingMyRotation() {
+        var changed = false
+        synchronized(lock) {
+            for ((id, contact) in contacts.entries.toList()) {
+                if (contact.unpaired || !contact.approved) continue
+                if (contact.awaitingMyRotation) continue
+                contacts[id] = contact.copy(awaitingMyRotation = true)
+                changed = true
+            }
+            if (changed) persist()
+        }
+        if (changed) onChange()
+    }
+
+    /** The peer proved it learned our new identity; stop sending the old id. */
+    fun markMyRotationDelivered(contactId: String) {
+        val existing = get(contactId) ?: return
+        if (!existing.awaitingMyRotation) return
+        synchronized(lock) {
+            val current = contacts[contactId] ?: return
+            contacts[contactId] = current.copy(awaitingMyRotation = false)
+            persist()
+        }
+    }
+
     /** Adds a contact only if the key matches its claimed ContactID. */
     fun addFromInvite(invite: InviteCode.Parsed): AddContactResult {
         // Prefer a globally routable IPv6 endpoint: an invite usually travels
@@ -737,6 +1166,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
             approved = false,
             pendingOutgoing = true,
             deviceKind = invite.deviceKind,
+            signingKey = invite.signingKey,
         )
         if (result is AddContactResult.Added || result is AddContactResult.AlreadyExists) {
             invite.irohTicket?.let { setIroh(invite.contactId, it) }
@@ -759,6 +1189,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
         approved: Boolean = true,
         pendingOutgoing: Boolean = false,
         deviceKind: String = "",
+        signingKey: ByteArray? = null,
     ): AddContactResult {
         val derived = ContactId.fromPublicKey(publicKey)
         if (derived != contactId) return AddContactResult.Invalid("contact id does not match key")
@@ -771,6 +1202,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                 } else {
                     val updated = existing.copy(
                         displayName = displayName.ifBlank { existing.displayName },
+                        signingKey = signingKey ?: existing.signingKey,
                         lastEndpoint = endpoint ?: existing.lastEndpoint,
                         approved = existing.approved || approved,
                         pendingOutgoing = if (existing.approved || approved) {
@@ -796,6 +1228,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                             existing.requestAttempt
                         },
                         removedByPeer = false,
+                        unpaired = false,
                         deviceKind = deviceKind.ifBlank { existing.deviceKind },
                     )
                     contacts[contactId] = updated
@@ -807,6 +1240,7 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
                     contactId = contactId,
                     displayName = displayName.ifBlank { contactId },
                     publicKey = publicKey,
+                    signingKey = signingKey?.takeIf { it.size == 32 }?.copyOf(),
                     addedAtEpochMs = System.currentTimeMillis(),
                     lastEndpoint = endpoint,
                     approved = approved,
@@ -832,8 +1266,11 @@ class ContactStore(context: Context, private val onChange: () -> Unit = {}) {
 
     fun safetyFingerprint(contactId: String): String? {
         val contact = get(contactId) ?: return null
-        return sha256(contact.publicKey).take(8).joinToString("") { "%02x".format(it) }
+        return fingerprintOf(contact.publicKey)
     }
+
+    private fun fingerprintOf(publicKey: ByteArray): String =
+        sha256(publicKey).take(8).joinToString("") { "%02x".format(it) }
 }
 
 sealed interface AddContactResult {
@@ -870,6 +1307,7 @@ object InviteCode {
         val endpoints: List<Endpoint> = emptyList(),
         val irohTicket: String? = null,
         val deviceKind: String = "",
+        val signingKey: ByteArray? = null,
     )
 
     fun create(
@@ -879,12 +1317,16 @@ object InviteCode {
         endpoints: List<Endpoint> = emptyList(),
         irohTicket: String? = null,
         deviceKind: String = "",
+        signingKey: ByteArray? = null,
     ): String {
         val json = JSONObject()
             .put("v", 1)
             .put("id", contactId)
             .put("name", displayName)
             .put("key", Base64.encodeToString(publicKey, Base64.NO_WRAP))
+        signingKey?.takeIf { it.size == 32 }?.let {
+            json.put("sign", Base64.encodeToString(it, Base64.NO_WRAP))
+        }
         deviceKind.takeIf { it.isNotBlank() }?.let { json.put("kind", it) }
         if (endpoints.isNotEmpty()) {
             json.put("ep", JSONArray().apply {
@@ -913,6 +1355,11 @@ object InviteCode {
         require(ContactId.isWellFormed(contactId)) { "invalid contact id" }
         val publicKey = Base64.decode(json.getString("key"), Base64.NO_WRAP)
         require(publicKey.size == 32) { "invalid public key" }
+        require(ContactId.fromPublicKey(publicKey) == contactId) { "invalid contact id" }
+        val signingKey = json.optString("sign")
+            .takeIf { it.isNotEmpty() }
+            ?.let { runCatching { Base64.decode(it, Base64.NO_WRAP) }.getOrNull() }
+            ?.takeIf { it.size == 32 }
         val endpoints = runCatching {
             val array = json.optJSONArray("ep") ?: JSONArray()
             (0 until array.length()).mapNotNull { index ->
@@ -929,6 +1376,7 @@ object InviteCode {
             endpoints = endpoints,
             irohTicket = json.optString("iroh").takeIf { it.isNotEmpty() },
             deviceKind = json.optString("kind"),
+            signingKey = signingKey,
         )
     }
 }

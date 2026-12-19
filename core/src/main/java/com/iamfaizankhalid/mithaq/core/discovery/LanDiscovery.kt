@@ -1,7 +1,7 @@
 package com.iamfaizankhalid.mithaq.core.discovery
 
 import android.content.Context
-import android.util.Base64
+import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
@@ -27,6 +27,7 @@ data class DiscoveredPeer(
     val lastSeenEpochMs: Long,
     val publicKeyBase64: String,
     val deviceKind: String = "",
+    val signingKeyBase64: String = "",
 )
 
 /**
@@ -315,6 +316,7 @@ class LanDiscovery(
             .put("id", identity.contactId)
             .put("name", localDisplayName())
             .put("key", identity.identityKeyBase64())
+            .put("sign", identity.signingKeyBase64())
             .put("port", tcpPort())
             .apply {
                 localDeviceKind().takeIf { it.isNotBlank() }?.let { put("kind", it) }
@@ -387,6 +389,7 @@ class LanDiscovery(
                 lastSeenEpochMs = System.currentTimeMillis(),
                 publicKeyBase64 = key,
                 deviceKind = json.optString("kind"),
+                signingKeyBase64 = json.optString("sign"),
             ),
         )
     }
@@ -399,6 +402,10 @@ class LanDiscovery(
         if (contacts.get(peer.contactId) != null) {
             contacts.updateEndpoint(peer.contactId, peer.endpoint)
             contacts.setDeviceKind(peer.contactId, peer.deviceKind)
+            val signing = runCatching { Base64.decode(peer.signingKeyBase64, Base64.NO_WRAP) }
+                .getOrNull()
+                ?.takeIf { it.size == 32 }
+            contacts.setSigningKey(peer.contactId, signing)
         }
         if (isNew) {
             if (contacts.get(peer.contactId) != null) {
@@ -555,6 +562,7 @@ class LanDiscovery(
                     lastSeenEpochMs = System.currentTimeMillis(),
                     publicKeyBase64 = peer.publicKeyBase64,
                     deviceKind = peer.deviceKind,
+                    signingKeyBase64 = peer.signingKeyBase64,
                 ),
             )
         }
@@ -580,6 +588,7 @@ class LanDiscovery(
             "port" to tcpPort().toString(),
             "kind" to localDeviceKind(),
             "pk" to identity.identityKeyBase64(),
+            "sign" to identity.signingKeyBase64(),
         )
         val payload = Mdns.answer(mdnsInstance(), txt)
         val destinations = LinkedHashMap<String, InetAddress>()

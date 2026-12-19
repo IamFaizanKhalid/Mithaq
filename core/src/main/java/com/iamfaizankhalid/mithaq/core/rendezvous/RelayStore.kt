@@ -2,6 +2,7 @@ package com.iamfaizankhalid.mithaq.core.rendezvous
 
 import android.content.Context
 import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Relay selections. Custom relays and built-in n0 relays are tracked
@@ -80,6 +81,35 @@ class RelayStore(context: Context) {
 
     private fun saveDisabled(values: Set<String>) {
         prefs.edit().putString(KEY_DISABLED, JSONArray(values.toList()).toString()).apply()
+    }
+
+    /** Portable relay settings for a settings backup. */
+    fun exportState(): JSONObject = JSONObject()
+        .put("servers", JSONArray(servers()))
+        .put("disabled", JSONArray(disabled().toList()))
+        .apply {
+            enabledDefaults()?.let { put("selectedDefaults", JSONArray(it.toList())) }
+        }
+
+    fun importState(state: JSONObject) {
+        val servers = strings(state.optJSONArray("servers")).map(::normalize).filter(String::isNotEmpty)
+        val disabled = strings(state.optJSONArray("disabled")).map(::normalize).filter(String::isNotEmpty)
+        val edit = prefs.edit()
+            .putString(KEY_SERVERS, JSONArray(servers.distinct()).toString())
+            .putString(KEY_DISABLED, JSONArray(disabled.toSet().toList()).toString())
+        val defaults = state.optJSONArray("selectedDefaults")
+        if (defaults == null) {
+            edit.remove(KEY_ENABLED_DEFAULTS)
+        } else {
+            val keys = strings(defaults).map(::normalize).filter(String::isNotEmpty).toSet()
+            edit.putString(KEY_ENABLED_DEFAULTS, JSONArray(keys.toList()).toString())
+        }
+        edit.apply()
+    }
+
+    private fun strings(array: JSONArray?): List<String> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { array.optString(it).takeIf(String::isNotEmpty) }
     }
 
     private fun normalize(url: String): String = ServerUrls.relay(url)

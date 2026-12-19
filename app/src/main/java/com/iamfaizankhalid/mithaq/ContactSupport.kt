@@ -695,6 +695,9 @@ internal fun contactGroupStatus(group: ContactGroupView): String {
     val deviceCount = group.devices.size
     val prefix = if (deviceCount > 1) "$deviceCount devices · " else ""
     return prefix + when {
+        group.unpaired -> "Not connected — pair to connect"
+        group.devices.any { it.rotationConflict } -> "Identity conflict"
+        group.devices.any { it.rotationNotice != null } -> "Identity changed"
         group.pendingIncoming -> "Wants to connect"
         group.pendingOutgoing && group.requestQueued -> "Sending request…"
         group.pendingOutgoing -> "Waiting for approval"
@@ -708,6 +711,9 @@ internal fun contactGroupStatus(group: ContactGroupView): String {
 
 @Composable
 internal fun contactGroupStatusColor(group: ContactGroupView): Color = when {
+    group.unpaired -> MaterialTheme.colorScheme.outline
+    group.devices.any { it.rotationConflict } -> MaterialTheme.colorScheme.error
+    group.devices.any { it.rotationNotice != null } -> MaterialTheme.colorScheme.tertiary
     group.pendingIncoming -> MaterialTheme.colorScheme.error
     group.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
     group.rejected -> MaterialTheme.colorScheme.error
@@ -717,6 +723,9 @@ internal fun contactGroupStatusColor(group: ContactGroupView): Color = when {
 }
 
 internal fun contactStatus(contact: ContactView): String = when {
+    contact.unpaired -> "Not connected — pair to connect"
+    contact.rotationConflict -> "Identity conflict"
+    contact.rotationNotice != null -> "Identity changed"
     contact.pendingIncoming -> "Wants to connect"
     contact.pendingOutgoing && contact.requestQueued -> "Sending request…"
     contact.pendingOutgoing -> "Waiting for approval"
@@ -733,11 +742,11 @@ internal fun contactStatus(contact: ContactView): String = when {
  * requests stay in the request queue instead of masquerading as contacts.
  */
 internal fun ContactView.isInContactBook(): Boolean =
-    approved || pendingOutgoing || rejected || removedByPeer ||
+    unpaired || approved || pendingOutgoing || rejected || removedByPeer ||
         (blocked && !pendingIncoming)
 
 internal fun ContactGroupView.isInContactBook(): Boolean =
-    approved || pendingOutgoing || rejected || removedByPeer ||
+    unpaired || approved || pendingOutgoing || rejected || removedByPeer ||
         (blocked && !pendingIncoming) ||
         devices.any { it.isInContactBook() }
 
@@ -746,6 +755,7 @@ internal fun ContactView.isKnownOrRequesting(): Boolean =
     isInContactBook() || pendingIncoming
 
 internal fun approvalLabel(contact: ContactView): String = when {
+    contact.unpaired -> "Restored from backup — pair to connect"
     contact.pendingIncoming -> "Waiting for you"
     contact.pendingOutgoing -> "Waiting for them"
     contact.rejected -> "Request rejected"
@@ -757,6 +767,9 @@ internal fun approvalLabel(contact: ContactView): String = when {
 
 @Composable
 internal fun contactStatusColor(contact: ContactView): Color = when {
+    contact.unpaired -> MaterialTheme.colorScheme.outline
+    contact.rotationConflict -> MaterialTheme.colorScheme.error
+    contact.rotationNotice != null -> MaterialTheme.colorScheme.tertiary
     contact.pendingIncoming -> MaterialTheme.colorScheme.error
     contact.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
     contact.rejected -> MaterialTheme.colorScheme.error

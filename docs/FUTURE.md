@@ -7,7 +7,10 @@ testing. For uncommitted ideas that are not tasks or plans, see
 
 ## Next in line: authenticated endpoint refresh (fresh peer addresses)
 
-**Status:** next in line. Design captured 2026-12. Not implemented.
+**Status:** partially implemented. Cached direct candidates, the last relay
+hint and on-demand retry backoff exist. The optional signed endpoint record on
+public DHT/pkarr/DNS is not implemented. Design reconciled with the
+phone-number identity model.
 **Field failure captured:** 2026-12-18 (see below).
 
 ### Why this is next
@@ -24,9 +27,12 @@ rescue the connection, but then the path is relayed rather than direct. If
 relay is off or blocked, the contact can look unreachable even though both
 phones are online.
 
-The next milestone is to resolve a fresh, signed endpoint record before
-dialing, try the peer's current direct candidates first, and keep relay as the
-fallback.
+The next milestone is to resolve a fresh, signed endpoint record on demand,
+using only public infrastructure (optional public DHT/pkarr/DNS), try the
+peer's current direct candidates first, keep relay as the fallback, and never
+poll or query infrastructure just because the app opened or in the background.
+Reachability order is: cached direct endpoints → LAN/Bluetooth/Wi-Fi Direct →
+optional signed public record → last relay hint → other selected relays.
 
 ### Field failure captured 2026-12-18
 
@@ -112,34 +118,37 @@ contactId, endpointId, relay, directAddresses, tcpAddresses,
 issuedAt, expiresAt, signature
 ```
 
-- Signed with the identity key and verified against the contact's public key.
+- Signed with the identity's Ed25519 signing key and verified against the
+  contact's current signing key (plus rotation chain when applicable).
 - Short TTL, for example 10–15 minutes.
 - Reachability data only. It never contains application payload.
-- Expired or badly signed records are rejected and the saved ticket is used.
+- Expired or badly signed records are rejected and the last known relay hint or
+  cached direct endpoints are used.
 
 ### Flow
 
-1. Publish the record on app start, network change, relay change and public-IP
-   change. Refresh it while internet is enabled.
-2. Before dialing a saved contact, fetch the latest record and verify its
-   signature and expiry.
-3. Try its direct candidates first.
-4. Fall back to the saved ticket.
-5. Fall back to relay if direct fails.
-6. If the session starts relayed, exchange fresh endpoint information and let
-   Iroh attempt the direct upgrade.
+1. Only when a connection is actually requested, try the cached direct
+   endpoints learned from the last live session.
+2. Try LAN / Bluetooth / Wi-Fi Direct paths.
+3. If still unreachable and the user opted in, fetch the signed public record
+   on demand and verify its signature, rotation sequence and expiry.
+4. Try the record's direct candidates, then the last known relay hint, then
+   other selected relays.
+5. If the session starts relayed, exchange fresh endpoint information over
+   the live session and let Iroh attempt the direct upgrade.
+6. Never query relays, relays' APIs or endpoint records on app open, on a
+   timer, or in the background.
 
-### Lookup service
+### Lookup destination
 
-- Reuse the rendezvous server, but add an authenticated endpoint-record store.
-- Key records by a pairwise lookup token derived from the shared contact
-  secret, not the raw contact id, so the server does not learn the contact
-  graph.
-- Store only the signed opaque record, with a short TTL and read/write rate
-  limits.
-- Self-hosting must remain possible.
-- Optional later: opt-in Iroh pkarr/DNS publication for users who accept
-  public exposure of the node id and addresses.
+- No Mithaq-hosted endpoint server. The rendezvous server remains only for
+  first-time pairing with a 6-character code and carries no traffic after
+  pairing; it is never used for endpoint lookups.
+- Optional opt-in publication on public infrastructure: signed Iroh
+  pkarr/DNS or a public DHT record that the peer can verify without trusting
+  the infrastructure. Off by default.
+- No Mithaq server observes contact graph or endpoint refresh timing; a public
+  record contains only signed reachability data.
 
 ### What not to do
 
@@ -156,12 +165,17 @@ issuedAt, expiresAt, signature
 
 ### First slice
 
-1. Add the signed record and its TTL.
-2. Publish on network change.
-3. Fetch before the Iroh dial.
-4. Keep the saved ticket as fallback.
+Already in the working tree: cached direct candidates, last relay hint,
+on-demand dialing, and per-contact retry backoff.
 
-No DHT, no pkarr and no public DNS publication in the first slice.
+Remaining:
+
+1. Add the signed record and its TTL.
+2. Opt-in publication of the signed record on public DHT/pkarr/DNS only.
+3. Fetch on demand only when cached direct paths fail; never poll.
+4. Keep the last relay hint and other selected relays as fallback.
+
+No Mithaq-hosted lookup service. No background refresh or periodic query.
 
 ### Acceptance criteria
 
@@ -184,165 +198,52 @@ No DHT, no pkarr and no public DNS publication in the first slice.
 
 ## Identity backup and restore
 
-**Status:** needs a proper design before publishing. The current restore must
-not ship as-is. Captured 2026-12.
+**Status:** implemented in the working tree after reconciling the design to
+the finalized "phone number" identity model. See
+[`ARCHITECTURE.md`](ARCHITECTURE.md#identity-and-rotation) for current
+behaviour and the wire/backup formats.
 
-### Problem
+The earlier root-key + device-certificate roster design is **superseded and
+was not built**. The finalized model uses one stable identity per person with
+exactly one active device; restoring a backup creates a new successor key pair
+whose move is signed by the backed-up old key. There is no Mithaq server, no
+root/device split, and no epoch authority.
 
-Mithaq currently treats one X25519 key pair (`identity.json`) as both the
-device and the person. `IdentityBackup` copies that key pair, and restore
-overwrites `identity.json` while leaving contacts, settings, sessions and app
-grants in place. Nothing distinguishes two live copies of that key.
+Summary of the finalized decisions:
 
-Restoring the same backup on a second phone gives both phones the same
-ContactID, public key and Bluetooth tag, but different endpoints, tickets and
-local stores. Peers cannot tell them apart: tickets flap, sessions and prekeys
-collide, duplicate links are closed, and messages/acks split. Restoring over an
-existing install also mixes the old identity's contacts and settings with the
-restored key. Neither copy can be revoked on its own.
+- Identity = X25519 (Noise) + Ed25519 (signing); `ContactID` derives from the
+  X25519 public key.
+- Rotation record `{from, to, seq, issuedAt, signature}` is signed by the old
+  Ed25519 key. A single contiguous move applies automatically; gaps beyond
+  what a contact can verify require manual re-pairing.
+- Contacts are **informed**, not asked to confirm. They show a dismissible
+  notice with old/new fingerprints and a **"This wasn't X"** escape hatch.
+- Missing or invalid proof becomes a normal pairing request, never trust.
+- Old keys become tombstones in `previousKeys` and are never deleted.
+- Restoring identity creates a fresh active identity; the backup's old keys
+  only sign the move. Restoring contacts with identity marks them to receive
+  the signed move on first contact; restoring contacts without identity adds
+  address-book entries marked "not a contact" that must pair again.
+- Backup sections: Identity, Contacts, Settings, Dependent app settings. A
+  password is required only when Identity is included. Wire prefixes are
+  `mithaq-key:v1:` / `mithaq-key:v1e:`. Pre-rotation backups are not migrated.
+  The user chooses what to back up and what to restore.
+- The old device cannot be revoked remotely; it locks itself the next time it
+  connects to a contact that already knows the move.
+- Restoring the same backup more than once creates competing successors;
+  contacts flag the conflict instead of silently switching.
 
-The backup screen also promises "moving to a new device", which the current
-device-key model cannot support safely.
+Remaining follow-ups from this work (not blockers for the model above):
 
-### Goal
-
-Make backup and restore a first-class, non-destructive operation that:
-
-- never creates two devices that claim to be the same device;
-- can move a person to a new phone without silently leaving a live copy;
-- can recover after loss, reinstall or a broken phone;
-- carries Mithaq-owned data completely and atomically;
-- never carries application payloads;
-- has a clear answer for an old device that stays offline.
-
-This is not a destructive "backup means reset" workaround. If the identity
-model cannot support a safe non-destructive restore, fix the identity model
-first.
-
-### Recommended direction: identity root plus device keys
-
-Separate the stable thing a contact trusts from the key a device uses:
-
-- A long-lived identity root key defines the person. `ContactID` derives from
-  this key and stays stable across devices.
-- Every installation generates its own device key pair and random `deviceId`.
-- The root key signs a device certificate:
-  `{contactId, deviceId, devicePublicKey, issuedAt, capabilities}`.
-- Noise sessions authenticate the device key, bind the device certificate and
-  ContactID into the handshake, and expose the verified device id.
-- Contacts pin the root public key and keep the set of certified devices with
-  the highest signed roster and revocation record.
-- A device can be added or revoked with a signed roster update. A session from
-  an unknown or revoked device is rejected.
-- Backup exports the root key and Mithaq data. Restore generates a fresh device
-  key and certificate; it never copies a device private key.
-- Restoring the same backup twice creates two certified devices, not two
-  copies of one device. That is a visible multi-device state the user can
-  revoke, not a silent duplicate.
-
-This also gives My devices a proper foundation: own devices are certified
-devices under one identity, not a collection of unrelated contact identities.
-The existing My devices roster design must be reconciled with this before
-implementation.
-
-### Backup contents
-
-Include:
-
-- identity root key pair and display name;
-- contacts: ContactID/public key, alias, person grouping, blocked state;
-- safe Mithaq settings: transport toggles, privacy choices, relay selection;
-- schema version, KDF parameters and creation time.
-
-Exclude:
-
-- device private keys, session keys, tickets, endpoints and BLE state;
-- pending or rejected requests, connection history and replay state;
-- app registrations and granted permissions (re-approve on the new device);
-- the app-lock PIN (set it again);
-- MithaqDrop, visibility and other device-specific state;
-- every application payload, including Najwa messages and its E2EE state.
-
-Contacts and settings are optional at export, but a bundle containing them
-must be encrypted. A bundle with contacts or a private key must require a
-password. Use a versioned file bundle rather than a QR-sized string once
-contacts and settings are included.
-
-### Restore flow
-
-1. Validate and decrypt the bundle completely before changing local state.
-2. Show the identity being restored and the current device being replaced.
-3. Stop the engine and write a reset/restore journal marker.
-4. Reset identity-bound state, not just `identity.json`.
-5. Write the restored root identity and data atomically.
-6. Generate a new device key and certificate for this installation.
-7. Notify registered apps that the identity context changed.
-8. Restart the engine.
-9. When the old device reconnects, deliver the signed roster or revocation so
-   it locks or shows "this identity was moved" instead of continuing silently.
-
-A failure must leave either the old state or a resumable reset, never a
-half-restored identity.
-
-### Old device and offline copies
-
-- A signed roster or revocation record is authoritative when devices meet.
-- An old device that stays offline cannot be stopped. On its next contact it
-  must learn it is superseded or revoked and stop using the identity.
-- Do not promise remote wipe without an online authority.
-- Do not rely on `ANDROID_ID`, hardware serials or Keystore device binding for
-  a "same device only" rule. They are unreliable across reinstall/reset and are
-  not a security boundary.
-
-### What not to do
-
-- Do not keep the current copy-the-key restore.
-- Do not ship destructive "backup means reset" as the final design.
-- Do not treat a restored backup as a second live copy of one device.
-- Do not silently replace a contact's device set when a new device appears.
-- Do not put application payloads in the Mithaq backup.
-- Do not make a QR code the only transport for a contacts bundle.
-- Do not make a server the only way to restore.
-
-### Acceptance criteria
-
-- Restoring on a second device while the first is online results in two
-  certified devices under one identity; the user sees both and can revoke one.
-- Revoking the old device stops its sessions; on reconnect it locks itself.
-- A backup never includes application payloads.
-- Restore is atomic across process death, disk-full and bad-password failures.
-- Contacts and settings survive a move; stale endpoints and tickets do not.
-- An unencrypted bundle containing contacts is refused.
-- Duplicate `(contactId, deviceId)` cannot create two active sessions.
-- A restored device has a new device key; the old device key is not reused.
-
-### Testing
-
-- Back up on A, restore on B, both online: two devices visible; revoke A; A
-  reconnects and locks.
-- Restore the same bundle on C: three certified devices, each visible and
-  individually revocable.
-- Restore with a wrong password, corrupt bundle or truncated bundle: no local
-  state changes.
-- Kill the process during reset and during import; verify recovery.
-- Move contacts and settings, then confirm endpoints and tickets are
-  re-discovered rather than restored.
-- Confirm Najwa data is untouched by Mithaq's backup and that the app is told
-  the identity changed.
-- Migrate two devices that share an old v1 key: detect the conflict and require
-  one copy to reset.
-
-### Open questions
-
-- Is the stable identity a person/account, or does ContactID remain per device
-  and My devices stays a separate grouping? Pick one before coding.
-- Does the root key live on every device, or only on a primary device that
-  certifies others? A revoked device must not be able to re-authorise itself.
-- How is a lost-phone recovery authorised without the old device: root backup
-  password only, or an additional recovery key?
-- Should contacts and settings be in the default bundle or opt-in?
-- How do apps receive an identity-changed event, and what must they clear?
-- How do legacy v1 identities migrate to device certificates?
+- "My devices" is intentionally deferred. If built later it is a local group
+  of separate identities, not one shared identity across devices.
+- `exportAppSettings` / `importAppSettings` are namespaced opaque stubs until
+  dependent apps provide real settings blobs.
+- Contacts paired before signing keys existed learn the signing key on their
+  next authenticated handshake; contacts that already lost that handshake
+  opportunity may need to pair again for rotation support.
+- The optional signed endpoint record in the previous section remains future
+  work and must use public infrastructure only.
 
 ## Per-app network permissions
 

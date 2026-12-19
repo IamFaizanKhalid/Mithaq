@@ -1,6 +1,6 @@
 package com.iamfaizankhalid.mithaq.core.net
 
-import android.util.Base64
+import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
 import org.json.JSONObject
 
 /**
@@ -17,6 +17,7 @@ data class HotspotInvite(
     val publicKey: ByteArray,
     val displayName: String,
     val deviceKind: String,
+    val signingKey: ByteArray? = null,
 )
 
 object HotspotCode {
@@ -29,6 +30,11 @@ object HotspotCode {
         .put("port", invite.port)
         .put("cid", invite.contactId)
         .put("pk", Base64.encodeToString(invite.publicKey, Base64.NO_WRAP))
+        .apply {
+            invite.signingKey?.takeIf { it.size == 32 }?.let {
+                put("sign", Base64.encodeToString(it, Base64.NO_WRAP))
+            }
+        }
         .put("name", invite.displayName)
         .put("kind", invite.deviceKind)
         .toString()
@@ -54,6 +60,10 @@ object HotspotCode {
             publicKey = key,
             displayName = json.optString("name", contactId),
             deviceKind = json.optString("kind"),
+            signingKey = json.optString("sign")
+                .takeIf { it.isNotEmpty() }
+                ?.let { runCatching { Base64.decode(it, Base64.NO_WRAP) }.getOrNull() }
+                ?.takeIf { it.size == 32 },
         )
     }
 }

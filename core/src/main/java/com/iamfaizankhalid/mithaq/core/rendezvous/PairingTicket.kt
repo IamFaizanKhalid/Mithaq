@@ -1,6 +1,6 @@
 package com.iamfaizankhalid.mithaq.core.rendezvous
 
-import android.util.Base64
+import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import org.json.JSONObject
 
@@ -15,6 +15,8 @@ data class PairingTicket(
     val publicKey: ByteArray,
     val displayName: String,
     val deviceKind: String = "",
+    /** Ed25519 key that verifies signed identity moves from this contact. */
+    val signingKey: ByteArray? = null,
 ) {
     companion object {
         fun parse(raw: String): PairingTicket? {
@@ -25,6 +27,10 @@ data class PairingTicket(
                 ?: return null
             if (key.size != 32) return null
             if (ContactId.fromPublicKey(key) != contactId) return null
+            val signingKey = json.optString("sign")
+                .takeIf { it.isNotEmpty() }
+                ?.let { runCatching { Base64.decode(it, Base64.NO_WRAP) }.getOrNull() }
+                ?.takeIf { it.size == 32 }
             val name = json.optString("name").trim().take(64).ifBlank { "Mithaq peer" }
             return PairingTicket(
                 raw.trim(),
@@ -32,6 +38,7 @@ data class PairingTicket(
                 key,
                 name,
                 json.optString("kind"),
+                signingKey,
             )
         }
     }

@@ -10,6 +10,8 @@ import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.identity.IdentityHandshake
+import com.iamfaizankhalid.mithaq.core.identity.KeyRotation
 import com.iamfaizankhalid.mithaq.core.net.NetworkCandidates
 import com.iamfaizankhalid.mithaq.core.net.PathHealth
 import com.iamfaizankhalid.mithaq.core.net.TcpFallback
@@ -113,8 +115,7 @@ class ConnectionManager(
     private val reconnectJobs = ConcurrentHashMap<String, Job>()
     private val requestRetryJobs = ConcurrentHashMap<String, Job>()
     private val reachabilityJobs = ConcurrentHashMap<String, Job>()
-    private val lastReachabilityFailureAt = ConcurrentHashMap<String, Long>()
-    private val reachabilityFailureCounts = ConcurrentHashMap<String, Int>()
+    private val reachabilityBackoff = ReachabilityBackoff()
     private val reachabilityLock = Any()
     private val maintenanceSignals = ConcurrentHashMap<String, Channel<Unit>>()
     @Volatile
@@ -231,8 +232,7 @@ class ConnectionManager(
             reachabilityJobs.values.forEach { it.cancel() }
             reachabilityJobs.clear()
         }
-        lastReachabilityFailureAt.clear()
-        reachabilityFailureCounts.clear()
+        reachabilityBackoff.resetAll()
         discovery.stop()
         transport.stop()
         ble.stop()
@@ -310,17 +310,23 @@ class ConnectionManager(
         var cooling = false
         var start = false
         synchronized(reachabilityLock) {
-            if (reachabilityJobs[contactId]?.isActive == true) {
-                job.cancel()
-                return
+            val existingJob = reachabilityJobs[contactId]
+            if (existingJob?.isActive == true) {
+                if (!force) {
+                    job.cancel()
+                    return
+                }
+                // An explicit request supersedes a background probe that may
+                // have started on the network or socket that just changed.
+                existingJob.cancel()
+                reachabilityJobs.remove(contactId)
             }
             if (force) {
                 // An explicit request (user tap, new network) earns a fresh
                 // attempt even if the backoff had grown.
-                lastReachabilityFailureAt.remove(contactId)
-                reachabilityFailureCounts.remove(contactId)
+                reachabilityBackoff.reset(contactId)
             }
-            cooling = !force && inReachabilityCooldown(contactId)
+            cooling = !force && reachabilityBackoff.inCooldown(contactId)
             if (cooling) {
                 job.cancel()
             } else {
@@ -346,32 +352,19 @@ class ConnectionManager(
         }
     }
 
-    private fun reachabilityCooldownMs(contactId: String): Long {
-        val failures = reachabilityFailureCounts[contactId] ?: 0
-        var cooldown = REACHABILITY_RETRY_COOLDOWN_MS
-        repeat((failures - 1).coerceIn(0, 6)) {
-            cooldown = (cooldown * 2).coerceAtMost(REACHABILITY_MAX_COOLDOWN_MS)
-        }
-        return cooldown
-    }
-
-    private fun inReachabilityCooldown(contactId: String): Boolean {
-        val failedAt = lastReachabilityFailureAt[contactId] ?: return false
-        return System.currentTimeMillis() - failedAt < reachabilityCooldownMs(contactId)
-    }
+    private fun inReachabilityCooldown(contactId: String): Boolean =
+        reachabilityBackoff.inCooldown(contactId)
 
     private fun noteReachabilityFailure(contactId: String) {
-        lastReachabilityFailureAt[contactId] = System.currentTimeMillis()
-        val count = reachabilityFailureCounts.merge(contactId, 1) { old, new -> old + new } ?: 1
+        val count = reachabilityBackoff.noteFailure(contactId)
         host.onLog(
             "reachability: $contactId failure #$count, next try in " +
-                "${reachabilityCooldownMs(contactId)}ms",
+                "${reachabilityBackoff.cooldownMs(contactId)}ms",
         )
     }
 
     private fun noteReachabilitySuccess(contactId: String) {
-        lastReachabilityFailureAt.remove(contactId)
-        reachabilityFailureCounts.remove(contactId)
+        reachabilityBackoff.noteSuccess(contactId)
     }
 
     /**
@@ -894,19 +887,81 @@ class ConnectionManager(
         transportKind: PeerTransport,
     ): PeerConnection {
         try {
-            channel.output.write(Base32.decode(identity.contactId))
+            // A contact that knew our previous identity before a restore gets
+            // the old rid in the routing prefix and prologue plus the signed
+            // move chain in the Noise payload. Once it acknowledges by
+            // completing the handshake we use the current id from then on.
+            val rotationChain = if (
+                contact.awaitingMyRotation &&
+                identity.rotationChain.isNotEmpty()
+            ) {
+                identity.rotationChain
+            } else {
+                emptyList()
+            }
+            val handshakePayload = IdentityHandshake.encode(
+                identity.signingPublicKey,
+                rotationChain,
+            )
+            val initiatorId = if (rotationChain.isNotEmpty()) {
+                identity.rotationChain.last().from
+            } else {
+                identity.contactId
+            }
+            channel.output.write(Base32.decode(initiatorId))
             channel.output.flush()
             val result = Noise.initiate(
                 local = identity,
                 remotePublicKey = contact.publicKey,
-                initiatorContactId = identity.contactId,
+                initiatorContactId = initiatorId,
                 responderContactId = contact.contactId,
                 input = channel.input,
                 output = channel.output,
+                payload = handshakePayload,
             )
+            val response = IdentityHandshake.decode(result.remotePayload)
+            val responseChain = response?.chain.orEmpty()
+            if (KeyRotation.provesSuperseded(
+                    responseChain,
+                    identity.contactId,
+                    identity.signingPublicKey,
+                )
+            ) {
+                runCatching { channel.close() }
+                host.onLog("identity: contact proved this identity moved to another device")
+                host.onIdentitySuperseded()
+                throw IOException("This identity was moved to another device")
+            }
             channel.setReadTimeout(0)
+            var sessionContactId = contact.contactId
+            var remoteSigningKey = contact.signingKey
+            if (responseChain.isNotEmpty()) {
+                val rotated = contacts.applyRotationChain(
+                    contact.contactId,
+                    result.remoteStatic,
+                    responseChain,
+                )
+                if (rotated != null) {
+                    sessionContactId = rotated.contactId
+                    remoteSigningKey = rotated.signingKey
+                } else if (!result.remoteStatic.contentEquals(contact.publicKey)) {
+                    runCatching { channel.close() }
+                    throw IOException("peer identity changed without valid proof")
+                }
+            }
+            response?.signingKey?.let { offered ->
+                if (!contacts.setSigningKey(sessionContactId, offered)) {
+                    runCatching { channel.close() }
+                    host.onLog("identity: contact presented a conflicting signing key")
+                    throw IOException("peer signing key changed without valid proof")
+                }
+                remoteSigningKey = offered
+            }
+            if (rotationChain.isNotEmpty()) {
+                contacts.markMyRotationDelivered(sessionContactId)
+            }
             val session = PeerConnection(
-                contactId = contact.contactId,
+                contactId = sessionContactId,
                 initiatedLocally = true,
                 endpoint = endpoint,
                 transport = transportKind,
@@ -915,6 +970,7 @@ class ConnectionManager(
                 codec = EncryptedFrameCodec(result.channel),
                 handshakeHash = result.handshakeHash,
                 host = this,
+                remoteSigningKey = remoteSigningKey,
             )
             return adopt(session)
         } catch (error: Exception) {
@@ -1103,6 +1159,13 @@ class ConnectionManager(
                 if (existing != null && !existing.publicKey.contentEquals(card.publicKey)) {
                     return@runCatching "!"
                 }
+                val offeredSigningKey = card.signingKey
+                val existingSigningKey = existing?.signingKey
+                if (existingSigningKey != null && offeredSigningKey != null &&
+                    !existingSigningKey.contentEquals(offeredSigningKey)
+                ) {
+                    return@runCatching "!"
+                }
                 channel.setReadTimeout(0)
                 channel.output.write(2)
                 channel.output.write(Base32.decode(identity.contactId))
@@ -1114,7 +1177,30 @@ class ConnectionManager(
                     responderContactId = card.contactId,
                     input = channel.input,
                     output = channel.output,
+                    payload = IdentityHandshake.encode(
+                        identity.signingPublicKey,
+                        emptyList(),
+                    ),
                 )
+                val response = IdentityHandshake.decode(result.remotePayload)
+                if (KeyRotation.provesSuperseded(
+                        response?.chain.orEmpty(),
+                        identity.contactId,
+                        identity.signingPublicKey,
+                    )
+                ) {
+                    runCatching { channel.close() }
+                    host.onLog("identity: contact proved this identity moved to another device")
+                    host.onIdentitySuperseded()
+                    throw IOException("This identity was moved to another device")
+                }
+                val signingKey = response?.signingKey ?: offeredSigningKey
+                if (existingSigningKey != null && signingKey != null &&
+                    !existingSigningKey.contentEquals(signingKey)
+                ) {
+                    runCatching { channel.close() }
+                    return@runCatching "!"
+                }
                 val session = PeerConnection(
                     contactId = card.contactId,
                     initiatedLocally = true,
@@ -1125,8 +1211,9 @@ class ConnectionManager(
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
                     host = this@ConnectionManager,
+                    remoteSigningKey = signingKey,
                 )
-                if (contacts.get(card.contactId) == null) {
+                if (existing == null) {
                     contacts.add(
                         card.contactId,
                         card.displayName,
@@ -1135,11 +1222,15 @@ class ConnectionManager(
                         approved = false,
                         pendingOutgoing = true,
                         deviceKind = peer.kind.id,
+                        signingKey = signingKey,
                     )
-                } else if (peer.kind != DeviceKind.UNKNOWN) {
-                    // The advertisement knows the device class even when an
-                    // older record was stored without one.
-                    contacts.setDeviceKind(card.contactId, peer.kind.id)
+                } else {
+                    if (signingKey != null) contacts.setSigningKey(card.contactId, signingKey)
+                    if (peer.kind != DeviceKind.UNKNOWN) {
+                        // The advertisement knows the device class even when
+                        // an older record was stored without one.
+                        contacts.setDeviceKind(card.contactId, peer.kind.id)
+                    }
                 }
                 adopt(session)
                 card.contactId
@@ -1165,29 +1256,97 @@ class ConnectionManager(
             channel.setReadTimeout(5_000)
             try {
                 val card = exchangeCards(channel)
-                if (card.contactId != contact.contactId ||
-                    !card.publicKey.contentEquals(contact.publicKey)
-                ) {
+                val cardMatchesContact = card.contactId == contact.contactId &&
+                    card.publicKey.contentEquals(contact.publicKey)
+                // A restored contact presents a fresh key in its Bluetooth
+                // card. Allow the Noise handshake to run so the signed move
+                // chain in its payload can prove the successor; without a
+                // proof the handshake is rejected below.
+                val cardCanBeSuccessor = !cardMatchesContact &&
+                    contact.signingKey != null &&
+                    card.contactId != contact.contactId
+                if (!cardMatchesContact && !cardCanBeSuccessor) {
                     throw IOException("Bluetooth peer identity changed")
                 }
-                contacts.updateEndpoint(contact.contactId, Endpoint(peer.mac, peer.psm))
-                if (peer.kind != DeviceKind.UNKNOWN) {
-                    contacts.setDeviceKind(contact.contactId, peer.kind.id)
+                val rotationChain = if (
+                    contact.awaitingMyRotation &&
+                    identity.rotationChain.isNotEmpty()
+                ) {
+                    identity.rotationChain
+                } else {
+                    emptyList()
+                }
+                val initiatorId = if (rotationChain.isNotEmpty()) {
+                    identity.rotationChain.last().from
+                } else {
+                    identity.contactId
                 }
                 channel.setReadTimeout(0)
                 channel.output.write(2)
-                channel.output.write(Base32.decode(identity.contactId))
+                channel.output.write(Base32.decode(initiatorId))
                 channel.output.flush()
                 val result = Noise.initiate(
                     local = identity,
-                    remotePublicKey = contact.publicKey,
-                    initiatorContactId = identity.contactId,
-                    responderContactId = contact.contactId,
+                    remotePublicKey = card.publicKey,
+                    initiatorContactId = initiatorId,
+                    responderContactId = card.contactId,
                     input = channel.input,
                     output = channel.output,
+                    payload = IdentityHandshake.encode(
+                        identity.signingPublicKey,
+                        rotationChain,
+                    ),
                 )
+                val response = IdentityHandshake.decode(result.remotePayload)
+                val responseChain = response?.chain.orEmpty()
+                if (KeyRotation.provesSuperseded(
+                        responseChain,
+                        identity.contactId,
+                        identity.signingPublicKey,
+                    )
+                ) {
+                    runCatching { channel.close() }
+                    host.onLog("identity: contact proved this identity moved to another device")
+                    host.onIdentitySuperseded()
+                    throw IOException("This identity was moved to another device")
+                }
+                var sessionContactId = contact.contactId
+                var remoteSigningKey = contact.signingKey
+                if (responseChain.isNotEmpty()) {
+                    val rotated = contacts.applyRotationChain(
+                        contact.contactId,
+                        result.remoteStatic,
+                        responseChain,
+                    )
+                    if (rotated != null) {
+                        sessionContactId = rotated.contactId
+                        remoteSigningKey = rotated.signingKey
+                    } else if (!cardMatchesContact) {
+                        runCatching { channel.close() }
+                        throw IOException("Bluetooth peer identity changed without a valid move proof")
+                    }
+                }
+                if (cardCanBeSuccessor && sessionContactId != card.contactId) {
+                    runCatching { channel.close() }
+                    throw IOException("Bluetooth peer identity changed without a valid move proof")
+                }
+                response?.signingKey?.let { offered ->
+                    if (!contacts.setSigningKey(sessionContactId, offered)) {
+                        runCatching { channel.close() }
+                        host.onLog("identity: contact presented a conflicting signing key")
+                        throw IOException("peer signing key changed without valid proof")
+                    }
+                    remoteSigningKey = offered
+                }
+                if (rotationChain.isNotEmpty()) {
+                    contacts.markMyRotationDelivered(sessionContactId)
+                }
+                contacts.updateEndpoint(sessionContactId, Endpoint(peer.mac, peer.psm))
+                if (peer.kind != DeviceKind.UNKNOWN) {
+                    contacts.setDeviceKind(sessionContactId, peer.kind.id)
+                }
                 PeerConnection(
-                    contactId = contact.contactId,
+                    contactId = sessionContactId,
                     initiatedLocally = true,
                     endpoint = Endpoint(peer.mac, peer.psm),
                     transport = PeerTransport.BLUETOOTH,
@@ -1196,6 +1355,7 @@ class ConnectionManager(
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
                     host = this@ConnectionManager,
+                    remoteSigningKey = remoteSigningKey,
                 ).let { adopt(it) }
             } catch (error: Exception) {
                 runCatching { channel.close() }
@@ -1233,22 +1393,6 @@ class ConnectionManager(
                     return@launch
                 }
                 val card = readCard(channel)
-                val existing = contacts.get(card.contactId)
-                if (existing?.blocked == true && !existing.pendingIncoming) {
-                    host.onLog("bluetooth: blocked initiator ${card.contactId}")
-                    channel.close()
-                    return@launch
-                }
-                if (existing == null && !discoverable() && !(dropOffer && dropEnabled())) {
-                    host.onLog("bluetooth: unknown initiator ${card.contactId}")
-                    channel.close()
-                    return@launch
-                }
-                if (existing != null && !existing.publicKey.contentEquals(card.publicKey)) {
-                    host.onLog("bluetooth: key mismatch for ${card.contactId}")
-                    channel.close()
-                    return@launch
-                }
                 val handshakeType = channel.input.read()
                 if (handshakeType != 2) {
                     host.onLog("bluetooth: unexpected handshake byte $handshakeType")
@@ -1256,25 +1400,122 @@ class ConnectionManager(
                     return@launch
                 }
                 val initiatorId = Base32.encode(readFully(channel.input, ContactId.BYTE_LENGTH))
-                if (initiatorId != card.contactId) {
-                    host.onLog("bluetooth: initiator id mismatch")
+                // The prefix can be a retired id from before a signed move;
+                // resolve() follows tombstones in both directions.
+                val contact = contacts.resolve(initiatorId)
+                    ?: contacts.resolve(card.contactId)
+                if (contact?.unpaired == true) {
+                    host.onLog("bluetooth: unpaired backup contact $initiatorId")
                     channel.close()
                     return@launch
+                }
+                if (contact?.blocked == true && !contact.pendingIncoming) {
+                    host.onLog("bluetooth: blocked initiator $initiatorId")
+                    channel.close()
+                    return@launch
+                }
+                if (contact == null && initiatorId != card.contactId) {
+                    host.onLog("bluetooth: unknown initiator id $initiatorId")
+                    channel.close()
+                    return@launch
+                }
+                if (contact == null && !discoverable() && !(dropOffer && dropEnabled())) {
+                    host.onLog("bluetooth: unknown initiator ${card.contactId}")
+                    channel.close()
+                    return@launch
+                }
+                var resolvedContactId = contact?.contactId ?: initiatorId
+                var oldKeyContact: Contact? = null
+                var remoteSigningKey: ByteArray? = contact?.signingKey
+                // If we restored and this contact has not learned our new
+                // identity yet, it still uses our previous id in the prologue.
+                val responderId = if (
+                    contact?.awaitingMyRotation == true &&
+                    identity.previousContactId != null
+                ) {
+                    identity.previousContactId!!
+                } else {
+                    identity.contactId
                 }
                 val result = Noise.respond(
                     local = identity,
                     initiatorContactId = initiatorId,
-                    responderContactId = identity.contactId,
+                    responderContactId = responderId,
                     input = channel.input,
                     output = channel.output,
-                    acceptRemote = { remoteKey ->
-                        ContactId.fromPublicKey(remoteKey) == initiatorId &&
-                            remoteKey.contentEquals(card.publicKey)
+                    acceptRemote = { remoteKey, payload ->
+                        val handshake = IdentityHandshake.decode(payload)
+                        val offeredSigningKey = handshake?.signingKey
+                        when {
+                            !card.publicKey.contentEquals(remoteKey) -> false
+                            contact == null -> {
+                                if (ContactId.fromPublicKey(remoteKey) != initiatorId) {
+                                    false
+                                } else {
+                                    remoteSigningKey = offeredSigningKey
+                                    true
+                                }
+                            }
+                            remoteKey.contentEquals(contact.publicKey) -> {
+                                val stored = contact.signingKey
+                                when {
+                                    offeredSigningKey == null -> true
+                                    stored == null -> {
+                                        contacts.setSigningKey(contact.contactId, offeredSigningKey)
+                                        remoteSigningKey = offeredSigningKey
+                                        true
+                                    }
+                                    stored.contentEquals(offeredSigningKey) -> {
+                                        remoteSigningKey = offeredSigningKey
+                                        true
+                                    }
+                                    else -> false
+                                }
+                            }
+                            contacts.resolvedRetiredKey(initiatorId, remoteKey) != null -> {
+                                oldKeyContact = contact
+                                remoteSigningKey = contact.signingKey
+                                true
+                            }
+                            else -> {
+                                val chain = handshake?.chain
+                                val rotated = if (!chain.isNullOrEmpty()) {
+                                    contacts.applyRotationChain(
+                                        contact.contactId,
+                                        remoteKey,
+                                        chain,
+                                    )
+                                } else {
+                                    null
+                                }
+                                val expectedSigning = rotated?.signingKey
+                                if (rotated != null &&
+                                    (offeredSigningKey == null ||
+                                        expectedSigning == null ||
+                                        expectedSigning.contentEquals(offeredSigningKey))
+                                ) {
+                                    resolvedContactId = rotated.contactId
+                                    remoteSigningKey = expectedSigning
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                    },
+                    payload = {
+                        val holder = oldKeyContact
+                        val chain = when {
+                            holder != null -> holder.rotationChain
+                            identity.rotationChain.isNotEmpty() -> identity.rotationChain
+                            else -> emptyList()
+                        }
+                        IdentityHandshake.encode(identity.signingPublicKey, chain)
                     },
                 )
                 channel.setReadTimeout(0)
                 val session = PeerConnection(
-                    contactId = initiatorId,
+                    contactId = resolvedContactId,
                     initiatedLocally = false,
                     endpoint = channel.remoteEndpoint,
                     transport = PeerTransport.BLUETOOTH,
@@ -1283,12 +1524,13 @@ class ConnectionManager(
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
                     host = this@ConnectionManager,
+                    remoteSigningKey = remoteSigningKey,
                 )
                 adopt(session)
-                if (existing == null) {
+                if (contact == null) {
                     scope.launch {
                         delay(CONTACT_REQUEST_TIMEOUT_MS)
-                        if (contacts.get(initiatorId) == null) {
+                        if (contacts.get(resolvedContactId) == null) {
                             session.close("no contact request")
                         }
                     }
@@ -1445,7 +1687,15 @@ class ConnectionManager(
                 channel.setReadTimeout(10_000)
                 val initiatorBytes = readFully(channel.input, ContactId.BYTE_LENGTH)
                 val initiatorId = Base32.encode(initiatorBytes)
-                val contact = contacts.get(initiatorId)
+                // The prefix may be a retired contact id from before a signed
+                // move; resolve() follows tombstones so the proof can still be
+                // checked and the old device told it was superseded.
+                val contact = contacts.resolve(initiatorId)
+                if (contact?.unpaired == true) {
+                    host.onLog("inbound: unpaired backup contact $initiatorId")
+                    channel.close()
+                    return@launch
+                }
                 if (contact?.blocked == true && !contact.pendingIncoming) {
                     host.onLog("inbound: blocked initiator $initiatorId")
                     channel.close()
@@ -1468,15 +1718,86 @@ class ConnectionManager(
                     }
                     else -> Unit
                 }
+                var resolvedContactId = contact?.contactId ?: initiatorId
+                var oldKeyContact: Contact? = null
+                var remoteSigningKey: ByteArray? = contact?.signingKey
+                // If we restored and this contact has not learned our new
+                // identity yet, it still uses our previous id in the prologue.
+                val responderId = if (
+                    contact?.awaitingMyRotation == true &&
+                    identity.previousContactId != null
+                ) {
+                    identity.previousContactId!!
+                } else {
+                    identity.contactId
+                }
                 val result = Noise.respond(
                     local = identity,
                     initiatorContactId = initiatorId,
-                    responderContactId = identity.contactId,
+                    responderContactId = responderId,
                     input = channel.input,
                     output = channel.output,
-                    acceptRemote = { remoteKey ->
-                        ContactId.fromPublicKey(remoteKey) == initiatorId &&
-                            (contact == null || remoteKey.contentEquals(contact.publicKey))
+                    acceptRemote = { remoteKey, payload ->
+                        val handshake = IdentityHandshake.decode(payload)
+                        val offeredSigningKey = handshake?.signingKey
+                        when {
+                            contact == null -> {
+                                if (ContactId.fromPublicKey(remoteKey) != initiatorId) {
+                                    false
+                                } else {
+                                    remoteSigningKey = offeredSigningKey
+                                    true
+                                }
+                            }
+                            remoteKey.contentEquals(contact.publicKey) -> {
+                                val stored = contact.signingKey
+                                when {
+                                    offeredSigningKey == null -> true
+                                    stored == null -> {
+                                        contacts.setSigningKey(contact.contactId, offeredSigningKey)
+                                        remoteSigningKey = offeredSigningKey
+                                        true
+                                    }
+                                    stored.contentEquals(offeredSigningKey) -> {
+                                        remoteSigningKey = offeredSigningKey
+                                        true
+                                    }
+                                    else -> false
+                                }
+                            }
+                            contacts.resolvedRetiredKey(initiatorId, remoteKey) != null -> {
+                                // An old device still using a retired key. Let
+                                // it finish the handshake so the proof of the
+                                // move can be delivered in msg2.
+                                oldKeyContact = contact
+                                remoteSigningKey = contact.signingKey
+                                true
+                            }
+                            else -> {
+                                val chain = handshake?.chain
+                                val rotated = if (!chain.isNullOrEmpty()) {
+                                    contacts.applyRotationChain(
+                                        contact.contactId,
+                                        remoteKey,
+                                        chain,
+                                    )
+                                } else {
+                                    null
+                                }
+                                val expectedSigning = rotated?.signingKey
+                                if (rotated != null &&
+                                    (offeredSigningKey == null ||
+                                        expectedSigning == null ||
+                                        expectedSigning.contentEquals(offeredSigningKey))
+                                ) {
+                                    resolvedContactId = rotated.contactId
+                                    remoteSigningKey = expectedSigning
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
                     },
                     admitsFirstMessage = { msg1 ->
                         when (val decision = replayGuard.record(msg1)) {
@@ -1486,10 +1807,19 @@ class ConnectionManager(
                             ReplayGuard.Decision.RATE_LIMITED -> "rate limited"
                         }
                     },
+                    payload = {
+                        val holder = oldKeyContact
+                        val chain = when {
+                            holder != null -> holder.rotationChain
+                            identity.rotationChain.isNotEmpty() -> identity.rotationChain
+                            else -> emptyList()
+                        }
+                        IdentityHandshake.encode(identity.signingPublicKey, chain)
+                    },
                 )
                 channel.setReadTimeout(0)
                 val session = PeerConnection(
-                    contactId = initiatorId,
+                    contactId = resolvedContactId,
                     initiatedLocally = false,
                     endpoint = channel.remoteEndpoint,
                     transport = when {
@@ -1504,6 +1834,7 @@ class ConnectionManager(
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
                     host = this@ConnectionManager,
+                    remoteSigningKey = remoteSigningKey,
                 )
                 adopt(session)
                 if (channel !is IrohChannel) {
@@ -1514,7 +1845,7 @@ class ConnectionManager(
                 if (contact == null) {
                     scope.launch {
                         delay(CONTACT_REQUEST_TIMEOUT_MS)
-                        if (contacts.get(initiatorId) == null) {
+                        if (contacts.get(resolvedContactId) == null) {
                             session.close("no contact request")
                         }
                     }
@@ -1626,7 +1957,7 @@ class ConnectionManager(
                 session.sendContactResponse(
                     approved = true,
                     pending = false,
-                    attempt = contact?.requestAttempt ?: 0L,
+                    attempt = contact.requestAttempt,
                 )
             }
             host.onLog(
@@ -1640,7 +1971,7 @@ class ConnectionManager(
             }
             if (replaced?.isAlive() == true) {
                 host.onLog(
-                    "session: ${replaced!!.transport.label} kept as backup for " +
+                    "session: ${replaced.transport.label} kept as backup for " +
                         session.contactId,
                 )
             }
@@ -1650,7 +1981,7 @@ class ConnectionManager(
                 // use the faster path now instead of waiting for it to die.
                 host.onActiveConnectionChanged(
                     session.contactId,
-                    replaced!!,
+                    replaced,
                     session,
                 )
             }
@@ -2394,6 +2725,7 @@ class ConnectionManager(
             transport = connection.transport.label,
             deviceKind = deviceKind,
             attempt = attempt,
+            signingKey = connection.remoteSigningKey,
         )
         if (added == null) {
             host.onLog("contact: could not store request from $contactId")
@@ -2658,7 +2990,10 @@ class ConnectionManager(
                     waitMs = (waitMs * 2).coerceAtMost(30_000L)
                 }
             } finally {
-                reconnectJobs.remove(contactId)
+                val self = coroutineContext[Job]
+                reconnectJobs.computeIfPresent(contactId) { _, running ->
+                    if (running === self) null else running
+                }
             }
         }
         reconnectJobs[contactId] = job
@@ -2693,19 +3028,67 @@ class ConnectionManager(
     @Volatile
     private var networkEpoch = 0L
 
-    override fun onNetworkAvailable() {
-        host.onNetworkAvailable()
-        // A new interface means a new chance at Wi-Fi Direct, so a cooldown
-        // from the previous network no longer applies.
+    /**
+     * Drops failure pacing and in-flight dials from the previous network.
+     * Their errors say nothing about the network that just came up.
+     */
+    private fun resetNetworkHealth() {
         p2pCooldownUntil.clear()
+        reachabilityBackoff.resetAll()
+        synchronized(reachabilityLock) {
+            val jobs = reachabilityJobs.values.toList()
+            reachabilityJobs.clear()
+            jobs.forEach { it.cancel() }
+        }
+        val attempts = synchronized(sessionsLock) {
+            val current = connecting.values.toList()
+            connecting.clear()
+            current
+        }
+        attempts.forEach { it.cancel() }
+        val reconnects = reconnectJobs.values.toList()
+        reconnectJobs.clear()
+        reconnects.forEach { it.cancel() }
         networkEpoch++
         // mDNS sockets join the interfaces that existed at startup. Join the
         // one that just came up so discovery works without a restart.
         runCatching { discovery.refreshInterfaces() }
+    }
+
+    override fun onNetworkAvailable() {
+        resetNetworkHealth()
+        host.onNetworkAvailable()
         // Look for a better path now instead of waiting for the periodic
         // upgrade tick, and fill any missing relay/Bluetooth backup.
         sessions.values.filter { it.isAlive() }.forEach { maybeUpgrade(it) }
         sessions.keys.toList().forEach { wakeMaintenance(it) }
+    }
+
+    /**
+     * Releases internet sessions before the iroh endpoint is torn down.
+     * Connections still holding the old endpoint prevent its UDP socket from
+     * being released, which would force the rebound endpoint onto a random
+     * port and make every peer's stored ticket stale.
+     */
+    fun prepareForIrohRebind() {
+        if (stopped) return
+        resetNetworkHealth()
+        closeSessionsOn { it.transport.internet }
+    }
+
+    /**
+     * Called after the iroh endpoint has been recreated for a new default
+     * network. Connections held by the old endpoint can no longer carry data,
+     * so close them now and let the stream/request layer redial immediately.
+     */
+    fun onIrohRebound() {
+        if (stopped) return
+        resetNetworkHealth()
+        closeSessionsOn { it.transport.internet }
+        host.onNetworkAvailable()
+        sessions.values.filter { it.isAlive() }.forEach { maybeUpgrade(it) }
+        sessions.keys.toList().forEach { wakeMaintenance(it) }
+        broadcastEndpointInfo()
     }
 
     private fun closeSessionsOn(predicate: (PeerConnection) -> Boolean) {
@@ -2746,8 +3129,6 @@ class ConnectionManager(
         // Long enough for one full multi-path attempt to finish (LAN + BLE +
         // two iroh dials) before another may start. Apps may poll as fast as
         // they like; this is the floor Mithaq enforces itself.
-        private const val REACHABILITY_RETRY_COOLDOWN_MS = 30_000L
-        private const val REACHABILITY_MAX_COOLDOWN_MS = 5 * 60_000L
         // Hard cap for one full dial. Without it a stalled transport can hold
         // the contact in "Connecting…" far longer than a caller waits.
         private const val CONNECT_ATTEMPT_TIMEOUT_MS = 45_000L

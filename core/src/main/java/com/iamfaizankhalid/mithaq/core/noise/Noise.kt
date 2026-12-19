@@ -14,13 +14,16 @@ import java.io.OutputStream
  * Noise IK over an ordered byte channel.
  *
  * Suite: Noise_IK_25519_ChaChaPoly_BLAKE2s. The static key is the Mithaq
- * identity key; the remote static is pinned from the contact book. No custom
- * handshake, key derivation or cipher is introduced here.
+ * identity key; the remote static is pinned from the contact book. The handshake
+ * payload is left empty for ordinary pairing and carries signed identity-move
+ * records when a contact's key rotated. No custom handshake, key derivation or
+ * cipher is introduced here.
  */
 object Noise {
     const val PROTOCOL = "Noise_IK_25519_ChaChaPoly_BLAKE2s"
     const val PROLOGUE_MAGIC = "MTHQ"
     const val VERSION: Byte = 1
+    private const val MAX_HANDSHAKE_MESSAGE = 4096
 
     fun prologue(initiatorContactId: String, responderContactId: String): ByteArray {
         val initiator = Base32.decode(initiatorContactId)
@@ -37,6 +40,8 @@ object Noise {
         val handshakeHash: ByteArray,
         val remoteStatic: ByteArray,
         val channel: NoiseChannel,
+        /** Payload carried in the peer's handshake message, if any. */
+        val remotePayload: ByteArray = ByteArray(0),
     )
 
     fun initiate(
@@ -46,7 +51,9 @@ object Noise {
         responderContactId: String,
         input: InputStream,
         output: OutputStream,
+        payload: ByteArray = ByteArray(0),
     ): Result {
+        require(payload.size <= MAX_HANDSHAKE_MESSAGE - 256) { "handshake payload too large" }
         val state = HandshakeState(PROTOCOL, HandshakeState.INITIATOR)
         try {
             state.localKeyPair.setPrivateKey(local.privateKey, 0)
@@ -55,13 +62,19 @@ object Noise {
             state.setPrologue(prologue, 0, prologue.size)
             state.start()
 
-            val message = ByteArray(512)
-            val messageLength = state.writeMessage(message, 0, null, 0, 0)
+            val message = ByteArray(MAX_HANDSHAKE_MESSAGE)
+            val messageLength = state.writeMessage(message, 0, payload, 0, payload.size)
             writeHandshakeMessage(output, message, messageLength)
 
-            val response = readHandshakeMessage(input, 512)
-            val payload = ByteArray(512)
-            state.readMessage(response, 0, response.size, payload, 0)
+            val response = readHandshakeMessage(input, MAX_HANDSHAKE_MESSAGE)
+            val remotePayloadBuffer = ByteArray(MAX_HANDSHAKE_MESSAGE)
+            val remoteLength = state.readMessage(
+                response,
+                0,
+                response.size,
+                remotePayloadBuffer,
+                0,
+            )
 
             val remote = ByteArray(32)
             state.remotePublicKey.getPublicKey(remote, 0)
@@ -73,6 +86,7 @@ object Noise {
                 handshakeHash = handshakeHash,
                 remoteStatic = remote,
                 channel = NoiseChannel(pair.sender, pair.receiver),
+                remotePayload = remotePayloadBuffer.copyOf(remoteLength),
             )
         } finally {
             state.destroy()
@@ -81,8 +95,9 @@ object Noise {
 
     /**
      * Reads msg1, derives the initiator static key from it, then writes msg2.
-     * [acceptRemote] must verify that the revealed key belongs to the claimed
-     * contact before the caller trusts or routes the connection.
+     * [acceptRemote] receives the revealed static key and the msg1 payload;
+     * it must verify that the key belongs to the claimed contact before the
+     * caller trusts or routes the connection.
      *
      * [admitsFirstMessage] is invoked with the raw msg1 before any DH work. It
      * returns null to proceed or a short rejection reason (replay, cache full,
@@ -94,8 +109,9 @@ object Noise {
         responderContactId: String,
         input: InputStream,
         output: OutputStream,
-        acceptRemote: (ByteArray) -> Boolean,
+        acceptRemote: (ByteArray, ByteArray) -> Boolean,
         admitsFirstMessage: ((ByteArray) -> String?)? = null,
+        payload: () -> ByteArray = { ByteArray(0) },
     ): Result {
         val state = HandshakeState(PROTOCOL, HandshakeState.RESPONDER)
         try {
@@ -104,19 +120,30 @@ object Noise {
             state.setPrologue(prologue, 0, prologue.size)
             state.start()
 
-            val message = readHandshakeMessage(input, 512)
+            val message = readHandshakeMessage(input, MAX_HANDSHAKE_MESSAGE)
             admitsFirstMessage?.invoke(message)?.let { reason ->
                 throw HandshakeRejected(reason)
             }
-            val payload = ByteArray(512)
-            state.readMessage(message, 0, message.size, payload, 0)
+            val firstPayloadBuffer = ByteArray(MAX_HANDSHAKE_MESSAGE)
+            val firstLength = state.readMessage(message, 0, message.size, firstPayloadBuffer, 0)
+            val firstPayload = firstPayloadBuffer.copyOf(firstLength)
 
             val remote = ByteArray(32)
             state.remotePublicKey.getPublicKey(remote, 0)
-            check(acceptRemote(remote)) { "unknown or unauthenticated initiator" }
+            check(acceptRemote(remote, firstPayload)) { "unknown or unauthenticated initiator" }
 
-            val response = ByteArray(512)
-            val responseLength = state.writeMessage(response, 0, null, 0, 0)
+            val outgoingPayload = payload()
+            require(outgoingPayload.size <= MAX_HANDSHAKE_MESSAGE - 256) {
+                "handshake payload too large"
+            }
+            val response = ByteArray(MAX_HANDSHAKE_MESSAGE)
+            val responseLength = state.writeMessage(
+                response,
+                0,
+                outgoingPayload,
+                0,
+                outgoingPayload.size,
+            )
             writeHandshakeMessage(output, response, responseLength)
 
             val handshakeHash = state.handshakeHash
@@ -125,6 +152,7 @@ object Noise {
                 handshakeHash = handshakeHash,
                 remoteStatic = remote,
                 channel = NoiseChannel(pair.sender, pair.receiver),
+                remotePayload = firstPayload,
             )
         } finally {
             state.destroy()

@@ -23,6 +23,7 @@ internal object Mdns {
         val port: Int,
         val deviceKind: String,
         val publicKeyBase64: String,
+        val signingKeyBase64: String = "",
     )
 
     fun query(): ByteArray {
@@ -108,6 +109,7 @@ internal object Mdns {
             port = port,
             deviceKind = this["kind"].orEmpty(),
             publicKeyBase64 = key,
+            signingKeyBase64 = this["sign"].orEmpty(),
         )
     }
 

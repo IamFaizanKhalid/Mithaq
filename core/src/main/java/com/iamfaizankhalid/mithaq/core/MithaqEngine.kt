@@ -5,7 +5,7 @@ import android.os.PowerManager
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
-import android.util.Base64
+import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
 import com.iamfaizankhalid.mithaq.core.contacts.Contact
@@ -90,6 +90,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     @Volatile
     private var discoverable: Boolean = prefs.getBoolean(KEY_DISCOVERABLE, true)
+
+    @Volatile
+    private var identityLocked: Boolean = prefs.getBoolean(KEY_IDENTITY_LOCKED, false)
 
     /**
      * MithaqDrop: while the app is open, scan continuously and offer to share
@@ -350,8 +353,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     @Volatile
     private var started = false
-    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private var defaultNetworkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private var physicalNetworkCallback: android.net.ConnectivityManager.NetworkCallback? = null
     private var bluetoothReceiver: android.content.BroadcastReceiver? = null
+    private var networkRecoveryJob: Job? = null
+    private val monitoredNetworks = HashMap<android.net.Network, String>()
+    private val networkLock = Any()
+    @Volatile
+    private var currentDefaultNetwork: android.net.Network? = null
+    @Volatile
+    private var currentNetworkHasInternet = false
 
     private data class RegisteredApp(
         val appId: String,
@@ -428,6 +439,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun start() {
         if (started) return
         started = true
+        if (identityLocked) {
+            refresh()
+            return
+        }
         contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         ensureRelaySelection()
         // A mapped UDP port turns a relayed iroh session into a direct one.
@@ -494,34 +509,80 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * moment Wi-Fi or Bluetooth goes away, instead of waiting for a timeout.
      */
     private fun startTransportMonitor() {
-        if (networkCallback != null) return
+        if (defaultNetworkCallback != null) return
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
             as? android.net.ConnectivityManager ?: return
-        val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+
+        currentDefaultNetwork = cm.activeNetwork
+        currentNetworkHasInternet = currentDefaultNetwork?.let { network ->
+            cm.getNetworkCapabilities(network)?.hasCapability(
+                android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET,
+            ) == true
+        } == true
+        primeMonitoredNetworks(cm)
+
+        // The default network callback follows the VPN when one is active.
+        // Android keeps the same VPN network object while its underlying
+        // Wi-Fi/cellular route changes, so a separate callback below watches
+        // the physical networks that actually carry the packets.
+        val defaultCallback = object : android.net.ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: android.net.Network) {
-                scheduleNatAuto("network")
-                scope.launch {
-                    connections.onNetworkAvailable()
-                    // A new interface means new direct addresses. Give it a
-                    // moment, then advertise the fresh ticket so the peer can
-                    // dial a direct route instead of falling back to relay.
-                    delay(2_000)
-                    connections.broadcastEndpointInfo()
-                    delay(4_000)
-                    connections.broadcastEndpointInfo()
-                }
+                val changed = currentDefaultNetwork != network
+                currentDefaultNetwork = network
+                currentNetworkHasInternet = false
+                if (changed) scheduleNetworkRecovery("default added")
             }
 
             override fun onLost(network: android.net.Network) {
+                if (currentDefaultNetwork == network) {
+                    currentDefaultNetwork = null
+                    currentNetworkHasInternet = false
+                }
+                scope.launch { checkWifi() }
                 scope.launch {
-                    checkWifi()
-                    // Wait for Android to settle a replacement network before
-                    // declaring the internet gone, then close relay/iroh paths
-                    // that cannot possibly work any more.
                     delay(1_500)
                     checkInternet()
-                    delay(2_000)
-                    connections.broadcastEndpointInfo()
+                }
+                scheduleNetworkRecovery("default lost")
+            }
+
+            override fun onCapabilitiesChanged(
+                network: android.net.Network,
+                capabilities: android.net.NetworkCapabilities,
+            ) {
+                val hasInternet = capabilities.hasCapability(
+                    android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET,
+                )
+                val gained = hasInternet && !currentNetworkHasInternet
+                if (currentDefaultNetwork == network) {
+                    currentNetworkHasInternet = hasInternet
+                }
+                scope.launch { checkWifi() }
+                if (!hasInternet) {
+                    scope.launch {
+                        delay(1_500)
+                        checkInternet()
+                    }
+                } else if (gained && currentDefaultNetwork == network) {
+                    scheduleNetworkRecovery("internet")
+                }
+            }
+        }
+        if (runCatching { cm.registerDefaultNetworkCallback(defaultCallback) }.isSuccess) {
+            defaultNetworkCallback = defaultCallback
+        }
+
+        val physicalCallback = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                onPhysicalNetworkChanged(cm, network, "available")
+            }
+
+            override fun onLost(network: android.net.Network) {
+                onPhysicalNetworkChanged(cm, network, "lost", removed = true)
+                scope.launch { checkWifi() }
+                scope.launch {
+                    delay(1_500)
+                    checkInternet()
                 }
             }
 
@@ -529,20 +590,22 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 network: android.net.Network,
                 capabilities: android.net.NetworkCapabilities,
             ) {
-                scope.launch {
-                    checkWifi()
-                    if (!capabilities.hasCapability(
-                            android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET,
-                        )
-                    ) {
-                        delay(1_500)
-                        checkInternet()
-                    }
-                }
+                onPhysicalNetworkChanged(cm, network, "capabilities")
+            }
+
+            override fun onLinkPropertiesChanged(
+                network: android.net.Network,
+                linkProperties: android.net.LinkProperties,
+            ) {
+                onPhysicalNetworkChanged(cm, network, "addresses")
             }
         }
-        if (runCatching { cm.registerDefaultNetworkCallback(callback) }.isSuccess) {
-            networkCallback = callback
+        val request = android.net.NetworkRequest.Builder()
+            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        if (runCatching { cm.registerNetworkCallback(request, physicalCallback) }.isSuccess) {
+            physicalNetworkCallback = physicalCallback
         }
 
         val receiver = object : android.content.BroadcastReceiver() {
@@ -576,13 +639,99 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun primeMonitoredNetworks(cm: android.net.ConnectivityManager) {
+        val networks = runCatching { cm.allNetworks }.getOrDefault(emptyArray())
+        synchronized(networkLock) {
+            monitoredNetworks.clear()
+            for (network in networks) {
+                val capabilities = cm.getNetworkCapabilities(network) ?: continue
+                if (!capabilities.hasCapability(
+                        android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET,
+                    ) ||
+                    !capabilities.hasCapability(
+                        android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN,
+                    )
+                ) {
+                    continue
+                }
+                monitoredNetworks[network] = physicalNetworkSignature(cm, network)
+            }
+        }
+    }
+
+    private fun physicalNetworkSignature(
+        cm: android.net.ConnectivityManager,
+        network: android.net.Network,
+    ): String {
+        val capabilities = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+            ?: return ""
+        val properties = runCatching { cm.getLinkProperties(network) }.getOrNull()
+        val transports = buildList {
+            if (capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) add("wifi")
+            if (capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) add("cellular")
+            if (capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) add("ethernet")
+            if (capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_BLUETOOTH)) add("bluetooth")
+            if (capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) add("vpn")
+        }.joinToString(",")
+        val iface = properties?.interfaceName.orEmpty()
+        val addresses = properties?.linkAddresses
+            ?.map { "${it.address.hostAddress}/${it.prefixLength}" }
+            ?.sorted()
+            ?.joinToString(",")
+            .orEmpty()
+        return "$transports|$iface|$addresses"
+    }
+
+    private fun onPhysicalNetworkChanged(
+        cm: android.net.ConnectivityManager,
+        network: android.net.Network,
+        reason: String,
+        removed: Boolean = false,
+    ) {
+        if (removed) {
+            val existed = synchronized(networkLock) {
+                monitoredNetworks.remove(network) != null
+            }
+            if (existed) scheduleNetworkRecovery(reason)
+            return
+        }
+        val capabilities = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+            ?: return
+        if (!capabilities.hasCapability(
+                android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET,
+            ) ||
+            !capabilities.hasCapability(
+                android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN,
+            )
+        ) {
+            return
+        }
+        val signature = physicalNetworkSignature(cm, network)
+        val changed = synchronized(networkLock) {
+            val previous = monitoredNetworks[network]
+            monitoredNetworks[network] = signature
+            previous != signature
+        }
+        if (changed) scheduleNetworkRecovery(reason)
+    }
+
     private fun stopTransportMonitor() {
-        networkCallback?.let { callback ->
-            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
-                as? android.net.ConnectivityManager
+        networkRecoveryJob?.cancel()
+        networkRecoveryJob = null
+        currentDefaultNetwork = null
+        currentNetworkHasInternet = false
+        synchronized(networkLock) { monitoredNetworks.clear() }
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager
+        defaultNetworkCallback?.let { callback ->
             runCatching { cm?.unregisterNetworkCallback(callback) }
         }
-        networkCallback = null
+        defaultNetworkCallback = null
+        physicalNetworkCallback?.let { callback ->
+            runCatching { cm?.unregisterNetworkCallback(callback) }
+        }
+        physicalNetworkCallback = null
         bluetoothReceiver?.let { receiver ->
             runCatching { appContext.unregisterReceiver(receiver) }
         }
@@ -600,6 +749,17 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (!wifiOn) connections.onWifiLost()
     }
 
+    private fun hasDefaultInternet(): Boolean {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager ?: return false
+        val capabilities = runCatching {
+            cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        }.getOrNull()
+        return capabilities?.hasCapability(
+            android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET,
+        ) == true
+    }
+
     /**
      * True when the default network no longer claims internet access, which
      * means an iroh or relay session cannot send anything. The check is
@@ -607,17 +767,51 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * for an outage.
      */
     private fun checkInternet() {
-        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
-            as? android.net.ConnectivityManager ?: return
-        val capabilities = runCatching {
-            cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-        }.getOrNull()
-        val online = capabilities?.hasCapability(
-            android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET,
-        ) == true
-        if (!online) {
+        if (!hasDefaultInternet()) {
             log("reachability: internet unavailable")
             connections.onInternetLost()
+        }
+    }
+
+    /**
+     * Android's own network monitor is authoritative for which interface is
+     * the default route. iroh's native monitor cannot see Android handovers,
+     * so wait for the burst of callbacks to settle, rebuild the endpoint on
+     * the new route, and only then let the connection layer redial.
+     */
+    private fun scheduleNetworkRecovery(reason: String) {
+        scheduleNatAuto("network")
+        networkRecoveryJob?.cancel()
+        networkRecoveryJob = scope.launch {
+            delay(700)
+            val online = hasDefaultInternet()
+            log("reachability: network changed ($reason), online=$online")
+            var rebound = false
+            if (started && options.iroh && online) {
+                connections.prepareForIrohRebind()
+                try {
+                    rebound = iroh.rebind(reason)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    log("iroh: rebind failed: ${error.message}")
+                }
+            }
+            if (rebound) {
+                connections.onIrohRebound()
+            } else {
+                connections.onNetworkAvailable()
+            }
+            if (online) {
+                // A new interface can produce several addresses over the first
+                // few seconds. Keep advertising the fresh ticket so the peer
+                // stops dialling addresses that belonged to the old network.
+                connections.broadcastEndpointInfo()
+                delay(2_000)
+                connections.broadcastEndpointInfo()
+                delay(4_000)
+                connections.broadcastEndpointInfo()
+            }
         }
     }
 
@@ -1161,14 +1355,202 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         IdentityBackup.encode(identity, displayName(), password)
 
     /**
+     * Builds a backup bundle containing exactly the sections the user
+     * selected. Identity keys require a password; contacts and settings can be
+     * saved without one.
+     */
+    fun exportBackup(password: String, selection: IdentityBackup.Selection): String {
+        require(selection.any) { "Choose something to back up" }
+        if (selection.identity && password.isBlank()) {
+            throw IllegalArgumentException("A backup with identity keys needs a password")
+        }
+        val contactsJson = if (selection.contacts) {
+            JSONArray().apply { contacts.all().forEach { put(it.toBackupJson()) } }
+        } else {
+            null
+        }
+        val settingsJson = if (selection.settings) exportSettings() else null
+        val appSettingsJson = if (selection.appSettings) exportAppSettings() else null
+        return IdentityBackup.encode(
+            IdentityBackup.Bundle(
+                identity = if (selection.identity) identity else null,
+                displayName = displayName(),
+                contacts = contactsJson,
+                settings = settingsJson,
+                appSettings = appSettingsJson,
+            ),
+            password,
+        )
+    }
+
+    /**
+     * Restores the selected sections from a backup bundle.
+     *
+     * Contacts restored without identity keys become unpaired address-book
+     * entries; they must be paired fresh. An identity restore overwrites the
+     * local identity, so the caller must restart the process before using the
+     * engine again.
+     */
+    fun restoreBackup(
+        code: String,
+        password: String,
+        selection: IdentityBackup.Selection,
+    ): Result<RestoreSummary> = runCatching {
+        require(selection.any) { "Choose something to restore" }
+        val bundle = IdentityBackup.decode(code, password).getOrThrow()
+        if (selection.identity && !bundle.hasIdentity) {
+            throw IllegalArgumentException("This backup has no identity")
+        }
+        if (selection.contacts && !bundle.hasContacts) {
+            throw IllegalArgumentException("This backup has no contacts")
+        }
+        if (selection.settings && !bundle.hasSettings) {
+            throw IllegalArgumentException("This backup has no settings")
+        }
+        if (selection.appSettings && !bundle.hasAppSettings) {
+            throw IllegalArgumentException("This backup has no app settings")
+        }
+
+        var identityRestored = false
+        if (selection.identity) {
+            // Restoring never makes the backed-up key active again: it becomes
+            // a fresh successor key pair, and the old key only signs the move.
+            val successor = Identity.successorOf(bundle.identity!!)
+            Identity.persist(appContext, successor)
+            // Restoring identity also clears a moved-identity lock from an
+            // older installation, since the user supplied a newer backup.
+            if (identityLocked) {
+                identityLocked = false
+                prefs.edit().remove(KEY_IDENTITY_LOCKED).apply()
+            }
+            identityRestored = true
+            log("identity: restored as new device key seq ${successor.seq}; restart required")
+        }
+        val contactsRestored = if (selection.contacts) {
+            contacts.restoreFromBackup(
+                bundle.contacts!!,
+                unpaired = !identityRestored,
+                awaitingMyRotation = identityRestored,
+            )
+        } else {
+            0
+        }
+        if (identityRestored) {
+            // Any contact that was already on this device also still knows the
+            // superseded key and must receive the signed move on its next
+            // handshake, even when the contacts section was not selected.
+            contacts.markAllAwaitingMyRotation()
+        }
+        var settingsRestored = false
+        if (selection.settings) {
+            importSettings(bundle.settings!!)
+            settingsRestored = true
+        }
+        val appSettingsRestored = if (selection.appSettings) {
+            importAppSettings(bundle.appSettings!!)
+        } else {
+            0
+        }
+        refresh()
+        RestoreSummary(
+            identityRestored = identityRestored,
+            contactsRestored = contactsRestored,
+            contactsUnpaired = selection.contacts && !identityRestored,
+            settingsRestored = settingsRestored,
+            appSettingsRestored = appSettingsRestored,
+        )
+    }
+
+    /**
      * Writes a restored identity over the current one. The caller must restart
      * the process so the engine binds the new key before using it.
      */
-    fun restoreIdentity(code: String, password: String): Result<Unit> = runCatching {
-        val backup = IdentityBackup.decode(code, password).getOrThrow()
-        Identity.persist(appContext, backup.identity)
-        log("identity: restored from backup")
+    fun restoreIdentity(code: String, password: String): Result<Unit> = restoreBackup(
+        code,
+        password,
+        IdentityBackup.Selection(
+            identity = true,
+            contacts = false,
+            settings = false,
+            appSettings = false,
+        ),
+    ).map { }
+
+    private fun exportSettings(): JSONObject {
+        val mithaq = JSONObject()
+            .put(KEY_DISCOVERABLE, discoverable)
+            .put(KEY_MITHAQ_DROP, mithaqDrop)
+            .put(KEY_PHOTO_SYNC, photoSync.name)
+            .put(KEY_USE_BLUETOOTH, options.bluetooth)
+            .put(KEY_AUTO_BLUETOOTH, options.autoBluetooth)
+            .put(KEY_BLUETOOTH_HIGH_POWER, options.bluetoothHighPower)
+            .put(KEY_USE_WIFI, options.wifi)
+            .put(KEY_AUTO_WIFI, options.autoWifi)
+            .put(KEY_USE_WIFI_DIRECT, options.wifiDirect)
+            .put(KEY_USE_RENDEZVOUS, options.rendezvous)
+            .put(KEY_USE_IROH, options.iroh)
+            .put(KEY_USE_RELAY, options.relay)
+            .put(KEY_USE_SIGNALING, options.signaling)
+            .put(KEY_USE_WIFI_AWARE, options.wifiAware)
+            .put(KEY_USE_TCP_FALLBACK, options.tcpFallback)
+            .put(KEY_USE_STUN, options.stun)
+        return JSONObject()
+            .put("mithaq", mithaq)
+            .put("relays", relayStore.exportState())
+            .put("servers", servers.exportState())
+            .put("stun", stunStore.exportState())
     }
+
+    private fun importSettings(settings: JSONObject) {
+        settings.optJSONObject("relays")?.let { relayStore.importState(it) }
+        settings.optJSONObject("servers")?.let { servers.importState(it) }
+        settings.optJSONObject("stun")?.let { stunStore.importState(it) }
+        val values = settings.optJSONObject("mithaq")
+        if (values != null) {
+            val next = ConnectionOptions(
+                bluetooth = values.optBoolean(KEY_USE_BLUETOOTH, options.bluetooth),
+                autoBluetooth = values.optBoolean(KEY_AUTO_BLUETOOTH, options.autoBluetooth),
+                bluetoothHighPower = values.optBoolean(
+                    KEY_BLUETOOTH_HIGH_POWER,
+                    options.bluetoothHighPower,
+                ),
+                wifi = values.optBoolean(KEY_USE_WIFI, options.wifi),
+                autoWifi = values.optBoolean(KEY_AUTO_WIFI, options.autoWifi),
+                wifiDirect = values.optBoolean(KEY_USE_WIFI_DIRECT, options.wifiDirect),
+                rendezvous = values.optBoolean(KEY_USE_RENDEZVOUS, options.rendezvous),
+                iroh = values.optBoolean(KEY_USE_IROH, options.iroh),
+                relay = values.optBoolean(KEY_USE_RELAY, options.relay),
+                signaling = values.optBoolean(KEY_USE_SIGNALING, options.signaling),
+                wifiAware = values.optBoolean(KEY_USE_WIFI_AWARE, options.wifiAware),
+                tcpFallback = values.optBoolean(KEY_USE_TCP_FALLBACK, options.tcpFallback),
+                stun = values.optBoolean(KEY_USE_STUN, options.stun),
+            )
+            if (next != options) setConnectionOptions(next)
+            val visible = values.optBoolean(KEY_DISCOVERABLE, discoverable)
+            if (visible != discoverable) setDiscoverable(visible)
+            if (values.has(KEY_PHOTO_SYNC)) {
+                val mode = runCatching {
+                    PhotoSyncMode.valueOf(values.optString(KEY_PHOTO_SYNC, PhotoSyncMode.OFF.name))
+                }.getOrDefault(PhotoSyncMode.OFF)
+                if (mode != photoSync) setPhotoSync(mode)
+            }
+            val drop = values.optBoolean(KEY_MITHAQ_DROP, mithaqDrop)
+            if (drop != mithaqDrop) setMithaqDrop(drop)
+        }
+        ensureRelaySelection()
+        syncRelays()
+        refresh()
+        log("settings: restored from backup")
+    }
+
+    /**
+     * Opaque, namespaced settings supplied by dependent apps. Mithaq stores
+     * and returns this JSON without interpreting it; app payloads and secrets
+     * must never be placed here.
+     */
+    private fun exportAppSettings(): JSONObject = JSONObject()
+
+    private fun importAppSettings(settings: JSONObject): Int = settings.length()
 
     fun inviteCode(): String {
         val endpoints = buildList {
@@ -1190,6 +1572,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             // without any rendezvous server, as long as Iroh is on.
             irohTicket = if (options.iroh) localIrohTicket() else null,
             deviceKind = localDeviceKind.id,
+            signingKey = identity.signingPublicKey,
         )
     }
 
@@ -1214,6 +1597,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val key = runCatching { Base64.decode(peer.publicKeyBase64, Base64.NO_WRAP) }.getOrNull()
             ?: return "INVALID"
         if (key.size != 32 || ContactId.fromPublicKey(key) != contactId) return "INVALID"
+        val signingKey = runCatching { Base64.decode(peer.signingKeyBase64, Base64.NO_WRAP) }
+            .getOrNull()
+            ?.takeIf { it.size == 32 }
         val result = contacts.add(
             contactId,
             peer.displayName,
@@ -1222,6 +1608,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             approved = false,
             pendingOutgoing = true,
             deviceKind = peer.deviceKind,
+            signingKey = signingKey,
         )
         return when (result) {
             is AddContactResult.Added -> {
@@ -1284,6 +1671,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 .put("v", 1)
                 .put("cid", identity.contactId)
                 .put("pk", Base64.encodeToString(identity.publicKey, Base64.NO_WRAP))
+                .put("sign", Base64.encodeToString(identity.signingPublicKey, Base64.NO_WRAP))
                 .put("name", displayName())
                 .put("kind", localDeviceKind.id)
                 .toString()
@@ -1386,6 +1774,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             approved = false,
             pendingOutgoing = true,
             deviceKind = ticket.deviceKind,
+            signingKey = ticket.signingKey,
         )
         val contact = when (result) {
             is AddContactResult.Added -> result.contact
@@ -1429,6 +1818,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 publicKey = identity.publicKey,
                 displayName = displayName(),
                 deviceKind = localDeviceKind.id,
+                signingKey = identity.signingPublicKey,
             ),
         )
         log(
@@ -1459,6 +1849,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 publicKey = identity.publicKey,
                 displayName = displayName(),
                 deviceKind = localDeviceKind.id,
+                signingKey = identity.signingPublicKey,
             ),
         )
         return HotspotShare(credentials.ssid, credentials.password, code)
@@ -1489,6 +1880,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             approved = false,
             pendingOutgoing = true,
             deviceKind = invite.deviceKind,
+            signingKey = invite.signingKey,
         )
         val contact = when (result) {
             is AddContactResult.Added -> result.contact
@@ -2016,6 +2408,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * The "auto" flags make a best-effort radio request; when Android refuses,
      * the user is expected to flip it from Quick Settings.
      */
+    @Suppress("DEPRECATION")
     fun setConnectionOptions(next: ConnectionOptions) {
         val previous = options
         options = next
@@ -2047,7 +2440,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         if (next.autoBluetooth && next.bluetooth && !ble.enabled()) {
             runCatching {
-                @Suppress("DEPRECATION")
                 val adapter = (appContext.getSystemService(Context.BLUETOOTH_SERVICE)
                     as android.bluetooth.BluetoothManager).adapter
                 adapter.enable()
@@ -2055,7 +2447,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         if (next.autoWifi && next.wifi && !wifiDirect.enabled()) {
             runCatching {
-                @Suppress("DEPRECATION")
                 val wifi = appContext.getSystemService(Context.WIFI_SERVICE)
                     as android.net.wifi.WifiManager
                 wifi.isWifiEnabled = true
@@ -2127,7 +2518,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /** One foreground tick of the nearby list: announce, expire, repaint. */
     fun nearbyTick() {
-        if (!started) return
+        if (!started || identityLocked) return
         connections.restartBluetooth()
         contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         discovery.prune(NEARBY_TTL_MS)
@@ -2141,7 +2532,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * so it can run more often than the nearby list without broadcasting.
      */
     fun mithaqDropTick() {
-        if (!started) return
+        if (!started || identityLocked) return
         scanDrop()
     }
 
@@ -2242,6 +2633,21 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
         }
         return fallback
+    }
+
+    /** Dismisses the informational notice after a valid signed identity move. */
+    fun dismissRotationNotice(contactId: String) {
+        contacts.dismissRotationNotice(contactId)
+        refresh()
+    }
+
+    /**
+     * The user says a signed move was not really their contact. The moved
+     * contact is removed so they would have to pair again from scratch.
+     */
+    fun rejectRotation(contactId: String) {
+        removeContact(contactId)
+        log("identity: user rejected rotation for $contactId; contact removed")
     }
 
     fun removeContact(contactId: String) {
@@ -2861,8 +3267,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (streams.values.count { it.contactId == contactId } >= MAX_STREAMS_PER_CONTACT) {
             throw IOException("too many open streams")
         }
-        // Waits through a transport change instead of exposing it to the app.
-        val connection = connections.ensureConnection(contactId)
+        // An explicit send must not be refused by reachability pacing left
+        // over from an earlier failed dial on another network.
+        val connection = connections.ensureConnection(contactId, force = true)
         val globalId = nextStreamId.getAndIncrement()
         val token = newStreamToken()
         val remoteId = connection.openRemoteStream(appId, streamName, token)
@@ -3498,6 +3905,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
+    override fun onIdentitySuperseded() {
+        if (identityLocked) return
+        identityLocked = true
+        prefs.edit().putBoolean(KEY_IDENTITY_LOCKED, true).apply()
+        runCatching { connections.stop() }
+        log("identity: locked — this identity was moved to another device")
+    }
+
     override fun onLog(message: String) {
         log(message)
     }
@@ -3552,14 +3967,19 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 blocked = contact.blocked,
                 addedAtEpochMs = contact.addedAtEpochMs,
                 lastConnectedAtEpochMs = contact.lastConnectedAtEpochMs,
-                nearby = contact.contactId in discoveredIds ||
-                    contact.contactId in nearbyBluetoothIds,
+                nearby = !contact.unpaired && (
+                    contact.contactId in discoveredIds ||
+                        contact.contactId in nearbyBluetoothIds
+                    ),
                 approved = contact.approved,
                 pendingIncoming = contact.pendingIncoming,
                 pendingOutgoing = contact.pendingOutgoing,
                 requestQueued = contact.requestQueued,
                 rejected = contact.rejected,
                 removedByPeer = contact.removedByPeer,
+                unpaired = contact.unpaired,
+                rotationNotice = contact.rotationNotice,
+                rotationConflict = contact.rotationConflict,
                 requestedAtEpochMs = contact.requestedAtEpochMs,
                 paths = pathsFor(contact.contactId),
                 phoneContactId = person?.phoneContactId ?: 0L,
@@ -3605,6 +4025,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     requestQueued = devices.any { it.requestQueued },
                     rejected = devices.all { it.rejected },
                     removedByPeer = devices.all { it.removedByPeer },
+                    unpaired = devices.all { it.unpaired },
                     nearby = devices.any { it.nearby },
                     addedAtEpochMs = devices
                         .map { it.addedAtEpochMs }
@@ -3687,6 +4108,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         mithaqDrop = mithaqDrop,
         dropCandidate = dropCandidate,
         pendingGrouping = pendingGrouping,
+        identityLocked = identityLocked,
     )
 
     companion object {
@@ -3729,6 +4151,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // ticket only needs a fresh list every so often.
         private const val TCP_ENDPOINTS_TTL_MS = 10_000L
         private const val KEY_DISCOVERABLE = "discoverable"
+        private const val KEY_IDENTITY_LOCKED = "identityLocked"
         private const val KEY_MITHAQ_DROP = "mithaqDrop"
         private const val KEY_PHOTO_SYNC = "photo_sync"
         private const val KEY_USE_BLUETOOTH = "useBluetooth"

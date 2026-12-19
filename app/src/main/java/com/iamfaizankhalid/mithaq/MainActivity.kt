@@ -753,15 +753,17 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                     }
                 },
                 actions = {
-                    IconButton(onClick = {
-                        qrBaseline = state.sessions.toSet()
-                        showQr = true
-                    }) {
-                        Icon(
-                            painterResource(R.drawable.ic_qr_code),
-                            contentDescription = "Share",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    if (!state.identityLocked) {
+                        IconButton(onClick = {
+                            qrBaseline = state.sessions.toSet()
+                            showQr = true
+                        }) {
+                            Icon(
+                                painterResource(R.drawable.ic_qr_code),
+                                contentDescription = "Share",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -805,7 +807,7 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             }
         },
         floatingActionButton = {
-            if (tab == Tab.CONTACTS) {
+            if (tab == Tab.CONTACTS && !state.identityLocked) {
                 FloatingActionButton(
                     onClick = { showAdd = true },
                     containerColor = MaterialTheme.colorScheme.primary,
@@ -816,7 +818,11 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             }
         },
     ) { padding ->
-        if (tab == Tab.CONTACTS) {
+        if (state.identityLocked) {
+            Box(Modifier.fillMaxSize().padding(padding)) {
+                IdentityLockedScreen(onRestore = { showRestore = true })
+            }
+        } else if (tab == Tab.CONTACTS) {
             ContactsScreen(
                 state = state,
                 modifier = Modifier.fillMaxSize().padding(padding),
