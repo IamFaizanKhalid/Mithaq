@@ -2258,19 +2258,11 @@ class ConnectionManager(
         candidate: PeerTransport,
         current: PeerTransport,
         contactId: String? = null,
-    ): Boolean {
-        val ranked = when {
-            candidate.internet != current.internet -> !candidate.internet
-            candidate.internet -> candidate.rank < current.rank
-            else -> candidate.rank > current.rank
-        }
-        if (ranked) return true
-        if (contactId == null || !hasActiveStreams(contactId)) return false
-        // ...and the reverse: a fresh Bluetooth link must not pull a live
-        // stream off a routed path it is already using.
-        if (candidate == PeerTransport.BLUETOOTH && current.internet) return false
-        return current == PeerTransport.BLUETOOTH && candidate.internet
-    }
+    ): Boolean = shouldPreferTransport(
+        candidate = candidate,
+        current = current,
+        streamsActive = contactId != null && hasActiveStreams(contactId),
+    )
 
     private suspend fun upgradePath(initial: PeerConnection) = coroutineScope {
         val contactId = initial.contactId
@@ -3154,5 +3146,30 @@ class ConnectionManager(
         private const val NAN_DIAL_WAIT_MS = 12_000L
         private const val AWARE_BACKOFF_MIN_MS = 60_000L
         private const val AWARE_BACKOFF_MAX_MS = 10 * 60_000L
+    }
+}
+
+/**
+ * Chooses between two live paths for the same contact.
+ *
+ * Bluetooth Low Energy is a fine path for messages, but it cannot carry a live
+ * call or a large transfer. While an application stream is open, a routed path
+ * must not be pulled onto Bluetooth by the local-beats-internet rule, and a
+ * routed path supersedes an active Bluetooth stream. With no stream open, the
+ * cheaper local link (Wi-Fi Direct/Wi-Fi Aware or Bluetooth) stays preferred.
+ */
+internal fun shouldPreferTransport(
+    candidate: PeerTransport,
+    current: PeerTransport,
+    streamsActive: Boolean,
+): Boolean {
+    if (streamsActive) {
+        if (current == PeerTransport.BLUETOOTH && candidate.internet) return true
+        if (candidate == PeerTransport.BLUETOOTH && current.internet) return false
+    }
+    return when {
+        candidate.internet != current.internet -> !candidate.internet
+        candidate.internet -> candidate.rank < current.rank
+        else -> candidate.rank > current.rank
     }
 }

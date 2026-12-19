@@ -305,6 +305,12 @@ no root/device split.
   progress is not cut off. If the contact is not on a shared LAN yet, the
   Bluetooth session stays usable and the probe is retried with backoff up to
   60 s.
+- While an application stream is live, proximity never outranks a routed path:
+  a Bluetooth link dialled as a backup during an active stream stays a standby
+  and cannot supersede the active internet path, while an internet link
+  supersedes an active Bluetooth stream so calls move off Bluetooth as soon as
+  a routed path is available. The local-beats-internet rule still applies when
+  no stream is open.
 - A faster transport always wins over a slower one. Between two links of the
   same kind, the lexicographically smaller ContactID keeps its outbound
   connection. This prevents two simultaneous dials from leaving two sessions.
