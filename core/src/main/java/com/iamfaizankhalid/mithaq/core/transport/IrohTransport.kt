@@ -66,6 +66,8 @@ class IrohTransport(
     @Volatile private var lastLoggedTicket: String? = null
     @Volatile private var relayEnabled = false
     @Volatile private var relayUrls: List<String> = emptyList()
+    @Volatile private var relayFallbackActive = false
+    private var relayFallbackJob: Job? = null
     @Volatile private var discoveryEnabled = false
     @Volatile private var incomingCallback: ((IrohChannel) -> Unit)? = null
     @Volatile private var externalAddrs: Set<String> = emptySet()
@@ -104,7 +106,7 @@ class IrohTransport(
      * endpoint bound to the same identity key and UDP port clears stale
      * sockets, relay paths and address observations left on the old network.
      */
-    suspend fun rebind(reason: String): Boolean {
+    suspend fun rebind(reason: String, fallbackNow: Boolean = false): Boolean {
         if (!running) return false
         return lifecycle.withLock {
             // Once the old endpoint is torn down the rebind has to finish,
@@ -117,14 +119,19 @@ class IrohTransport(
                 val old: computer.iroh.Endpoint?
                 val oldStop: CompletableDeferred<Unit>?
                 val oldAccept: Job?
+                val oldFallback: Job?
                 synchronized(stateLock) {
                     old = endpoint
                     oldStop = endpointStop
                     oldAccept = acceptJob
+                    oldFallback = relayFallbackJob
                     endpoint = null
                     endpointStop = null
                     acceptJob = null
+                    relayFallbackJob = null
+                    relayFallbackActive = false
                 }
+                oldFallback?.cancel()
                 oldAccept?.cancel()
                 oldStop?.complete(Unit)
                 if (oldAccept != null) withTimeoutOrNull(1_000) { oldAccept.join() }
@@ -134,7 +141,7 @@ class IrohTransport(
                     pending.complete(false)
                     return@withContext false
                 }
-                bindLocked(reason, pending)
+                bindLocked(reason, pending, fallbackNow)
             }
         }
     }
@@ -145,6 +152,7 @@ class IrohTransport(
     private suspend fun bindLocked(
         reason: String,
         pending: CompletableDeferred<Boolean> = newReady(),
+        fallbackNow: Boolean = false,
     ): Boolean {
         if (!running) {
             pending.complete(false)
@@ -153,6 +161,12 @@ class IrohTransport(
         return try {
             computer.iroh.IrohAndroid.installAndroidContext(context)
             val key = loadOrCreateKey()
+            val selectedRelays = if (relayEnabled) relayUrls else emptyList()
+            val bootstrapRelays = when {
+                selectedRelays.isEmpty() -> emptyList()
+                fallbackNow -> selectedRelays
+                else -> RelayPolicy.bootstrap(selectedRelays)
+            }
             val options = EndpointOptions(
                 // Minimal keeps the crypto provider and disables n0
                 // DNS/pkarr discovery, which is the default: Mithaq
@@ -167,10 +181,12 @@ class IrohTransport(
                 },
                 secretKey = key,
                 alpns = listOf(ALPN),
-                relayMode = if (relayEnabled && relayUrls.isNotEmpty()) {
+                relayMode = if (bootstrapRelays.isNotEmpty()) {
                     // The selected set is explicit, so a relay the user
-                    // unchecked is never probed or used.
-                    RelayMode.customFromUrls(relayUrls)
+                    // unchecked is never probed or used. When aps1 is selected
+                    // it is the only relay at bind time; the other selected
+                    // relays are added only if aps1 does not become reachable.
+                    RelayMode.customFromUrls(bootstrapRelays)
                 } else {
                     RelayMode.disabled()
                 },
@@ -209,6 +225,9 @@ class IrohTransport(
                 } else {
                     endpoint = bound
                     endpointStop = stop
+                    relayFallbackActive = fallbackNow && RelayPolicy.preferred(selectedRelays) != null
+                    relayFallbackJob?.cancel()
+                    relayFallbackJob = null
                     val callback = incomingCallback
                     acceptJob?.cancel()
                     acceptJob = if (callback != null) {
@@ -227,6 +246,21 @@ class IrohTransport(
             pending.complete(true)
             log("iroh: endpoint ${bound.id()}" + if (reason == "start") "" else " ($reason)")
             log("iroh: bound sockets ${bound.boundSockets()}")
+            if (bootstrapRelays.isNotEmpty()) {
+                val preferred = RelayPolicy.preferred(selectedRelays)
+                if (preferred != null) {
+                    if (fallbackNow) {
+                        log("iroh: using fallback relays ($preferred unreachable)")
+                    } else {
+                        val fallbacks = RelayPolicy.fallbacks(selectedRelays)
+                        log(
+                            "iroh: preferred relay $preferred" +
+                                if (fallbacks.isNotEmpty()) " (fallbacks staged)" else "",
+                        )
+                        schedulePreferredFallback(bound, stop)
+                    }
+                }
+            }
             boundUdpPort(bound)?.let { port -> onBound?.invoke(port) }
             true
         } catch (cancelled: CancellationException) {
@@ -236,6 +270,53 @@ class IrohTransport(
             pending.complete(false)
             log("iroh: bind failed: ${error.message}")
             false
+        }
+    }
+
+    /**
+     * Keeps aps1 as Iroh's only home relay unless it fails to connect within
+     * a short grace period. This is a one-shot check per bind, not a periodic
+     * poll: network changes rebind and try aps1 first again.
+     */
+    private fun schedulePreferredFallback(
+        bound: computer.iroh.Endpoint,
+        stop: CompletableDeferred<Unit>,
+    ) {
+        val job = scope.launch(Dispatchers.IO) {
+            delay(PREFERRED_RELAY_FALLBACK_MS)
+            if (stop.isCompleted || endpoint !== bound) return@launch
+            val home = runCatching { bound.addr().relayUrl() }.getOrNull()
+            if (home != null) {
+                if (RelayPolicy.isPreferred(home)) {
+                    log("iroh: preferred relay reachable ($home)")
+                } else {
+                    synchronized(stateLock) {
+                        if (endpoint === bound) relayFallbackActive = true
+                    }
+                }
+                return@launch
+            }
+            if (!relayEnabled) return@launch
+            val fallbacks = RelayPolicy.fallbacks(relayUrls)
+            synchronized(stateLock) {
+                if (endpoint !== bound || stop.isCompleted) return@launch
+                relayFallbackActive = true
+            }
+            if (fallbacks.isEmpty()) return@launch
+            log("iroh: preferred relay unreachable, trying fallback relays: ${fallbacks.joinToString()}")
+            if (running) {
+                scope.launch(Dispatchers.IO) {
+                    rebind("preferred relay unreachable", fallbackNow = true)
+                }
+            }
+        }
+        synchronized(stateLock) {
+            if (endpoint === bound) {
+                relayFallbackJob?.cancel()
+                relayFallbackJob = job
+            } else {
+                job.cancel()
+            }
         }
     }
 
@@ -378,7 +459,10 @@ class IrohTransport(
         val target = if (relayEnabled) urls.distinct() else emptyList()
         val previous = relayUrls
         val discoveryChanged = discovery != discoveryEnabled
-        val modeChanged = target.isEmpty() != previous.isEmpty() || discoveryChanged
+        val preferredChanged =
+            RelayPolicy.preferred(previous) != RelayPolicy.preferred(target)
+        val modeChanged = target.isEmpty() != previous.isEmpty() ||
+            discoveryChanged || preferredChanged
         this.relayEnabled = relayEnabled
         relayUrls = target
         discoveryEnabled = discovery
@@ -396,6 +480,7 @@ class IrohTransport(
                     rebind(
                         when {
                             discoveryChanged -> "address discovery changed"
+                            preferredChanged -> "preferred relay changed"
                             else -> "relay mode changed"
                         },
                     )
@@ -411,6 +496,11 @@ class IrohTransport(
         val toRemove = removed
         scope.launch(Dispatchers.IO) {
             toAdd.forEach { url ->
+                // While aps1 is staged, wait for its one-shot fallback check
+                // before adding any alternative relays.
+                if (!relayFallbackActive && RelayPolicy.preferred(target) != null) {
+                    return@forEach
+                }
                 runCatching { bound.insertRelay(RelayConfig(url = url)) }
                     .onFailure { log("iroh: relay add failed for $url: ${it.message}") }
             }
@@ -503,15 +593,20 @@ class IrohTransport(
         val old: computer.iroh.Endpoint?
         val oldStop: CompletableDeferred<Unit>?
         val oldAccept: Job?
+        val oldFallback: Job?
         synchronized(stateLock) {
             running = false
             old = endpoint
             oldStop = endpointStop
             oldAccept = acceptJob
+            oldFallback = relayFallbackJob
             endpoint = null
             endpointStop = null
             acceptJob = null
+            relayFallbackJob = null
+            relayFallbackActive = false
         }
+        oldFallback?.cancel()
         oldAccept?.cancel()
         oldStop?.complete(Unit)
         externalAddrs = emptySet()
@@ -605,6 +700,9 @@ class IrohTransport(
          * endpoint after a restart or a network switch.
          */
         const val IROH_BIND_PORT = 47822
+
+        /** Grace period for aps1 before other selected relays are added. */
+        const val PREFERRED_RELAY_FALLBACK_MS = 5_000L
     }
 }
 

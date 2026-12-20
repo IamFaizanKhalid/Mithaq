@@ -3,9 +3,10 @@ package com.iamfaizankhalid.mithaq.core.transport
 /**
  * Ordering and default selection for Iroh relays.
  *
- * Built-in n0 relays are ranked nearest to Pakistan first: Singapore, Europe,
- * then the US. Iroh probes whatever set it is given and homes on the closest
- * one, so this order only decides which servers start selected.
+ * Built-in n0 relays are ranked nearest to Pakistan first: Singapore (aps1),
+ * Europe, then the US. Iroh picks the lowest-latency relay in the set it is
+ * given, so aps1 is staged by itself first and the other selected relays are
+ * only added if aps1 does not become the home relay.
  */
 internal object RelayPolicy {
 
@@ -24,6 +25,29 @@ internal object RelayPolicy {
     }
 
     fun ordered(urls: List<String>): List<String> = urls.sortedBy(::rank)
+
+    /** Whether this URL is the preferred Singapore (aps1) relay. */
+    fun isPreferred(url: String): Boolean = "aps1" in url.lowercase()
+
+    /** The preferred relay in [urls], or null when it is not selected. */
+    fun preferred(urls: List<String>): String? = ordered(urls).firstOrNull(::isPreferred)
+
+    /**
+     * Relays configured at bind time. When aps1 is selected it is the only
+     * relay offered to Iroh, so Iroh cannot home on a lower-latency fallback
+     * while aps1 is reachable.
+     */
+    fun bootstrap(urls: List<String>): List<String> {
+        val preferred = preferred(urls) ?: return urls.distinct()
+        return listOf(preferred)
+    }
+
+    /** Other selected relays, added only when the preferred relay is unreachable. */
+    fun fallbacks(urls: List<String>): List<String> {
+        val preferred = preferred(urls) ?: return emptyList()
+        val preferredKey = key(preferred)
+        return urls.filterNot { key(it) == preferredKey }.distinct()
+    }
 
     /** The first [count] servers in nearest-first order, as selection keys. */
     fun defaultKeys(urls: List<String>, count: Int = 2): Set<String> =

@@ -191,7 +191,11 @@ no root/device split.
   the n0 preset with default relays disabled (`presetN0DisableRelay`) while
   `relayMode` still applies only the explicitly selected relays.
 - Relay is on by default as a fallback. Only the selected relay servers are
-  inserted; unchecked servers are never probed or used. Turning Relay off
+  used; unchecked servers are never probed or used. When the aps1 relay is
+  selected it is staged as Iroh's only relay at bind, so a reachable aps1 is
+  preferred over lower-latency alternatives. If aps1 has not become the home
+  relay after a 5 s grace period, Mithaq rebinds with the other selected
+  relays; network changes retry aps1 first. Turning Relay off
   leaves Iroh on direct paths only unless Relay signaling is on: then the
   selected relays only introduce the two devices so they can try a direct
   path, and relayed traffic is rejected. Relay signaling is on by default and
