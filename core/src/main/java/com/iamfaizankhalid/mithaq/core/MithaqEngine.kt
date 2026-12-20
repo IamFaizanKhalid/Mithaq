@@ -1043,7 +1043,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     private fun syncRelays(enabled: Boolean = options.relay || options.signaling) {
-        iroh.syncConfig(enabled, enabledRelayUrls(), options.irohDiscovery)
+        iroh.syncConfig(
+            relayEnabled = enabled,
+            urls = enabledRelayUrls(),
+            discovery = options.irohDiscovery,
+            relayTrafficEnabled = options.relay,
+        )
     }
 
     /** An enabled relay always has at least one server to use. */

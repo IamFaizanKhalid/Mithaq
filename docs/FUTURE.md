@@ -211,7 +211,9 @@ issuedAt, expiresAt, signature
 - Two devices on different networks; move one from Wi-Fi to mobile data and
   connect.
 - Restart one device and connect from the saved contact.
-- Disable relay and verify a direct-only connection.
+- Disable relay and verify a direct-only connection; DHT refresh and direct
+  Iroh dials must still be attempted, and disabling Relay signaling too must
+  remove all relay targets from dials.
 - Test a symmetric-NAT pair and verify relay fallback.
 - Confirm the pairwise token does not expose the contact graph.
 

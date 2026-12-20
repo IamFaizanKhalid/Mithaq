@@ -195,10 +195,15 @@ no root/device split.
   selected it is staged as Iroh's only relay at bind, so a reachable aps1 is
   preferred over lower-latency alternatives. If aps1 has not become the home
   relay after a 5 s grace period, Mithaq rebinds with the other selected
-  relays; network changes retry aps1 first. Turning Relay off
-  leaves Iroh on direct paths only unless Relay signaling is on: then the
-  selected relays only introduce the two devices so they can try a direct
-  path, and relayed traffic is rejected. Relay signaling is on by default and
+  relays; network changes retry aps1 first. Turning Relay off leaves Iroh on
+  direct paths only, but saved tickets and Fresh addresses (DHT) still try
+  direct Iroh candidates. When Relay signaling is on, the selected relays only
+  introduce the two devices so they can try a direct path; a relay-selected
+  connection is kept open only while hole punching runs, and the Mithaq stream
+  is not opened or read until a direct IP path is selected. A live path that
+  later falls back to a relay is closed when Relay traffic is off. When Relay
+  signaling is also off, the endpoint binds with relays disabled and dial
+  targets carry direct addresses only. Relay signaling is on by default and
   is separate from Iroh address discovery: it does not publish or look up
   addresses through Iroh's public service. Built-in
   n0 relays are ordered nearest to Pakistan first (Singapore, Europe, US East,
@@ -235,10 +240,11 @@ no root/device split.
 - **Fresh addresses (DHT)** is on by default under Settings > Internet >
   Iroh > Discovery (`useEndpointRefresh`, included in settings export/import).
   Turning it off shows a warning and then stops publishing and lookups. It
-  requires Iroh and lets a cold contact replace a stale ticket without waiting
-  for an inbound session. No Mithaq server is involved and Iroh's n0 DNS/pkarr
-  discovery stays off unless **Iroh address discovery** is separately enabled
-  under Discovery.
+  requires Iroh (not Relay), so it still publishes and looks up signed direct
+  candidates while Relay is off, and lets a cold contact replace a stale
+  ticket without waiting for an inbound session. No Mithaq server is involved
+  and Iroh's n0 DNS/pkarr discovery stays off unless **Iroh address
+  discovery** is separately enabled under Discovery.
 - Transport is the public BitTorrent Mainline DHT (BEP 5 + BEP 44 mutable
   items) using public bootstrap routers
   (`router.bittorrent.com`, `router.utorrent.com`, `dht.transmissionbt.com`,

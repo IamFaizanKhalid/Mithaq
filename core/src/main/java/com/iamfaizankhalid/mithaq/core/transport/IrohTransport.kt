@@ -11,8 +11,11 @@ import computer.iroh.EndpointAddr
 import computer.iroh.EndpointId
 import computer.iroh.EndpointOptions
 import computer.iroh.Incoming
+import computer.iroh.PathChangeCallback
+import computer.iroh.PathSnapshot
 import computer.iroh.RelayConfig
 import computer.iroh.RelayMode
+import computer.iroh.WatchHandle
 import computer.iroh.presetMinimal
 import computer.iroh.presetN0DisableRelay
 import kotlinx.coroutines.CancellationException
@@ -65,6 +68,7 @@ class IrohTransport(
     @Volatile private var running = false
     @Volatile private var lastLoggedTicket: String? = null
     @Volatile private var relayEnabled = false
+    @Volatile private var relayTrafficEnabled = true
     @Volatile private var relayUrls: List<String> = emptyList()
     @Volatile private var relayFallbackActive = false
     private var relayFallbackJob: Job? = null
@@ -455,7 +459,12 @@ class IrohTransport(
      * discovery is enabled. Both are bind-time settings, so a change recreates
      * the endpoint without dropping other settings.
      */
-    fun syncConfig(relayEnabled: Boolean, urls: List<String>, discovery: Boolean) {
+    fun syncConfig(
+        relayEnabled: Boolean,
+        urls: List<String>,
+        discovery: Boolean,
+        relayTrafficEnabled: Boolean = relayEnabled,
+    ) {
         val target = if (relayEnabled) urls.distinct() else emptyList()
         val previous = relayUrls
         val discoveryChanged = discovery != discoveryEnabled
@@ -464,6 +473,7 @@ class IrohTransport(
         val modeChanged = target.isEmpty() != previous.isEmpty() ||
             discoveryChanged || preferredChanged
         this.relayEnabled = relayEnabled
+        this.relayTrafficEnabled = relayTrafficEnabled
         relayUrls = target
         discoveryEnabled = discovery
         if (discoveryChanged) {
@@ -515,19 +525,30 @@ class IrohTransport(
      * Dials a ticket. [relayOnly] drops the direct addresses so the connection
      * is established through the relay first, which is how a warm relay
      * backup exists while a direct path is already carrying the session.
+     * [directOnly] removes the relay address completely. [requireDirect] keeps
+     * a relay-introduced connection alive until hole punching selects a direct
+     * path, and never opens the Mithaq stream over the relay.
      */
     suspend fun dial(
         ticket: String,
         timeoutMs: Long,
         relayOnly: Boolean = false,
         relayOverride: String? = null,
+        directOnly: Boolean = false,
+        requireDirect: Boolean = false,
     ): IrohChannel = withTimeout(timeoutMs) {
+        val startedAt = System.currentTimeMillis()
         val address = parseAddress(ticket)
         val target = when {
             relayOnly -> {
                 val relay = relayOverride ?: address.relayUrl()
                     ?: throw IOException("contact has no relay address")
                 EndpointAddr(address.id(), relay, emptyList())
+            }
+            directOnly -> {
+                val addrs = address.directAddresses()
+                if (addrs.isEmpty()) throw IOException("contact has no direct address")
+                EndpointAddr(address.id(), null, addrs)
             }
             relayOverride != null -> {
                 EndpointAddr(address.id(), relayOverride, address.directAddresses())
@@ -547,18 +568,37 @@ class IrohTransport(
                 }
                 continue
             }
-            log("iroh: dial relay=${target.relayUrl() ?: "none"} addrs=${target.directAddresses()}")
+            log(
+                "iroh: dial relay=${target.relayUrl() ?: "none"} " +
+                    "addrs=${target.directAddresses()}" +
+                    if (requireDirect) " (direct required)" else "",
+            )
             val conn = try {
                 connectWithRetire(bound, stop, target)
             } catch (_: EndpointRetiredException) {
                 // Network changed mid-dial; retry on the rebound endpoint.
                 continue
             }
-            val bi = conn.openBi()
-            val channel = IrohChannel(conn, bi, scope, log)
-            channel.logPaths()
-            channel.watchPaths()
-            return@withTimeout channel
+            try {
+                if (requireDirect) {
+                    val remaining = (timeoutMs - (System.currentTimeMillis() - startedAt))
+                        .coerceAtLeast(0L)
+                    if (!awaitDirectPath(conn, remaining, { false }, log)) {
+                        throw IOException("no direct path opened")
+                    }
+                }
+                val bi = conn.openBi()
+                val channel = IrohChannel(conn, bi, scope, log) { relayTrafficEnabled }
+                channel.logPaths()
+                channel.watchPaths()
+                if (!channel.enforceRelayPolicy()) {
+                    throw IOException("relayed path disabled")
+                }
+                return@withTimeout channel
+            } catch (error: Throwable) {
+                runCatching { conn.close(0L, "direct path unavailable".toByteArray()) }
+                throw error
+            }
         }
         @Suppress("UNREACHABLE_CODE")
         error("unreachable")
@@ -643,7 +683,7 @@ class IrohTransport(
                     if (!accepting.alpn().contentEquals(ALPN)) return@runCatching
                     val conn = accepting.connect()
                     val bi = conn.acceptBi()
-                    val channel = IrohChannel(conn, bi, scope, log)
+                    val channel = IrohChannel(conn, bi, scope, log) { relayTrafficEnabled }
                     channel.watchPaths()
                     onIncoming(channel)
                 }.onFailure {
@@ -711,6 +751,35 @@ data class ConnectionPathInfo(val kind: String, val address: String)
 
 private class EndpointRetiredException : IOException("iroh endpoint is being rebound")
 
+private fun Connection.directSelected(): Boolean = runCatching {
+    paths().any { it.isSelected && it.isIp }
+}.getOrDefault(false)
+
+/**
+ * Waits for iroh's hole punching to move a relay-introduced connection onto a
+ * direct IP path. Returns false when the connection closes or time runs out.
+ */
+private suspend fun awaitDirectPath(
+    connection: Connection,
+    timeoutMs: Long,
+    isClosed: () -> Boolean,
+    log: (String) -> Unit,
+): Boolean {
+    if (connection.directSelected()) return true
+    log("iroh: waiting for a direct path after relay introduction")
+    val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
+    while (true) {
+        if (isClosed()) return false
+        if (runCatching { connection.closeReason() }.getOrNull() != null) return false
+        if (connection.directSelected()) {
+            log("iroh: direct path selected")
+            return true
+        }
+        if (System.currentTimeMillis() >= deadline) return false
+        delay(100)
+    }
+}
+
 /**
  * Adapts one iroh QUIC bi-directional stream to the blocking byte channel the
  * rest of Mithaq already speaks.
@@ -720,6 +789,8 @@ class IrohChannel(
     bi: BiStream,
     private val scope: CoroutineScope,
     private val log: (String) -> Unit = {},
+    /** Whether relay paths may carry this stream right now. */
+    private val allowRelay: () -> Boolean = { true },
 ) : DuplexChannel {
     private val send = bi.send()
     private val recv = bi.recv()
@@ -727,11 +798,14 @@ class IrohChannel(
     private val outbound = LinkedBlockingQueue<ByteArray>(256)
     private val closed = AtomicBoolean(false)
     @Volatile private var lastLoggedPaths: String? = null
+    @Volatile private var pathWatch: WatchHandle? = null
+    @Volatile private var enforceRelayPolicy = false
 
     /** True when iroh is currently carrying this stream over a relay. */
-    val relayed: Boolean = runCatching {
-        connection.paths().firstOrNull { it.isSelected }?.isRelay == true
-    }.getOrDefault(false)
+    val relayed: Boolean
+        get() = runCatching {
+            connection.paths().firstOrNull { it.isSelected }?.isRelay == true
+        }.getOrDefault(false)
 
     /** The path iroh is using right now: "p2p" or "relay", plus its address. */
     fun path(): ConnectionPathInfo? = runCatching {
@@ -743,6 +817,35 @@ class IrohChannel(
         }
         ConnectionPathInfo(kind, selected.remoteAddr)
     }.getOrNull()
+
+    /**
+     * Waits for a direct IP path. Used before reading an inbound relayed
+     * connection when Relay traffic is off, so the relay only introduces the
+     * peers and never carries the Mithaq handshake.
+     */
+    suspend fun awaitDirect(timeoutMs: Long): Boolean =
+        awaitDirectPath(connection, timeoutMs, { closed.get() }, log)
+
+    /**
+     * Starts enforcing the relay policy on this stream. Until this is called,
+     * a relay-selected path is only an introduction and the watcher must not
+     * close it; once enforced, a later fallback to a relay closes the stream
+     * whenever Relay traffic is off.
+     */
+    fun enforceRelayPolicy(): Boolean {
+        enforceRelayPolicy = true
+        val paths = runCatching { connection.paths() }.getOrNull()
+        if (paths != null) checkRelayPolicy(paths)
+        return !closed.get()
+    }
+
+    private fun checkRelayPolicy(paths: List<PathSnapshot>) {
+        if (closed.get() || !enforceRelayPolicy) return
+        if (paths.any { it.isSelected && it.isRelay } && !allowRelay()) {
+            log("iroh: relay path is disabled; closing stream")
+            close()
+        }
+    }
 
     /** Logs every candidate path once so a failed direct dial is diagnosable. */
     fun logPaths() {
@@ -768,6 +871,15 @@ class IrohChannel(
                 if (closed.get()) return@launch
                 logPaths()
             }
+        }
+        runCatching {
+            pathWatch = connection.watchPaths(object : PathChangeCallback {
+                override suspend fun onChange(paths: List<PathSnapshot>) {
+                    if (closed.get()) return
+                    logPaths()
+                    checkRelayPolicy(paths)
+                }
+            })
         }
     }
 
@@ -843,6 +955,11 @@ class IrohChannel(
         outbound.offer(END)
         writer.cancel()
         reader.cancel()
+        val watch = pathWatch
+        pathWatch = null
+        if (watch != null) {
+            scope.launch(Dispatchers.IO) { runCatching { watch.stop() } }
+        }
         runCatching { connection.close(0L, "closed".toByteArray()) }
     }
 

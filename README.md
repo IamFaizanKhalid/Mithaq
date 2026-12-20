@@ -71,8 +71,11 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   probing when turned off. Custom relays must use `https://`.
 - Settings > **Internet** has **Iroh**, **Pairing** and **STUN** entries with on/off switches. **Iroh** contains Iroh, TCP fallback, Discovery and Relay.
 - Under **Iroh** > **Relay**, **Relay signaling** (on by default) lets the selected relays
-  introduce a direct path even when Relay traffic is off; relayed traffic is
-  still rejected in that case.
+  introduce a direct path even when Relay traffic is off; Mithaq waits for a
+  direct path to be selected and rejects relayed traffic. With Relay off,
+  saved tickets and **Fresh addresses (DHT)** still try direct Iroh paths.
+  With both **Relay** and **Relay signaling** off, tickets are dialled using
+  direct addresses only and no relay is contacted.
 - Under **Iroh** > **Discovery**, **Fresh addresses (DHT)** is on by default. It publishes
   a short-lived signed reachability record for approved contacts on the public
   BitTorrent Mainline DHT under a pairwise-salted target, and looks up a

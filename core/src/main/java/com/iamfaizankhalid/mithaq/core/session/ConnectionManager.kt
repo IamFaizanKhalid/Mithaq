@@ -30,6 +30,7 @@ import com.iamfaizankhalid.mithaq.core.transport.BleTransport
 import com.iamfaizankhalid.mithaq.core.transport.ConnectionPathInfo
 import com.iamfaizankhalid.mithaq.core.transport.DuplexChannel
 import com.iamfaizankhalid.mithaq.core.transport.IrohChannel
+import com.iamfaizankhalid.mithaq.core.transport.IrohDialPolicy
 import com.iamfaizankhalid.mithaq.core.transport.IrohTransport
 import com.iamfaizankhalid.mithaq.core.transport.TcpChannel
 import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
@@ -902,7 +903,11 @@ class ConnectionManager(
                     (error.message ?: error.javaClass.simpleName),
             )
         }
-        val relays = (listOfNotNull(primary) + record.relays).distinct()
+        val relays = if (IrohDialPolicy.usesRelays(options())) {
+            (listOfNotNull(primary) + record.relays).distinct()
+        } else {
+            emptyList()
+        }
         for (relay in relays) {
             if (relay == primary) continue
             if (System.currentTimeMillis() >= deadline - MIN_FALLBACK_RELAY_MS) break
@@ -978,12 +983,17 @@ class ConnectionManager(
         relayOverride: String? = null,
         timeoutMs: Long = IROH_DIAL_TIMEOUT_MS,
     ): PeerConnection {
+        if (relayOnly && !options().relay) throw IOException("relayed path disabled")
+        val current = options()
+        val allowRelaySignaling = IrohDialPolicy.usesRelays(current)
         val channel = try {
             iroh.dial(
                 ticket,
                 timeoutMs = timeoutMs,
                 relayOnly = relayOnly,
-                relayOverride = relayOverride,
+                relayOverride = if (allowRelaySignaling) relayOverride else null,
+                directOnly = IrohDialPolicy.directOnly(current) && !relayOnly,
+                requireDirect = IrohDialPolicy.requireDirect(current) && !relayOnly,
             )
         } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
             // withTimeout reports a timeout as cancellation; this is a normal
@@ -1830,8 +1840,41 @@ class ConnectionManager(
     private fun handleInbound(channel: DuplexChannel) {
         val irohChannel = channel as? IrohChannel
         if (irohChannel != null) {
-            if (!options().iroh || (irohChannel.relayed && !options().relay)) {
+            if (!options().iroh) {
                 runCatching { channel.close() }
+                return
+            }
+            if (irohChannel.relayed && !options().relay) {
+                if (!options().signaling) {
+                    host.onLog("iroh: relayed inbound path rejected (relay disabled)")
+                    runCatching { channel.close() }
+                    return
+                }
+                // Relay signaling only introduces the peers. Wait for hole
+                // punching to select a direct path before reading anything.
+                scope.launch(Dispatchers.IO) {
+                    if (irohChannel.awaitDirect(IROH_DIRECT_UPGRADE_WAIT_MS)) {
+                        admitInbound(channel)
+                    } else {
+                        host.onLog("iroh: inbound did not open a direct path; closing")
+                        runCatching { channel.close() }
+                    }
+                }
+                return
+            }
+        }
+        admitInbound(channel)
+    }
+
+    private fun admitInbound(channel: DuplexChannel) {
+        val irohChannel = channel as? IrohChannel
+        if (irohChannel != null) {
+            if (!options().iroh) {
+                runCatching { channel.close() }
+                return
+            }
+            if (!irohChannel.enforceRelayPolicy()) {
+                host.onLog("iroh: relayed inbound path rejected (relay disabled)")
                 return
             }
         } else if (!options().wifi) {
@@ -3313,6 +3356,7 @@ class ConnectionManager(
         private const val IROH_DIAL_ATTEMPTS = 2
         private const val IROH_DIAL_BACKOFF_MS = 1_500L
         private const val IROH_DIAL_TIMEOUT_MS = 12_000L
+        private const val IROH_DIRECT_UPGRADE_WAIT_MS = 12_000L
         private const val IROH_FALLBACK_RELAY_TIMEOUT_MS = 8_000L
         private const val FRESH_RECORD_BUDGET_MS = 26_000L
         private const val MIN_FALLBACK_RELAY_MS = 2_000L

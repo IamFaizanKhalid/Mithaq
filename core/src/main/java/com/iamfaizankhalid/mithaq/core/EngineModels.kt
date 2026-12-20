@@ -226,7 +226,9 @@ data class ConnectionOptions(
     /**
      * Public relays are on by default so peers behind restrictive NATs can
      * still connect. Turning Relay off keeps Iroh on direct paths only (LAN,
-     * global IPv6 or a mapped port).
+     * global IPv6 or a mapped port), but saved tickets and DHT refresh still
+     * try direct Iroh addresses. If Relay signaling is on, selected relays may
+     * still introduce the peers for hole punching; relay paths are rejected.
      */
     val relay: Boolean = true,
     /**
