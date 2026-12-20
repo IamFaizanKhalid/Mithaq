@@ -208,26 +208,28 @@ no root/device split.
 ### Internet settings layout
 
 - Settings > Connectivity has one **Internet** entry. The Internet screen is
-  a menu with its own sub-screens: **Iroh**, **Discovery**, **Relay**,
-  **Pairing** and **STUN**, each showing a short status summary. The header
-  back arrow and system back return to the Internet menu before closing it.
-- **Iroh** contains the Iroh and TCP fallback switches.
+  a menu with **Iroh**, **Pairing** and **STUN** entries. Each entry has a
+  short description and a switch; tapping the row opens its sub-screen. The
+  header back arrow and system back return to the Internet menu before closing
+  it.
+- **Iroh** contains the Iroh and TCP fallback switches, then **Discovery** and
+  **Relay** sections.
 - **Discovery** contains **Fresh addresses (DHT)** (on by default; turning it
   off shows a warning first) and **Iroh address discovery** (Iroh's n0
   DNS/pkarr discovery; off by default, with a privacy confirmation before
   enabling).
+- **Relay** contains the Relay traffic switch, Relay signaling (on by
+  default), the active relay, and the selectable relay server list.
 - **Pairing** contains Rendezvous and the pairing server selector
   (`rendezvous.wisp.mooo.com` by default; custom `https://` servers can be
   added).
-- **Relay** contains the Relay traffic switch, Relay signaling (on by
-  default), the active relay, and the selectable relay server list.
 - **STUN** contains the STUN switch, the STUN server selector, and the last
   measurement result.
 
 ### Authenticated endpoint refresh (on by default)
 
 - **Fresh addresses (DHT)** is on by default under Settings > Internet >
-  Discovery (`useEndpointRefresh`, included in settings export/import).
+  Iroh > Discovery (`useEndpointRefresh`, included in settings export/import).
   Turning it off shows a warning and then stops publishing and lookups. It
   requires Iroh and lets a cold contact replace a stale ticket without waiting
   for an inbound session. No Mithaq server is involved and Iroh's n0 DNS/pkarr

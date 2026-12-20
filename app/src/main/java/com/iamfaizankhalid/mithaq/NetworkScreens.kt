@@ -330,8 +330,6 @@ internal fun WifiSettingsScreen(
 
 private enum class InternetPage(val title: String) {
     IROH("Iroh"),
-    DISCOVERY("Discovery"),
-    RELAY("Relay"),
     PAIRING("Pairing"),
     STUN("STUN"),
 }
@@ -366,36 +364,6 @@ internal fun InternetSettingsScreen(
     val selectedStunServer = remember(revision) { engine.selectedStunServer() }
     val result = state.nat
 
-    val irohSummary = if (!state.options.iroh) {
-        "Off"
-    } else {
-        "On · direct connections" +
-            if (state.options.tcpFallback) " · TCP fallback on" else " · TCP fallback off"
-    }
-    val discoverySummary =
-        (if (state.options.endpointRefresh) "Fresh addresses on" else "Fresh addresses off") +
-            " · " +
-            (if (state.options.irohDiscovery) "Iroh discovery on" else "Iroh discovery off")
-    val relaySummary = when {
-        !state.options.iroh -> "Needs Iroh"
-        state.options.relay && state.options.signaling -> "On · Relay signaling on"
-        state.options.relay -> "On · Relay signaling off"
-        state.options.signaling -> "Traffic off · Relay signaling on"
-        else -> "Off"
-    }
-    val pairingStatus = if (selectedPairingServer != null) {
-        (if (state.options.rendezvous) "Rendezvous on" else "Rendezvous off") +
-            " · " + selectedPairingServer.substringAfter("://")
-    } else {
-        if (state.options.rendezvous) "Rendezvous on · no server" else "Rendezvous off · no server"
-    }
-    val pairingSummary = if (!state.options.iroh) "Needs Iroh" else pairingStatus
-    val stunSummary = if (state.options.stun) {
-        "On · " + (selectedStunServer?.label() ?: "no server")
-    } else {
-        "Off · no STUN requests"
-    }
-
     ScreenDialog(
         onDismiss = {
             if (page == null) onDismiss() else page = null
@@ -417,38 +385,39 @@ internal fun InternetSettingsScreen(
                 if (current == null) {
                     item {
                         SettingsCard {
-                            SettingsLinkRow(
+                            TransportToggle(
                                 title = "Iroh",
-                                subtitle = irohSummary,
-                                onClick = { page = InternetPage.IROH },
+                                subtitle = "Direct connections over the internet",
+                                enabled = state.options.iroh,
+                                onEnabled = {
+                                    engine.setConnectionOptions(state.options.copy(iroh = it))
+                                },
+                                onOpen = { page = InternetPage.IROH },
                                 iconRes = R.drawable.ic_globe,
                             )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            SettingsLinkRow(
-                                title = "Discovery",
-                                subtitle = discoverySummary,
-                                onClick = { page = InternetPage.DISCOVERY },
-                                iconRes = R.drawable.ic_radar,
-                            )
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            SettingsLinkRow(
-                                title = "Relay",
-                                subtitle = relaySummary,
-                                onClick = { page = InternetPage.RELAY },
-                                iconRes = R.drawable.ic_device_hub,
-                            )
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            SettingsLinkRow(
+                            TransportToggle(
                                 title = "Pairing",
-                                subtitle = pairingSummary,
-                                onClick = { page = InternetPage.PAIRING },
+                                subtitle = "One-time codes to add contacts",
+                                enabled = state.options.rendezvous,
+                                available = state.options.iroh,
+                                onEnabled = {
+                                    engine.setConnectionOptions(
+                                        state.options.copy(rendezvous = it),
+                                    )
+                                },
+                                onOpen = { page = InternetPage.PAIRING },
                                 iconRes = R.drawable.ic_qr_code,
                             )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            SettingsLinkRow(
+                            TransportToggle(
                                 title = "STUN",
-                                subtitle = stunSummary,
-                                onClick = { page = InternetPage.STUN },
+                                subtitle = "Find this network's public address",
+                                enabled = state.options.stun,
+                                onEnabled = {
+                                    engine.setConnectionOptions(state.options.copy(stun = it))
+                                },
+                                onOpen = { page = InternetPage.STUN },
                                 iconRes = R.drawable.ic_lan,
                             )
                         }
@@ -456,6 +425,7 @@ internal fun InternetSettingsScreen(
                 } else {
                     when (current) {
                         InternetPage.IROH -> {
+
             item {
                 SectionLabel("Iroh")
                 SettingsCard {
@@ -477,8 +447,7 @@ internal fun InternetSettingsScreen(
                     )
                 }
             }
-                        }
-                        InternetPage.DISCOVERY -> {
+
             item {
                 SectionLabel("Discovery")
                 SettingsCard {
@@ -521,142 +490,7 @@ internal fun InternetSettingsScreen(
                     )
                 }
             }
-                        }
-                        InternetPage.PAIRING -> {
-            item {
-                SectionLabel("Pairing")
-                SettingsCard {
-                    TransportToggle(
-                        title = "Rendezvous",
-                        subtitle = if (state.options.iroh) {
-                            "Exchange one-time pairing codes"
-                        } else {
-                            "Needs Iroh"
-                        },
-                        enabled = state.options.rendezvous,
-                        available = state.options.iroh,
-                        onEnabled = { engine.setConnectionOptions(state.options.copy(rendezvous = it)) },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                        Text(
-                            "Pairing server",
-                            style = MaterialTheme.typography.bodyLarge,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "Used only to exchange one-time pairing codes. Messages never pass through this server.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Box {
-                            OutlinedButton(
-                                onClick = { pairingServerMenu = true },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(
-                                    selectedPairingServer?.substringAfter("://") ?: "Not selected",
-                                    modifier = Modifier.weight(1f),
-                                    textAlign = TextAlign.Start,
-                                )
-                                Text("▾")
-                            }
-                            DropdownMenu(
-                                expanded = pairingServerMenu,
-                                onDismissRequest = { pairingServerMenu = false },
-                                modifier = Modifier.fillMaxWidth(0.9f),
-                            ) {
-                                pairingServers.forEach { url ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Column {
-                                                Text(
-                                                    url.substringAfter("://"),
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                )
-                                                if (engine.isDefaultServer(url)) {
-                                                    Text(
-                                                        "Default",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        trailingIcon = {
-                                            if (url == selectedPairingServer) {
-                                                Text("✓", color = MaterialTheme.colorScheme.primary)
-                                            }
-                                        },
-                                        onClick = {
-                                            engine.selectServer(url)
-                                            pairingServerMenu = false
-                                            revision++
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                        val removable = pairingServers.filterNot { engine.isDefaultServer(it) }
-                        if (removable.isNotEmpty()) {
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                "Saved servers",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            removable.forEach { url ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        url.substringAfter("://"),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    IconButton(onClick = {
-                                        if (engine.removeServer(url)) {
-                                            revision++
-                                            onNotify("Pairing server removed")
-                                        }
-                                    }) {
-                                        Icon(
-                                            painterResource(R.drawable.ic_delete),
-                                            contentDescription = "Remove server",
-                                            tint = MaterialTheme.colorScheme.error,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = newPairingServer,
-                            onValueChange = { newPairingServer = it },
-                            label = { Text("Add pairing server") },
-                            placeholder = { Text("https://example.com") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Button(onClick = {
-                            val value = newPairingServer.trim()
-                            if (engine.addServer(value)) {
-                                engine.selectServer(value)
-                                newPairingServer = ""
-                                revision++
-                                onNotify("Pairing server saved")
-                            } else {
-                                onNotify("Enter a full https:// address")
-                            }
-                        }) { Text("Add server") }
-                    }
-                }
-            }
-                        }
-                        InternetPage.RELAY -> {
+
             item {
                 SectionLabel("Relay")
                 SettingsCard {
@@ -825,7 +659,143 @@ internal fun InternetSettingsScreen(
                 }
             }
                         }
+                        InternetPage.PAIRING -> {
+
+            item {
+                SectionLabel("Pairing")
+                SettingsCard {
+                    TransportToggle(
+                        title = "Rendezvous",
+                        subtitle = if (state.options.iroh) {
+                            "Exchange one-time pairing codes"
+                        } else {
+                            "Needs Iroh"
+                        },
+                        enabled = state.options.rendezvous,
+                        available = state.options.iroh,
+                        onEnabled = { engine.setConnectionOptions(state.options.copy(rendezvous = it)) },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        Text(
+                            "Pairing server",
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Used only to exchange one-time pairing codes. Messages never pass through this server.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Box {
+                            OutlinedButton(
+                                onClick = { pairingServerMenu = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    selectedPairingServer?.substringAfter("://") ?: "Not selected",
+                                    modifier = Modifier.weight(1f),
+                                    textAlign = TextAlign.Start,
+                                )
+                                Text("▾")
+                            }
+                            DropdownMenu(
+                                expanded = pairingServerMenu,
+                                onDismissRequest = { pairingServerMenu = false },
+                                modifier = Modifier.fillMaxWidth(0.9f),
+                            ) {
+                                pairingServers.forEach { url ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    url.substringAfter("://"),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                )
+                                                if (engine.isDefaultServer(url)) {
+                                                    Text(
+                                                        "Default",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        trailingIcon = {
+                                            if (url == selectedPairingServer) {
+                                                Text("✓", color = MaterialTheme.colorScheme.primary)
+                                            }
+                                        },
+                                        onClick = {
+                                            engine.selectServer(url)
+                                            pairingServerMenu = false
+                                            revision++
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        val removable = pairingServers.filterNot { engine.isDefaultServer(it) }
+                        if (removable.isNotEmpty()) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "Saved servers",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            removable.forEach { url ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        url.substringAfter("://"),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(onClick = {
+                                        if (engine.removeServer(url)) {
+                                            revision++
+                                            onNotify("Pairing server removed")
+                                        }
+                                    }) {
+                                        Icon(
+                                            painterResource(R.drawable.ic_delete),
+                                            contentDescription = "Remove server",
+                                            tint = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = newPairingServer,
+                            onValueChange = { newPairingServer = it },
+                            label = { Text("Add pairing server") },
+                            placeholder = { Text("https://example.com") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = {
+                            val value = newPairingServer.trim()
+                            if (engine.addServer(value)) {
+                                engine.selectServer(value)
+                                newPairingServer = ""
+                                revision++
+                                onNotify("Pairing server saved")
+                            } else {
+                                onNotify("Enter a full https:// address")
+                            }
+                        }) { Text("Add server") }
+                    }
+                }
+            }
+                        }
                         InternetPage.STUN -> {
+
             item {
                 SectionLabel("STUN")
                 SettingsCard {

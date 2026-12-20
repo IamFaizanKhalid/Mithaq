@@ -69,11 +69,11 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   lowest-latency relay it can reach. Iroh's own DNS/pkarr address discovery is
   off by default. STUN is on by default, sends no key or contact ID, and stops
   probing when turned off. Custom relays must use `https://`.
-- Settings > **Internet** is a menu with sub-screens for **Iroh**, **Discovery**, **Relay**, **Pairing** and **STUN**.
-- Under **Relay**, **Relay signaling** (on by default) lets the selected relays
+- Settings > **Internet** has **Iroh**, **Pairing** and **STUN** entries with on/off switches. **Iroh** contains Iroh, TCP fallback, Discovery and Relay.
+- Under **Iroh** > **Relay**, **Relay signaling** (on by default) lets the selected relays
   introduce a direct path even when Relay traffic is off; relayed traffic is
   still rejected in that case.
-- Under **Discovery**, **Fresh addresses (DHT)** is on by default. It publishes
+- Under **Iroh** > **Discovery**, **Fresh addresses (DHT)** is on by default. It publishes
   a short-lived signed reachability record for approved contacts on the public
   BitTorrent Mainline DHT under a pairwise-salted target, and looks up a
   contact's current record only when a connection is requested and saved
