@@ -1,4 +1,5 @@
-// Mithaq SDK, API version 1.
+// Mithaq SDK, API version 1. Frozen for Mithaq v1; see docs/V1.md.
+// New methods go at the end only; incompatible changes bump API_VERSION.
 package com.iamfaizankhalid.mithaq.sdk;
 
 import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback;

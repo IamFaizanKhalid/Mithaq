@@ -197,7 +197,6 @@ internal fun BackupIdentityScreen(
     var includeIdentity by remember { mutableStateOf(true) }
     var includeContacts by remember { mutableStateOf(true) }
     var includeSettings by remember { mutableStateOf(true) }
-    var includeAppSettings by remember { mutableStateOf(true) }
     var protect by remember { mutableStateOf(true) }
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
@@ -208,7 +207,7 @@ internal fun BackupIdentityScreen(
         identity = includeIdentity,
         contacts = includeContacts,
         settings = includeSettings,
-        appSettings = includeAppSettings,
+        appSettings = false,
     )
     // Identity keys always require a password; the other sections stay
     // optional to encrypt, matching the original backup flow.
@@ -304,16 +303,6 @@ internal fun BackupIdentityScreen(
                         checked = includeSettings,
                         onCheckedChange = {
                             includeSettings = it
-                            clearOutput()
-                        },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    BackupSectionRow(
-                        title = "Dependent app settings",
-                        subtitle = "Settings stored by connected apps that depend on Mithaq.",
-                        checked = includeAppSettings,
-                        onCheckedChange = {
-                            includeAppSettings = it
                             clearOutput()
                         },
                     )
@@ -564,7 +553,6 @@ internal fun RestoreIdentityScreen(
     var includeIdentity by remember { mutableStateOf(true) }
     var includeContacts by remember { mutableStateOf(true) }
     var includeSettings by remember { mutableStateOf(true) }
-    var includeAppSettings by remember { mutableStateOf(true) }
     var summary by remember { mutableStateOf<RestoreSummary?>(null) }
     var showScanner by remember { mutableStateOf(false) }
     var showConfirm by remember { mutableStateOf(false) }
@@ -575,7 +563,7 @@ internal fun RestoreIdentityScreen(
         identity = includeIdentity && inspected?.hasIdentity == true,
         contacts = includeContacts && inspected?.hasContacts == true,
         settings = includeSettings && inspected?.hasSettings == true,
-        appSettings = includeAppSettings && inspected?.hasAppSettings == true,
+        appSettings = false,
     )
 
     fun setCode(value: String) {
@@ -600,8 +588,7 @@ internal fun RestoreIdentityScreen(
                 includeIdentity = it.hasIdentity
                 includeContacts = it.hasContacts
                 includeSettings = it.hasSettings
-                includeAppSettings = it.hasAppSettings
-                error = if (it.hasIdentity || it.hasContacts || it.hasSettings || it.hasAppSettings) {
+                error = if (it.hasIdentity || it.hasContacts || it.hasSettings) {
                     null
                 } else {
                     "This backup has nothing to restore."
@@ -802,18 +789,6 @@ internal fun RestoreIdentityScreen(
                                     error = null
                                 },
                             )
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        }
-                        if (inspected.hasAppSettings) {
-                            BackupSectionRow(
-                                title = "Dependent app settings",
-                                subtitle = "Settings stored by connected apps that depend on Mithaq.",
-                                checked = includeAppSettings,
-                                onCheckedChange = {
-                                    includeAppSettings = it
-                                    error = null
-                                },
-                            )
                         }
                     }
                 }
@@ -955,9 +930,6 @@ private fun summarizeRestore(summary: RestoreSummary): String {
         }
     }
     if (summary.settingsRestored) parts += "Settings restored."
-    if (summary.appSettingsRestored > 0) {
-        parts += "${summary.appSettingsRestored} dependent app setting(s) restored."
-    }
     return if (parts.isEmpty()) "" else "\n\n" + parts.joinToString(" ")
 }
 

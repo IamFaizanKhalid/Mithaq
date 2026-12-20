@@ -28,8 +28,11 @@ Requires JDK 21 and Android SDK platform 36.
 The SDK is published as:
 
 ```text
-com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
+com.iamfaizankhalid.mithaq:sdk:1.0.0
 ```
+
+v1 scope, the frozen API contract, and the remaining release gates are in
+[`docs/V1.md`](docs/V1.md).
 
 ## Platform
 
@@ -50,8 +53,8 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   LAN is shown as "Nearby".
 - Apps must be allowed in Mithaq before they can read contacts or open
   connections. Until then they stay registered as pending and receive no data.
-  Per-app limits on mobile data, Wi-Fi and internet are planned but not
-  implemented; see [`docs/FUTURE.md`](docs/FUTURE.md).
+  Per-app limits on mobile data, Wi-Fi and internet are not part of v1; see
+  [`docs/V1.md`](docs/V1.md) and [`docs/FUTURE.md`](docs/FUTURE.md).
 - Adding someone sends an authenticated connection request. The new contact
   stays blocked until the recipient taps **Allow**; no app streams,
   availability, or messages flow before that.
@@ -98,11 +101,13 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
 
 ## Documentation
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the current design
-(including the DHT endpoint refresh), [`docs/FUTURE.md`](docs/FUTURE.md)
-for captured field failures, design notes and unimplemented work such as
-per-app network permissions, and [`docs/IDEAS.md`](docs/IDEAS.md) for
-uncommitted ideas that are not tasks or plans.
+See [`docs/V1.md`](docs/V1.md) for the locked v1 scope, frozen API contract,
+and remaining release gates, [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for
+the current design (including the DHT endpoint refresh),
+[`docs/FUTURE.md`](docs/FUTURE.md) for captured field failures, design notes
+and post-v1 work such as per-app network permissions, and
+[`docs/IDEAS.md`](docs/IDEAS.md) for uncommitted ideas that are not tasks or
+plans.
 
 ## Licence
 

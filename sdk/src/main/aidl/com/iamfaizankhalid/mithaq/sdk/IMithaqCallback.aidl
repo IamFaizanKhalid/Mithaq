@@ -1,4 +1,4 @@
-// Mithaq SDK, API version 1.
+// Mithaq SDK, API version 1. Frozen for Mithaq v1; see docs/V1.md.
 package com.iamfaizankhalid.mithaq.sdk;
 
 /** Events delivered from Mithaq to a registered application. */

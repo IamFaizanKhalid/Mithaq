@@ -15,7 +15,7 @@ import android.os.Looper
  * link against Mithaq's internal `:core` module.
  */
 object MithaqSdk {
-    /** Bumped only when the AIDL contract changes incompatibly. */
+    /** Frozen at 1 for Mithaq v1. Bump only when the AIDL contract changes incompatibly. */
     const val API_VERSION: Int = 1
 
     const val SERVICE_ACTION: String = "com.iamfaizankhalid.mithaq.SERVICE"

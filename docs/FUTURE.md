@@ -2,9 +2,10 @@
 
 These are captured field failures, design notes and plans. Sections marked
 **implemented** describe what landed; for the authoritative current behaviour
-see [`ARCHITECTURE.md`](ARCHITECTURE.md). Unimplemented sections still need
-approval and testing. For uncommitted ideas that are not tasks or plans, see
-[`IDEAS.md`](IDEAS.md).
+see [`ARCHITECTURE.md`](ARCHITECTURE.md). The v1 scope is locked in
+[`V1.md`](V1.md); sections marked **post-v1** are future tasks, not v1
+blockers. Unimplemented sections still need approval and testing. For
+uncommitted ideas that are not tasks or plans, see [`IDEAS.md`](IDEAS.md).
 
 ## Authenticated endpoint refresh (fresh peer addresses)
 
@@ -219,7 +220,7 @@ issuedAt, expiresAt, signature
 
 ## Identity backup and restore
 
-**Status:** implemented in the working tree after reconciling the design to
+**Status:** implemented in v1 after reconciling the design to
 the finalized "phone number" identity model. See
 [`ARCHITECTURE.md`](ARCHITECTURE.md#identity-and-rotation) for current
 behaviour and the wire/backup formats.
@@ -258,8 +259,8 @@ Remaining follow-ups from this work (not blockers for the model above):
 
 - "My devices" is intentionally deferred. If built later it is a local group
   of separate identities, not one shared identity across devices.
-- `exportAppSettings` / `importAppSettings` are namespaced opaque stubs until
-  dependent apps provide real settings blobs.
+- `exportAppSettings` / `importAppSettings` remain reserved no-op hooks; v1
+  does not expose dependent-app settings in the backup UI.
 - Contacts paired before signing keys existed learn the signing key on their
   next authenticated handshake; contacts that already lost that handshake
   opportunity may need to pair again for rotation support.
@@ -268,7 +269,7 @@ Remaining follow-ups from this work (not blockers for the model above):
 
 ## Per-app network permissions
 
-**Status:** not implemented. Idea captured 2026-12.
+**Status:** post-v1, not implemented. Idea captured 2026-12.
 
 ### Goal
 
@@ -451,7 +452,7 @@ Two devices:
 
 ## My devices
 
-**Status:** not implemented. Idea captured 2026-12. Depends on the identity
+**Status:** post-v1, not implemented. Idea captured 2026-12. Depends on the identity
 backup/restore design above; the current roster assumes each device has its own
 identity and must be reconciled before implementation.
 
@@ -638,7 +639,7 @@ Permissions:
 
 ## MithaqDrop (nearby sharing)
 
-**Status:** implemented 2026-12 as the BLE v1. NFC remains deferred.
+**Status:** implemented in v1 as the BLE feature. NFC remains post-v1.
 
 ### Goal
 

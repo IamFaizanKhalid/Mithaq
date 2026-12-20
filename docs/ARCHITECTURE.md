@@ -1,4 +1,4 @@
-# Mithaq — Architecture (M1)
+# Mithaq — Architecture (v1)
 
 Mithaq is an application-agnostic peer-to-peer connectivity platform. It owns
 identity, contacts, discovery, connection management, transport selection,
@@ -15,9 +15,9 @@ virtual streams. It never interprets, stores, or acknowledges application data.
 
 Applications depend only on `:sdk`. `:sdk` has no dependency on `:core`, and no
 copyleft dependency. The SDK is published as
-`com.iamfaizankhalid.mithaq:sdk:0.2.0-m1`.
+`com.iamfaizankhalid.mithaq:sdk:1.0.0`.
 
-## Implemented stack (M1)
+## Implemented stack (v1)
 
 ```
 UDP 47820   LanDiscovery (passive listener + bounded on-demand probe)
@@ -131,8 +131,9 @@ no root/device split.
   no signing key/chain/endpoints) that are never dialled and must pair again.
   Restoring a contacts-only backup over existing unpaired entries upgrades
   them only when identity is also restored.
-- `exportAppSettings`/`importAppSettings` are namespaced opaque hooks until
-  dependent apps provide real blobs.
+- `exportAppSettings`/`importAppSettings` remain reserved no-op hooks; the v1
+  backup/restore UI does not expose dependent-app settings until real blobs
+  exist.
 - "My devices" is deferred; if added later it will be a local grouping of
   separate identities, not one identity shared across devices.
 
@@ -528,12 +529,12 @@ open/write/read/close. The calling package identifies the application, so no
 app ID is trusted from the caller. Lists and contact views are JSON arrays so
 the surface stays stable while fields are added. API version is 1.
 
-Binder transaction IDs follow declaration order, so new methods go at the end
-of the interface. Inserting one earlier hands its slot to an existing call from
-an already-installed app: a stray `writeStream` then lands in `openStream`
-with a byte count where a contact ID belongs, and the stream silently fails.
-Installed clients are not rebuilt in lockstep, so this ordering is part of the
-ABI.
+API version 1 is **frozen for Mithaq v1**; see [`V1.md`](V1.md). Binder
+transaction IDs follow declaration order, so new methods go only at the end of
+the interface. Inserting one earlier hands its slot to an existing call from an
+already-installed app: a stray `writeStream` then lands in `openStream` with a
+byte count where a contact ID belongs, and the stream silently fails. An
+incompatible change requires a new API version, not a v1 edit.
 
 `IMithaqCallback` delivers service state, incoming streams, stream closure,
 contact reachability changes and direct/relayed type changes. The hint is
@@ -546,20 +547,24 @@ reopened on a live path (or closed), so apps can enter reconnect even when the
 replacement session has the same direct/relayed kind. Callbacks run on binder
 threads and must not block.
 
-## M1 status
+## v1 status
 
-Working: identity with Ed25519 signing and signed key rotation, selective
-backup/restore with unpaired contacts and old-device locking, invite codes,
-contact exchange, on-demand LAN discovery over broadcast, IPv6 multicast and
-mDNS, authenticated Noise sessions with identity-move payloads, reachability,
-app registration, availability broadcast, virtual streams, Bluetooth L2CAP
-with RFCOMM fallback and long-range scanning, Wi-Fi Aware, Wi-Fi Direct on a
+Mithaq v1 is scoped in [`V1.md`](V1.md). The working stack is: identity with
+Ed25519 signing and signed key rotation, selective backup/restore with
+unpaired contacts and old-device locking, invite codes, contact exchange,
+on-demand LAN discovery over broadcast, IPv6 multicast and mDNS,
+authenticated Noise sessions with identity-move payloads, reachability, app
+registration, availability broadcast, virtual streams, Bluetooth L2CAP with
+RFCOMM fallback and long-range scanning, Wi-Fi Aware, Wi-Fi Direct on a
 preferred high band, a local-only hotspot joined by QR, Iroh internet paths
-with optional relays and a mapped UDP port, automatic path upgrade,
-contact-request approval with proof of work and rate limits, and the Mithaq UI
-(identity, contacts, requests, discovery, registered apps, activity log).
+with optional relays and a mapped UDP port, signed endpoint refresh over the
+public DHT, automatic path upgrade and relay-free direct connections when
+Relay traffic is off, contact-request approval with proof of work and rate
+limits, MithaqDrop over BLE, and the Mithaq UI (identity, contacts, requests,
+discovery, registered apps, settings, diagnostics, activity log).
 
-Not yet: My devices (deferred; if built it is a group of separate identities),
-optional signed endpoint records on the public DHT (implemented above), routing across
-non-adjacent peers, persistent availability sync across restarts, per-app
-stream quotas, and per-app network permissions (see [`FUTURE.md`](FUTURE.md)).
+Future tasks are explicitly out of v1 scope: My devices, multi-hop routing
+across non-adjacent peers, persistent availability sync across restarts,
+per-app stream quotas, per-app network permissions, dependent-app settings
+blobs, NFC MithaqDrop, and Mithaq Find. See [`FUTURE.md`](FUTURE.md) and
+[`IDEAS.md`](IDEAS.md).
