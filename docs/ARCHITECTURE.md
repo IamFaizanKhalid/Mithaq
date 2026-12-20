@@ -181,16 +181,20 @@ no root/device split.
   with PCP, NAT-PMP or UPnP and published as an external address, so it appears
   in the ticket; a failed mapping simply leaves the direct IPv6 path. Mappings
   are renewed before they expire and replaced when the router or WAN address
-  changes. Mithaq does not enable Iroh's n0 DNS/pkarr address discovery:
-  tickets are exchanged over Mithaq itself, so that discovery is redundant and
-  its background DNS traffic would leave the device without a user action.
+  changes. Mithaq does not enable Iroh's n0 DNS/pkarr address discovery by
+  default: tickets are exchanged over Mithaq itself, so that discovery is
+  redundant and its continuous background DNS/pkarr traffic would leave the
+  device without a user action. **Iroh address discovery** is an opt-in toggle
+  under Discovery (off by default) that shows a privacy confirmation before
+  enabling: it continuously publishes this device's address and makes
+  background lookups through Iroh's infrastructure. When on, the endpoint uses
+  the n0 preset with default relays disabled (`presetN0DisableRelay`) while
+  `relayMode` still applies only the explicitly selected relays.
 - Relay is on by default as a fallback. Only the selected relay servers are
   inserted; unchecked servers are never probed or used. Turning Relay off
-  leaves Iroh on direct paths only unless **Use Iroh relay for discovery** is
-  on: then the selected relays only introduce the two devices so they can try
-  a direct path, and no relayed traffic is accepted. Relay discovery is
-  implied while Relay traffic is on and is opt-in (off by default) when it is
-  off. Built-in
+  leaves Iroh on direct paths only unless Signaling is on: then the selected
+  relays only introduce the two devices so they can try a direct path, and
+  relayed traffic is rejected. Signaling is on by default. Built-in
   n0 relays are ordered nearest to Pakistan first (Singapore, Europe, US East,
   US West) and Asia Pacific plus Europe start selected. Iroh probes the
   selected set and homes on the lowest-latency relay. A running relay always
@@ -203,13 +207,13 @@ no root/device split.
 
 - **Iroh** contains the Iroh and TCP fallback switches.
 - **Discovery** contains **Fresh addresses (DHT)** (on by default) and
-  **Use Iroh relay for discovery** (implied while Relay traffic is on;
-  opt-in and off by default when Relay traffic is off).
+  **Iroh address discovery** (Iroh's n0 DNS/pkarr discovery; off by default,
+  with a privacy confirmation before enabling).
 - **Pairing** contains Rendezvous and the pairing server selector
   (`rendezvous.wisp.mooo.com` by default; custom `https://` servers can be
   added).
-- **Relay** contains the Relay traffic switch, the active relay, and the
-  selectable relay server list.
+- **Relay** contains the Relay traffic switch, Signaling (on by default), the
+  active relay, and the selectable relay server list.
 
 ### Authenticated endpoint refresh (on by default)
 
@@ -217,7 +221,8 @@ no root/device split.
   (`useEndpointRefresh`, included in settings export/import). Turning it off
   stops publishing and lookups. It requires Iroh and lets a cold contact
   replace a stale ticket without waiting for an inbound session. No Mithaq
-  server is involved and Iroh's n0 DNS/pkarr discovery stays off.
+  server is involved and Iroh's n0 DNS/pkarr discovery stays off unless
+  **Iroh address discovery** is separately enabled under Discovery.
 - Transport is the public BitTorrent Mainline DHT (BEP 5 + BEP 44 mutable
   items) using public bootstrap routers
   (`router.bittorrent.com`, `router.utorrent.com`, `dht.transmissionbt.com`,

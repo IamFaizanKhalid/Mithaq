@@ -230,12 +230,11 @@ data class ConnectionOptions(
      */
     val relay: Boolean = true,
     /**
-     * Relay discovery: a relay may introduce the two devices so they can try
-     * a direct path. It is implied while Relay traffic is on; when Relay
-     * traffic is off this is opt-in and uses the selected relays only for
-     * introduction. Turning it off leaves direct addresses and DHT.
+     * When Relay traffic is off, a relay may still introduce the two devices
+     * so they can try a direct path. Turning this off removes relay contact
+     * entirely and leaves direct addresses only.
      */
-    val signaling: Boolean = false,
+    val signaling: Boolean = true,
     /**
      * Wi-Fi Aware connects two nearby devices without a shared network or a
      * system invitation. It is a separate radio mode, so it has its own
@@ -254,6 +253,13 @@ data class ConnectionOptions(
      * requested and its saved ticket did not answer.
      */
     val endpointRefresh: Boolean = true,
+    /**
+     * Iroh's built-in n0 DNS/pkarr address discovery. Off by default: it
+     * continuously publishes and looks up this endpoint through Iroh's public
+     * infrastructure, which Mithaq does not need because contacts exchange
+     * tickets themselves and Discovery uses the DHT above.
+     */
+    val irohDiscovery: Boolean = false,
     /** STUN is on by default; turning it off stops all probes immediately. */
     val stun: Boolean = true,
 )

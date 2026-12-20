@@ -6,9 +6,10 @@ import org.junit.Test
 
 class ConnectionOptionsTest {
     @Test
-    fun discoveryDefaultsToDhtOnAndRelayDiscoveryOff() {
+    fun discoveryDefaultsToDhtOnAndIrohDiscoveryOff() {
         val options = ConnectionOptions()
         assertTrue("Fresh addresses (DHT) should be on by default", options.endpointRefresh)
-        assertFalse("relay discovery should be opt-in", options.signaling)
+        assertFalse("Iroh address discovery should be opt-in", options.irohDiscovery)
+        assertTrue("signaling keeps its relay introduction default", options.signaling)
     }
 }

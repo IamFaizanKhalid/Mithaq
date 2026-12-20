@@ -65,18 +65,22 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   servers the user selected. The built-in n0 list is ordered nearest to
   Pakistan first (Singapore, Europe, US East, US West); Asia Pacific and Europe
   start selected. Every server is individually selectable, and at least one
-  stays selected while Relay or relay discovery is on. Iroh homes on the
+  stays selected while Relay or Signaling is on. Iroh homes on the
   lowest-latency relay it can reach. Iroh's own DNS/pkarr address discovery is
-  disabled. STUN is on by default, sends no key or contact ID, and stops
+  off by default. STUN is on by default, sends no key or contact ID, and stops
   probing when turned off. Custom relays must use `https://`.
+- Under **Relay**, **Signaling** (on by default) lets the selected relays
+  introduce a direct path even when Relay traffic is off; relayed traffic is
+  still rejected in that case.
 - Under **Discovery**, **Fresh addresses (DHT)** is on by default. It publishes
   a short-lived signed reachability record for approved contacts on the public
   BitTorrent Mainline DHT under a pairwise-salted target, and looks up a
   contact's current record only when a connection is requested and saved
   addresses fail. It uses no Mithaq server and runs no timer or background
-  refresh. **Use Iroh relay for discovery** lets the selected relays
-  introduce a direct path; it is implied while Relay traffic is on and is
-  opt-in (off by default) when Relay traffic is off.
+  refresh. **Iroh address discovery** is off by default; turning it on shows a
+  privacy warning and enables Iroh's public DNS/pkarr discovery, which
+  continuously publishes and looks up this device's addresses through Iroh's
+  infrastructure.
 - Invite codes carry the Iroh ticket when Iroh is on, so a contact can be
   added across the internet without any rendezvous server.
 - Under **Pairing**, short pairing codes are on by default. They need

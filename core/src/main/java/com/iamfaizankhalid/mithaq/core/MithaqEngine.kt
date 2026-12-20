@@ -132,10 +132,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         rendezvous = prefs.getBoolean(KEY_USE_RENDEZVOUS, true),
         iroh = prefs.getBoolean(KEY_USE_IROH, true),
         relay = prefs.getBoolean(KEY_USE_RELAY, true),
-        signaling = prefs.getBoolean(KEY_USE_SIGNALING, false),
+        signaling = prefs.getBoolean(KEY_USE_SIGNALING, true),
         wifiAware = prefs.getBoolean(KEY_USE_WIFI_AWARE, true),
         tcpFallback = prefs.getBoolean(KEY_USE_TCP_FALLBACK, true),
         endpointRefresh = prefs.getBoolean(KEY_USE_ENDPOINT_REFRESH, true),
+        irohDiscovery = prefs.getBoolean(KEY_USE_IROH_DISCOVERY, false),
         stun = prefs.getBoolean(KEY_USE_STUN, true),
     )
 
@@ -1042,7 +1043,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     private fun syncRelays(enabled: Boolean = options.relay || options.signaling) {
-        iroh.syncRelays(enabled, enabledRelayUrls())
+        iroh.syncConfig(enabled, enabledRelayUrls(), options.irohDiscovery)
     }
 
     /** An enabled relay always has at least one server to use. */
@@ -1516,6 +1517,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .put(KEY_USE_WIFI_AWARE, options.wifiAware)
             .put(KEY_USE_TCP_FALLBACK, options.tcpFallback)
             .put(KEY_USE_ENDPOINT_REFRESH, options.endpointRefresh)
+            .put(KEY_USE_IROH_DISCOVERY, options.irohDiscovery)
             .put(KEY_USE_STUN, options.stun)
         return JSONObject()
             .put("mithaq", mithaq)
@@ -1549,6 +1551,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 endpointRefresh = values.optBoolean(
                     KEY_USE_ENDPOINT_REFRESH,
                     options.endpointRefresh,
+                ),
+                irohDiscovery = values.optBoolean(
+                    KEY_USE_IROH_DISCOVERY,
+                    options.irohDiscovery,
                 ),
                 stun = values.optBoolean(KEY_USE_STUN, options.stun),
             )
@@ -2240,7 +2246,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             when {
                 !options.iroh -> "Off — Iroh is disabled"
                 options.relay -> "On — fallback only"
-                options.signaling -> "Relay discovery only — no relay traffic"
+                options.signaling -> "Signaling only — no relay traffic"
                 else -> "Off — direct only"
             },
         )
@@ -2496,6 +2502,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .putBoolean(KEY_USE_WIFI_AWARE, next.wifiAware)
             .putBoolean(KEY_USE_TCP_FALLBACK, next.tcpFallback)
             .putBoolean(KEY_USE_ENDPOINT_REFRESH, next.endpointRefresh)
+            .putBoolean(KEY_USE_IROH_DISCOVERY, next.irohDiscovery)
             .putBoolean(KEY_USE_STUN, next.stun)
             .apply()
         // Switching STUN on starts automatic measuring; switching it off stops
@@ -2544,7 +2551,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (!allowed) runCatching { link.close("disabled in connection settings") }
         }
         if ((next.relay || next.signaling) && enabledRelayUrls().isEmpty()) {
-            // Relay or relay discovery is on, so at least one server must be
+            // Relay or signaling is on, so at least one server must be
             // selectable. Fall back to the default regions rather than
             // binding with nothing.
             relayStore.setEnabledDefaults(defaultRelayKeys)
@@ -2584,7 +2591,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 "wifiDirect=${next.wifiDirect} wifiAware=${next.wifiAware} " +
                 "rendezvous=${next.rendezvous} iroh=${next.iroh} relay=${next.relay} " +
                 "signaling=${next.signaling} tcpFallback=${next.tcpFallback} " +
-                "endpointRefresh=${next.endpointRefresh} stun=${next.stun}",
+                "endpointRefresh=${next.endpointRefresh} " +
+                "irohDiscovery=${next.irohDiscovery} stun=${next.stun}",
         )
         refresh()
     }
@@ -4293,6 +4301,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_USE_WIFI_AWARE = "useWifiAware"
         private const val KEY_USE_TCP_FALLBACK = "useTcpFallback"
         private const val KEY_USE_ENDPOINT_REFRESH = "useEndpointRefresh"
+        private const val KEY_USE_IROH_DISCOVERY = "useIrohDiscovery"
         private const val KEY_USE_STUN = "useStun"
         private val IPV4 = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
         private const val PAIRING_WINDOW_MS = 6 * 60_000L

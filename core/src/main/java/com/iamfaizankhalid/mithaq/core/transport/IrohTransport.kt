@@ -14,6 +14,7 @@ import computer.iroh.Incoming
 import computer.iroh.RelayConfig
 import computer.iroh.RelayMode
 import computer.iroh.presetMinimal
+import computer.iroh.presetN0DisableRelay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -65,6 +66,7 @@ class IrohTransport(
     @Volatile private var lastLoggedTicket: String? = null
     @Volatile private var relayEnabled = false
     @Volatile private var relayUrls: List<String> = emptyList()
+    @Volatile private var discoveryEnabled = false
     @Volatile private var incomingCallback: ((IrohChannel) -> Unit)? = null
     @Volatile private var externalAddrs: Set<String> = emptySet()
     private val externalLock = Mutex()
@@ -152,13 +154,17 @@ class IrohTransport(
             computer.iroh.IrohAndroid.installAndroidContext(context)
             val key = loadOrCreateKey()
             val options = EndpointOptions(
-                // The n0 preset bundles DNS/pkarr address discovery.
-                // Mithaq exchanges tickets itself, so that discovery is
-                // redundant and its background publish/lookup traffic
-                // is what leaves the device without a user action.
-                // Minimal keeps the crypto provider; relayMode below
-                // still selects the default relays.
-                preset = presetMinimal(),
+                // Minimal keeps the crypto provider and disables n0
+                // DNS/pkarr discovery, which is the default: Mithaq
+                // exchanges tickets itself, and that discovery would publish
+                // and look up addresses in the background. When the user
+                // opts in, replay the n0 preset without its default relays
+                // (relayMode below still selects the explicit relay set).
+                preset = if (discoveryEnabled) {
+                    presetN0DisableRelay()
+                } else {
+                    presetMinimal()
+                },
                 secretKey = key,
                 alpns = listOf(ALPN),
                 relayMode = if (relayEnabled && relayUrls.isNotEmpty()) {
@@ -363,21 +369,36 @@ class IrohTransport(
     /** Relay currently selected by iroh, if any. */
     fun relayUrl(): String? = runCatching { endpoint?.addr()?.relayUrl() }.getOrNull()
 
-    /** Selects which relays may be used without dropping live connections. */
-    fun syncRelays(enabled: Boolean, urls: List<String>) {
-        val target = if (enabled) urls.distinct() else emptyList()
+    /**
+     * Selects which relays may be used and whether Iroh's n0 DNS/pkarr
+     * discovery is enabled. Both are bind-time settings, so a change recreates
+     * the endpoint without dropping other settings.
+     */
+    fun syncConfig(relayEnabled: Boolean, urls: List<String>, discovery: Boolean) {
+        val target = if (relayEnabled) urls.distinct() else emptyList()
         val previous = relayUrls
-        val modeChanged = target.isEmpty() != previous.isEmpty()
-        relayEnabled = enabled
+        val discoveryChanged = discovery != discoveryEnabled
+        val modeChanged = target.isEmpty() != previous.isEmpty() || discoveryChanged
+        this.relayEnabled = relayEnabled
         relayUrls = target
+        discoveryEnabled = discovery
+        if (discoveryChanged) {
+            log("iroh: address discovery ${if (discovery) "on" else "off"}")
+        }
         if (modeChanged) {
-            // Enabling or disabling relays changes how the endpoint binds, so the
-            // socket has to be recreated. Active streams keep their own sessions
-            // and rebound paths are picked up by the connection manager.
+            // Enabling or disabling relays or discovery changes how the
+            // endpoint binds, so the socket has to be recreated. Active
+            // streams keep their own sessions and rebound paths are picked up
+            // by the connection manager.
             val callback = incomingCallback
             scope.launch(Dispatchers.IO) {
                 if (running) {
-                    rebind("relay mode changed")
+                    rebind(
+                        when {
+                            discoveryChanged -> "address discovery changed"
+                            else -> "relay mode changed"
+                        },
+                    )
                 } else if (callback != null) {
                     start(callback)
                 }
