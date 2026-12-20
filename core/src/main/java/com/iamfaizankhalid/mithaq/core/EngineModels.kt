@@ -246,6 +246,13 @@ data class ConnectionOptions(
      * over plain TCP. This is the fallback for networks that block UDP.
      */
     val tcpFallback: Boolean = true,
+    /**
+     * Opt-in signed endpoint records on the public BitTorrent DHT. When on,
+     * this device publishes its current addresses for approved contacts and
+     * fetches a contact's fresh signed record only when a connection is being
+     * requested and its saved ticket did not answer. Off by default.
+     */
+    val endpointRefresh: Boolean = false,
     /** STUN is on by default; turning it off stops all probes immediately. */
     val stun: Boolean = true,
 )

@@ -20,6 +20,9 @@ import com.iamfaizankhalid.mithaq.core.contacts.RequestNotifier
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
+import com.iamfaizankhalid.mithaq.core.endpoint.DhtClient
+import com.iamfaizankhalid.mithaq.core.endpoint.EndpointDirectory
+import com.iamfaizankhalid.mithaq.core.endpoint.LocalEndpoint
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
@@ -34,6 +37,7 @@ import com.iamfaizankhalid.mithaq.core.net.NatDiagnosticsService
 import com.iamfaizankhalid.mithaq.core.net.NatTraversal
 import com.iamfaizankhalid.mithaq.core.net.StunServer
 import com.iamfaizankhalid.mithaq.core.net.StunStore
+import com.iamfaizankhalid.mithaq.core.net.TcpFallback
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
 import com.iamfaizankhalid.mithaq.core.session.PeerConnection
 import com.iamfaizankhalid.mithaq.core.session.PeerConnectionHost
@@ -131,6 +135,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         signaling = prefs.getBoolean(KEY_USE_SIGNALING, true),
         wifiAware = prefs.getBoolean(KEY_USE_WIFI_AWARE, true),
         tcpFallback = prefs.getBoolean(KEY_USE_TCP_FALLBACK, true),
+        endpointRefresh = prefs.getBoolean(KEY_USE_ENDPOINT_REFRESH, false),
         stun = prefs.getBoolean(KEY_USE_STUN, true),
     )
 
@@ -184,6 +189,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     @Volatile
     private var stunPublicAtEpochMs = 0L
     private val iroh = IrohTransport(appContext, scope, ::log)
+    private val endpointDht = DhtClient(log = { message -> log(message) })
+    private val endpointDirectory = EndpointDirectory(
+        identity = identity,
+        contacts = contacts,
+        dht = endpointDht,
+        log = ::log,
+    )
+    private var endpointPublishJob: Job? = null
     private val relayStore = RelayStore(appContext)
     private val builtInRelays: List<String> by lazy { iroh.defaultRelayServers() }
     /** Closest two regions, Asia Pacific and Europe, on until chosen. */
@@ -218,6 +231,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         wifiAware = wifiAware,
         iroh = iroh,
         localIrohTicket = { localIrohTicket() },
+        resolveEndpointRecord = { contact -> endpointDirectory.lookup(contact) },
         pairingOpen = ::pairingOpen,
         dropEnabled = { mithaqDrop },
         localCard = { inviteCode() },
@@ -481,6 +495,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             scope.launch {
                 if (iroh.awaitReady(30_000)) {
                     connections.broadcastEndpointInfo()
+                    publishEndpointRecords()
                 }
             }
         }
@@ -489,6 +504,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     fun stop() {
+        endpointPublishJob?.cancel()
+        endpointPublishJob = null
         pathWatchJob?.cancel()
         pathWatchJob = null
         stopTransportMonitor()
@@ -811,6 +828,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 connections.broadcastEndpointInfo()
                 delay(4_000)
                 connections.broadcastEndpointInfo()
+                publishEndpointRecords()
             }
         }
     }
@@ -979,6 +997,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (enabled) selected += key else selected -= key
         relayStore.setEnabledDefaults(selected)
         syncRelays()
+        publishEndpointRecords()
         refresh()
         return true
     }
@@ -988,6 +1007,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (!enabled && (options.relay || options.signaling) && enabledRelayUrls().size <= 1) return false
         if (!relayStore.setEnabled(url, enabled)) return false
         syncRelays()
+        publishEndpointRecords()
         refresh()
         return true
     }
@@ -997,6 +1017,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (added) {
             syncRelays()
             log("relays: saved $url")
+            publishEndpointRecords()
             refresh()
         }
         return added
@@ -1008,6 +1029,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             ensureRelaySelection()
             syncRelays()
             log("relays: removed $url")
+            publishEndpointRecords()
             refresh()
         }
         return removed
@@ -1493,6 +1515,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .put(KEY_USE_SIGNALING, options.signaling)
             .put(KEY_USE_WIFI_AWARE, options.wifiAware)
             .put(KEY_USE_TCP_FALLBACK, options.tcpFallback)
+            .put(KEY_USE_ENDPOINT_REFRESH, options.endpointRefresh)
             .put(KEY_USE_STUN, options.stun)
         return JSONObject()
             .put("mithaq", mithaq)
@@ -1523,6 +1546,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 signaling = values.optBoolean(KEY_USE_SIGNALING, options.signaling),
                 wifiAware = values.optBoolean(KEY_USE_WIFI_AWARE, options.wifiAware),
                 tcpFallback = values.optBoolean(KEY_USE_TCP_FALLBACK, options.tcpFallback),
+                endpointRefresh = values.optBoolean(
+                    KEY_USE_ENDPOINT_REFRESH,
+                    options.endpointRefresh,
+                ),
                 stun = values.optBoolean(KEY_USE_STUN, options.stun),
             )
             if (next != options) setConnectionOptions(next)
@@ -1677,6 +1704,49 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 .toString()
         }.getOrNull()
     }
+
+    /**
+     * Publishes this device's signed, short-lived endpoint record for each
+     * approved contact under that pair's DHT target. Only called on startup,
+     * after a network change and when the user turns the setting on; there is
+     * no timer and no background refresh.
+     */
+    private fun publishEndpointRecords() {
+        if (!options.endpointRefresh || !options.iroh) return
+        endpointPublishJob?.cancel()
+        endpointPublishJob = scope.launch(Dispatchers.IO) {
+            // Let a relay-mode or network-change rebind start before taking
+            // the ticket, otherwise the record would advertise the old socket.
+            delay(200)
+            if (!iroh.awaitReady(15_000)) {
+                log("endpoint refresh: iroh not ready; skipping publish")
+                return@launch
+            }
+            val ticket = localIrohTicket() ?: return@launch
+            val local = localEndpointPublication(ticket) ?: return@launch
+            endpointDirectory.publishAll(local)
+        }
+    }
+
+    private fun localEndpointPublication(ticket: String): LocalEndpoint? = runCatching {
+        val json = JSONObject(ticket)
+        val endpointId = json.getString("id")
+        val relay = json.optString("relay").takeIf { it.isNotEmpty() }
+        val addrs = buildList {
+            val array = json.optJSONArray("addrs") ?: JSONArray()
+            for (index in 0 until array.length()) {
+                add(array.optString(index))
+            }
+        }
+        val tcp = TcpFallback.endpoints(ticket).map { it.label() }
+        LocalEndpoint(
+            endpointId = endpointId,
+            relay = relay,
+            relays = if (options.relay || options.signaling) enabledRelayUrls() else emptyList(),
+            directAddresses = addrs,
+            tcpAddresses = tcp,
+        )
+    }.onFailure { log("endpoint refresh: could not read local ticket: ${it.message}") }.getOrNull()
 
     /**
      * Public addresses where the plain Mithaq TCP listener can be dialled:
@@ -2425,6 +2495,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .putBoolean(KEY_USE_SIGNALING, next.signaling)
             .putBoolean(KEY_USE_WIFI_AWARE, next.wifiAware)
             .putBoolean(KEY_USE_TCP_FALLBACK, next.tcpFallback)
+            .putBoolean(KEY_USE_ENDPOINT_REFRESH, next.endpointRefresh)
             .putBoolean(KEY_USE_STUN, next.stun)
             .apply()
         // Switching STUN on starts automatic measuring; switching it off stops
@@ -2492,12 +2563,27 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
         }
         connections.broadcastEndpointInfo()
+        if (next.endpointRefresh != previous.endpointRefresh ||
+            (next.endpointRefresh && (
+                next.iroh != previous.iroh ||
+                    next.relay != previous.relay ||
+                    next.signaling != previous.signaling
+                ))
+        ) {
+            if (!next.endpointRefresh) {
+                endpointPublishJob?.cancel()
+                endpointPublishJob = null
+            } else {
+                publishEndpointRecords()
+            }
+        }
         log(
             "settings: bluetooth=${next.bluetooth} " +
                 "bluetoothHighPower=${next.bluetoothHighPower} wifi=${next.wifi} " +
                 "wifiDirect=${next.wifiDirect} wifiAware=${next.wifiAware} " +
                 "rendezvous=${next.rendezvous} iroh=${next.iroh} relay=${next.relay} " +
-                "signaling=${next.signaling} tcpFallback=${next.tcpFallback} stun=${next.stun}",
+                "signaling=${next.signaling} tcpFallback=${next.tcpFallback} " +
+                "endpointRefresh=${next.endpointRefresh} stun=${next.stun}",
         )
         refresh()
     }
@@ -3609,6 +3695,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         notifier.cancel(contactId)
         if (approved) {
             personIdOf(contactId)?.let { persons.setBlocked(it, false) }
+            // A newly approved contact is a new pair target. Publish now so a
+            // cold connection later does not have to wait for an app restart.
+            publishEndpointRecords()
         }
         log("contact: ${if (approved) "allowed" else "denied"} $contactId")
         refresh()
@@ -4202,6 +4291,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_USE_SIGNALING = "useSignaling"
         private const val KEY_USE_WIFI_AWARE = "useWifiAware"
         private const val KEY_USE_TCP_FALLBACK = "useTcpFallback"
+        private const val KEY_USE_ENDPOINT_REFRESH = "useEndpointRefresh"
         private const val KEY_USE_STUN = "useStun"
         private val IPV4 = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
         private const val PAIRING_WINDOW_MS = 6 * 60_000L

@@ -195,6 +195,61 @@ no root/device split.
   key or contact ID. Each binding uses a random transaction ID from an
   ephemeral UDP port; the server learns only the NAT mapping.
 
+### Authenticated endpoint refresh (optional)
+
+- **Fresh addresses (DHT)** is an opt-in toggle in the Iroh settings screen
+  (`useEndpointRefresh`, off by default; included in settings export/import).
+  It requires Iroh and lets a cold contact replace a stale ticket without
+  waiting for an inbound session. No Mithaq server is involved and Iroh's
+  n0 DNS/pkarr discovery stays off.
+- Transport is the public BitTorrent Mainline DHT (BEP 5 + BEP 44 mutable
+  items) using public bootstrap routers
+  (`router.bittorrent.com`, `router.utorrent.com`, `dht.transmissionbt.com`,
+  `dht.libtorrent.org`, `router.bitcomet.com`). Queries are short-lived UDP
+  requests from ephemeral sockets; there is no listening socket, routing table,
+  background loop or periodic republish timer.
+- **Pairwise target.** Both sides compute the X25519 shared secret from their
+  identity keys and derive
+  `salt = HMAC-SHA256(shared, "mithaq-endpoint-v1" || lowContactIdBytes || highContactIdBytes)` (lower/upper ordered by ContactID bytes).
+  The DHT target is `SHA-1(publisherSigningKey || salt)`. The Ed25519 signing
+  public key is the BEP 44 `k`; `seq` is the record's `issuedAt` in
+  milliseconds; the signed BEP 44 value is the UTF-8 JSON record (bencoded
+  value limited to 1000 bytes).
+- **Signed record.** JSON fields `version=1`, `contactId`, `endpointId`,
+  `relay` (optional), `relays`, `addrs` (direct Iroh addresses), `tcp`
+  (public TCP fallback addresses), `issuedAt`, `expiresAt`, `signature`.
+  `signature` is Ed25519 by the publisher's identity signing key over the
+  domain-separated encoding `MTHQ-EP1` followed by all fields. Default TTL is
+  12 minutes (max 30). Only signed reachability data is published; no app
+  payload. [EndpointRecord.kt](../core/src/main/java/com/iamfaizankhalid/mithaq/core/endpoint/EndpointRecord.kt)
+  trims excess extras so the record stays under the BEP 44 value limit.
+- **Publishing.** When the option is on, the engine publishes for every
+  approved, non-blocked, paired contact with a signing key. Events are engine
+  start after Iroh is ready, network change/recovery after rebinding, relay
+  selection/options changes, and approval of a new contact. There is no timer
+  and no background refresh. A record older than its TTL is rejected by
+  receivers until the next publish event.
+- **On-demand lookup.** A DHT lookup runs only during an explicit connection
+  attempt, after a 1.5 s head start for local/cached paths, and is cancelled if
+  any other path wins. The lookup walks toward the target and accepts the
+  highest-sequence BEP 44 item whose key hashes to the target, whose BEP 44
+  signature and salt verify, and whose signed record matches the contact's
+  current signing key and ContactID, is not future-dated beyond 5 minutes, and
+  is not expired. A verified record's ticket (endpoint id, relay, relays,
+  direct and TCP addresses) replaces the contact's saved ticket for this and
+  later dials; any failure leaves the saved ticket untouched.
+- **Dialling order and budget.** The saved ticket continues to dial in
+  parallel. A fresh record dials its primary/direct candidates first and then
+  the publisher's other selected relays within a 26 s budget (8 s per fallback
+  relay). TCP fallback tries the saved ticket's public TCP addresses first; if
+  those fail and the lookup is still running it waits up to 8 s for a fresh
+  ticket and tries that once. A relayed live session still exchanges current
+  tickets and lets Iroh upgrade to direct.
+- **Diagnostics.** Successful lookups log
+  `endpoint refresh: <name> record age=..s expiresIn=..s relay=.. relays=..
+  addrs=.. tcp=.. nodes=.. <ms>ms`; rejections and no-record results log the
+  reason while the saved ticket stays in use.
+
 ### Pairing codes and rendezvous
 
 - Rendezvous (`rendezvous.wisp.mooo.com`) exists only for first-time pairing
@@ -461,6 +516,6 @@ contact-request approval with proof of work and rate limits, and the Mithaq UI
 (identity, contacts, requests, discovery, registered apps, activity log).
 
 Not yet: My devices (deferred; if built it is a group of separate identities),
-optional signed endpoint records on public infrastructure, routing across
+optional signed endpoint records on the public DHT (implemented above), routing across
 non-adjacent peers, persistent availability sync across restarts, per-app
 stream quotas, and per-app network permissions (see [`FUTURE.md`](FUTURE.md)).

@@ -69,6 +69,12 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   can reach. Iroh's own DNS/pkarr address discovery is disabled. STUN is on by
   default, sends no key or contact ID, and stops probing when turned off.
   Custom relays must use `https://`.
+- Optional **Fresh addresses (DHT)** (off by default) publishes a
+  short-lived signed reachability record for approved contacts on the public
+  BitTorrent Mainline DHT under a pairwise-salted target, and looks up a
+  contact's current record only when a connection is requested and saved
+  addresses fail. It uses no Mithaq server and runs no timer or background
+  refresh.
 - Invite codes carry the Iroh ticket when Iroh is on, so a contact can be
   added across the internet without any rendezvous server.
 - Short pairing codes are on by default. They need Rendezvous and Iroh, and
@@ -78,11 +84,11 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
 
 ## Documentation
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the current design,
-[`docs/FUTURE.md`](docs/FUTURE.md) for designs that are not implemented yet,
-including fresh peer addresses and per-app network permissions, and
-[`docs/IDEAS.md`](docs/IDEAS.md) for uncommitted ideas that are not tasks or
-plans.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the current design
+(including the opt-in DHT endpoint refresh), [`docs/FUTURE.md`](docs/FUTURE.md)
+for captured field failures, design notes and unimplemented work such as
+per-app network permissions, and [`docs/IDEAS.md`](docs/IDEAS.md) for
+uncommitted ideas that are not tasks or plans.
 
 ## Licence
 

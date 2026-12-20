@@ -374,6 +374,17 @@ internal fun IrohSettingsScreen(
                             engine.setConnectionOptions(state.options.copy(tcpFallback = it))
                         },
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    TransportToggle(
+                        title = "Fresh addresses (DHT)",
+                        subtitle = "Share a signed address record on the public BitTorrent DHT " +
+                            "and look up a contact's current address when saved addresses fail",
+                        enabled = state.options.endpointRefresh,
+                        available = state.options.iroh,
+                        onEnabled = {
+                            engine.setConnectionOptions(state.options.copy(endpointRefresh = it))
+                        },
+                    )
                 }
             }
             item {

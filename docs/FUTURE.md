@@ -1,23 +1,23 @@
 # Future work
 
-These are designs we have discussed but **not implemented**. Nothing here
-describes current behaviour; treat it as a plan that still needs approval and
-testing. For uncommitted ideas that are not tasks or plans, see
+These are captured field failures, design notes and plans. Sections marked
+**implemented** describe what landed; for the authoritative current behaviour
+see [`ARCHITECTURE.md`](ARCHITECTURE.md). Unimplemented sections still need
+approval and testing. For uncommitted ideas that are not tasks or plans, see
 [`IDEAS.md`](IDEAS.md).
 
-## Next in line: authenticated endpoint refresh (fresh peer addresses)
+## Authenticated endpoint refresh (fresh peer addresses)
 
-**Status:** partially implemented. Cached direct candidates, the last relay
-hint and on-demand retry backoff exist. The optional signed endpoint record on
-public DHT/pkarr/DNS is not implemented. Design reconciled with the
-phone-number identity model.
+**Status:** implemented in the working tree, opt-in and off by default. See
+[`ARCHITECTURE.md`](ARCHITECTURE.md#authenticated-endpoint-refresh-optional)
+for the current wire format and behaviour.
 **Field failure captured:** 2026-12-18 (see below).
 
-### Why this is next
+### Why this was needed
 
-Mithaq already has the internet transport pieces: Iroh QUIC, relay fallback,
+Mithaq already had the internet transport pieces: Iroh QUIC, relay fallback,
 STUN, PCP/NAT-PMP/UPnP, a fixed UDP port and a TCP fallback. The missing piece
-is not another transport. It is addressing.
+was addressing.
 
 A contact stores the Iroh ticket captured at pairing. That ticket contains the
 endpoint id, the relay URL and the direct addresses that were valid at the
@@ -27,12 +27,12 @@ rescue the connection, but then the path is relayed rather than direct. If
 relay is off or blocked, the contact can look unreachable even though both
 phones are online.
 
-The next milestone is to resolve a fresh, signed endpoint record on demand,
-using only public infrastructure (optional public DHT/pkarr/DNS), try the
-peer's current direct candidates first, keep relay as the fallback, and never
-poll or query infrastructure just because the app opened or in the background.
-Reachability order is: cached direct endpoints → LAN/Bluetooth/Wi-Fi Direct →
-optional signed public record → last relay hint → other selected relays.
+The added slice resolves a fresh, signed endpoint record on demand, using only
+the public BitTorrent Mainline DHT, tries the peer's current direct candidates
+first, keeps relay as the fallback, and never polls or queries infrastructure
+just because the app opened or in the background. Reachability order is:
+cached direct endpoints → LAN/Bluetooth/Wi-Fi Direct → optional signed public
+record → last relay hint → other selected relays.
 
 ### Field failure captured 2026-12-18
 
@@ -111,44 +111,72 @@ ticket/relay state, not the network being offline.
 
 ### Endpoint record
 
-A signed, short-lived record rather than an opaque ticket string:
+A signed, short-lived record published as a BEP 44 mutable item:
 
 ```text
-contactId, endpointId, relay, directAddresses, tcpAddresses,
+version, contactId, endpointId, relay, relays, addrs, tcp,
 issuedAt, expiresAt, signature
 ```
 
-- Signed with the identity's Ed25519 signing key and verified against the
-  contact's current signing key (plus rotation chain when applicable).
-- Short TTL, for example 10–15 minutes.
+- `signature` is Ed25519 by the publisher's identity signing key over a
+  domain-separated binary encoding (`MTHQ-EP1`, version, contact ID, endpoint
+  id, relay/relay list, direct addresses, TCP addresses, issued and expiry
+  times). The DHT item itself is also signed per BEP 44 with the signing key
+  over the salt, sequence number and value.
+- Verified against the contact's current signing key and ContactID. Expired,
+  future-dated, malformed or badly signed records are rejected and the saved
+  ticket is kept.
+- Short TTL: 12 minutes by default, capped at 30 minutes.
 - Reachability data only. It never contains application payload.
-- Expired or badly signed records are rejected and the last known relay hint or
-  cached direct endpoints are used.
+- The DHT lookup target is pairwise-salted: both sides derive the salt from
+  their X25519 shared secret and the two ContactIDs
+  (`HMAC-SHA256(shared, "mithaq-endpoint-v1" || lowId || highId)`), and the
+  target is `SHA1(publisherSigningKey || salt)`. DHT nodes see a per-pair
+  random target and salt, not the contact graph.
 
-### Flow
+### Flow (implemented)
 
-1. Only when a connection is actually requested, try the cached direct
-   endpoints learned from the last live session.
-2. Try LAN / Bluetooth / Wi-Fi Direct paths.
-3. If still unreachable and the user opted in, fetch the signed public record
-   on demand and verify its signature, rotation sequence and expiry.
-4. Try the record's direct candidates, then the last known relay hint, then
-   other selected relays.
-5. If the session starts relayed, exchange fresh endpoint information over
-   the live session and let Iroh attempt the direct upgrade.
-6. Never query relays, relays' APIs or endpoint records on app open, on a
-   timer, or in the background.
+1. A connection request starts the saved-ticket dial and nearby paths as
+   before.
+2. When the opt-in option is on and the contact has a signing key, an
+   on-demand DHT lookup starts after a short 1.5 s head start so a cached or
+   local path can win first. It is cancelled as soon as any path succeeds.
+3. The record's fresh ticket is dialled while the saved ticket remains the
+   fallback. A fresh record gets a bounded budget and its relays are tried in
+   order.
+4. TCP fallback first tries the saved ticket's public TCP addresses. If those
+   fail and the lookup is still running, it waits for the refreshed ticket and
+   tries that once.
+5. Publication happens only when the user opted in, and only on explicit
+   events: engine start, network change/recovery, relay selection changes, and
+   approval of a new contact. There is no timer, background refresh or
+   periodic query.
+6. A live session still exchanges fresh tickets and lets Iroh upgrade a
+   relayed path to direct.
 
 ### Lookup destination
 
 - No Mithaq-hosted endpoint server. The rendezvous server remains only for
   first-time pairing with a 6-character code and carries no traffic after
   pairing; it is never used for endpoint lookups.
-- Optional opt-in publication on public infrastructure: signed Iroh
-  pkarr/DNS or a public DHT record that the peer can verify without trusting
-  the infrastructure. Off by default.
-- No Mithaq server observes contact graph or endpoint refresh timing; a public
-  record contains only signed reachability data.
+- Publication is opt-in on the public BitTorrent DHT (BEP 5 + BEP 44 mutable
+  items) using public bootstrap routers. Mithaq does not use n0 Iroh
+  DNS/pkarr discovery.
+- No Mithaq server observes the contact graph or endpoint refresh timing; a
+  public record contains only signed reachability data.
+- DHT nodes necessarily see the publisher's key, salt, source address and
+  update timing. The pairwise salt prevents deriving who the contact is.
+
+### Limitations
+
+- The option is off by default. Both sides must have it on for a DHT record to
+  help a stale ticket.
+- Without a periodic timer, a record is only republished on the events above;
+  after its TTL a cold lookup rejects it and falls back to the saved ticket
+  until the next publish event.
+- Carriers or networks that block UDP or the DHT cannot use it; the saved
+  ticket and relay/TCP paths remain.
+- Contacts without a stored signing key cannot publish or verify records.
 
 ### What not to do
 
@@ -163,20 +191,6 @@ issuedAt, expiresAt, signature
   the peer may simply be offline.
 - Do not make the lookup mandatory. The saved ticket remains a fallback.
 
-### First slice
-
-Already in the working tree: cached direct candidates, last relay hint,
-on-demand dialing, and per-contact retry backoff.
-
-Remaining:
-
-1. Add the signed record and its TTL.
-2. Opt-in publication of the signed record on public DHT/pkarr/DNS only.
-3. Fetch on demand only when cached direct paths fail; never poll.
-4. Keep the last relay hint and other selected relays as fallback.
-
-No Mithaq-hosted lookup service. No background refresh or periodic query.
-
 ### Acceptance criteria
 
 - After one side changes from Wi-Fi to mobile data, the other side connects
@@ -188,12 +202,15 @@ No Mithaq-hosted lookup service. No background refresh or periodic query.
 
 ### Testing
 
+- Unit tests cover canonical bencode, BEP 44 signing/verification including
+  the published test vector, record sign/verify/tamper/expiry, pairwise salt
+  symmetry and contact separation, ticket conversion, record size trimming,
+  and a local fake-DHT publish/lookup round trip.
 - Two devices on different networks; move one from Wi-Fi to mobile data and
   connect.
 - Restart one device and connect from the saved contact.
 - Disable relay and verify a direct-only connection.
 - Test a symmetric-NAT pair and verify relay fallback.
-- Tamper with a signature and expire a record; verify both are rejected.
 - Confirm the pairwise token does not expose the contact graph.
 
 ## Identity backup and restore
@@ -242,8 +259,8 @@ Remaining follow-ups from this work (not blockers for the model above):
 - Contacts paired before signing keys existed learn the signing key on their
   next authenticated handshake; contacts that already lost that handshake
   opportunity may need to pair again for rotation support.
-- The optional signed endpoint record in the previous section remains future
-  work and must use public infrastructure only.
+- The optional signed endpoint record in the previous section is implemented
+  (opt-in, public DHT only); see `ARCHITECTURE.md`.
 
 ## Per-app network permissions
 

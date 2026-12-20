@@ -8,6 +8,7 @@ import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
+import com.iamfaizankhalid.mithaq.core.endpoint.EndpointRecord
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.identity.IdentityHandshake
@@ -82,6 +83,8 @@ class ConnectionManager(
     private val wifiAware: WifiAwareTransport,
     private val iroh: IrohTransport,
     private val localIrohTicket: () -> String?,
+    /** On-demand signed DHT endpoint lookup; null keeps the saved ticket only. */
+    private val resolveEndpointRecord: suspend (Contact) -> EndpointRecord? = { null },
     private val pairingOpen: () -> Boolean = { false },
     /** MithaqDrop is on: a nearby unknown phone may ask to connect. */
     private val dropEnabled: () -> Boolean = { false },
@@ -633,30 +636,67 @@ class ConnectionManager(
                 runCatching { dialBluetoothFallback(contact) }.getOrNull()
             }
         }
+        // On-demand signed endpoint lookup. It waits a moment so a local or
+        // cached path can win first, and it only runs while this connection
+        // request is alive. A cancelled or failed lookup falls back to the
+        // saved ticket. No lookup exists outside an explicit connection try.
+        val endpointRefresh: Deferred<EndpointRecord?>? = if (
+            options().iroh && options().endpointRefresh &&
+            contact.approved && !contact.blocked && !contact.unpaired &&
+            contact.signingKey != null
+        ) {
+            scope.async {
+                delay(ENDPOINT_REFRESH_DELAY_MS)
+                try {
+                    resolveEndpointRecord(contact)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    host.onLog(
+                        "endpoint refresh: lookup for ${contact.displayName} failed: " +
+                            (error.message ?: error.javaClass.simpleName),
+                    )
+                    null
+                }
+            }
+        } else {
+            null
+        }
         val internetAttempts = if (options().iroh) {
-            listOf(
-                scope.async {
-                    val ticket = contact.irohTicket ?: return@async null
-                    // A network that just came up often drops the first dial;
-                    // keep trying for as long as this attempt is allowed to run.
-                    var last: Exception? = null
-                    for (attempt in 0 until IROH_DIAL_ATTEMPTS) {
-                        try {
-                            return@async dialIroh(contact, ticket)
-                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                            if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
-                                throw cancelled
+            buildList {
+                add(
+                    scope.async {
+                        val ticket = contact.irohTicket ?: return@async null
+                        // A network that just came up often drops the first dial;
+                        // keep trying for as long as this attempt is allowed to run.
+                        var last: Exception? = null
+                        for (attempt in 0 until IROH_DIAL_ATTEMPTS) {
+                            try {
+                                return@async dialIroh(contact, ticket)
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
+                                    throw cancelled
+                                }
+                                last = cancelled
+                                if (attempt + 1 < IROH_DIAL_ATTEMPTS) delay(IROH_DIAL_BACKOFF_MS)
+                            } catch (error: Exception) {
+                                last = error
+                                if (attempt + 1 < IROH_DIAL_ATTEMPTS) delay(IROH_DIAL_BACKOFF_MS)
                             }
-                            last = cancelled
-                            if (attempt + 1 < IROH_DIAL_ATTEMPTS) delay(IROH_DIAL_BACKOFF_MS)
-                        } catch (error: Exception) {
-                            last = error
-                            if (attempt + 1 < IROH_DIAL_ATTEMPTS) delay(IROH_DIAL_BACKOFF_MS)
                         }
-                    }
-                    throw last ?: IOException("iroh dial failed")
-                },
-            )
+                        throw last ?: IOException("iroh dial failed")
+                    },
+                )
+                if (endpointRefresh != null) {
+                    add(
+                        scope.async {
+                            val record = endpointRefresh.await() ?: return@async null
+                            if (record.toTicket() == contact.irohTicket) return@async null
+                            dialIrohFromRecord(contact, record)
+                        },
+                    )
+                }
+            }
         } else {
             emptyList()
         }
@@ -665,7 +705,7 @@ class ConnectionManager(
                 scope.async {
                     // A fallback, not a race: give Iroh the first few seconds.
                     delay(TCP_FALLBACK_DELAY_MS)
-                    dialTcpFallback(contact)
+                    dialTcpFallbackWithRefresh(contact, contact.irohTicket, endpointRefresh)
                 },
             )
         } else {
@@ -712,6 +752,7 @@ class ConnectionManager(
                 return winner
             }
         } finally {
+            endpointRefresh?.cancel()
             all.forEach { it.cancel() }
         }
         noteReachabilityFailure(contact.contactId)
@@ -816,14 +857,134 @@ class ConnectionManager(
         return session
     }
 
+    private suspend fun awaitEndpointRefresh(
+        refresh: Deferred<EndpointRecord?>?,
+        timeoutMs: Long,
+    ): EndpointRecord? {
+        if (refresh == null) return null
+        return try {
+            withTimeoutOrNull(timeoutMs) { refresh.await() }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw cancelled
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Dials the fresh candidates from a verified signed record: its primary
+     * relay first, then the other selected relays the publisher currently
+     * homes on. Falling back to saved ticket/relay remains the caller's job.
+     */
+    private suspend fun dialIrohFromRecord(
+        contact: Contact,
+        record: EndpointRecord,
+    ): PeerConnection {
+        val ticket = record.toTicket()
+        val primary = record.relay
+        val deadline = System.currentTimeMillis() + FRESH_RECORD_BUDGET_MS
+        fun remaining(): Long = (deadline - System.currentTimeMillis()).coerceAtLeast(1_000L)
+        var last: Exception? = null
+        try {
+            return dialIroh(
+                contact,
+                ticket,
+                timeoutMs = minOf(IROH_DIAL_TIMEOUT_MS, remaining()),
+            )
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw cancelled
+            last = cancelled
+        } catch (error: Exception) {
+            last = error
+            host.onLog(
+                "iroh: ${contact.displayName} fresh record path failed: " +
+                    (error.message ?: error.javaClass.simpleName),
+            )
+        }
+        val relays = (listOfNotNull(primary) + record.relays).distinct()
+        for (relay in relays) {
+            if (relay == primary) continue
+            if (System.currentTimeMillis() >= deadline - MIN_FALLBACK_RELAY_MS) break
+            try {
+                return dialIroh(
+                    contact,
+                    ticket,
+                    relayOverride = relay,
+                    timeoutMs = minOf(IROH_FALLBACK_RELAY_TIMEOUT_MS, remaining()),
+                )
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw cancelled
+                last = cancelled
+            } catch (error: Exception) {
+                last = error
+                host.onLog(
+                    "iroh: ${contact.displayName} fallback relay $relay failed: " +
+                        (error.message ?: error.javaClass.simpleName),
+                )
+            }
+        }
+        throw last ?: IOException("fresh endpoint record had no usable path")
+    }
+
+    /**
+     * Tries the saved ticket's TCP addresses first. If that fails and an
+     * on-demand signed lookup is still running, waits for it and gives the
+     * refreshed public TCP addresses one more chance.
+     */
+    private suspend fun dialTcpFallbackWithRefresh(
+        contact: Contact,
+        savedTicket: String?,
+        refresh: Deferred<EndpointRecord?>?,
+    ): PeerConnection {
+        var savedError: Exception? = null
+        if (savedTicket != null) {
+            try {
+                return dialTcpFallback(contact, savedTicket)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw cancelled
+                savedError = cancelled
+            } catch (error: Exception) {
+                savedError = error
+            }
+        }
+        if (refresh == null) {
+            throw savedError ?: IOException("no public TCP address")
+        }
+        val record = awaitEndpointRefresh(refresh, TCP_REFRESH_WAIT_MS)
+        if (record == null) {
+            logEndpointRefreshTimeout(contact, savedError)
+            throw savedError ?: IOException("no public TCP address")
+        }
+        val fresh = record.toTicket()
+        if (fresh == savedTicket) {
+            throw savedError ?: IOException("no public TCP address")
+        }
+        return dialTcpFallback(contact, fresh)
+    }
+
+    private fun logEndpointRefreshTimeout(contact: Contact, savedError: Exception?) {
+        host.onLog(
+            "endpoint refresh: no fresh TCP ticket for ${contact.displayName} " +
+                "before fallback (${savedError?.message ?: "no saved TCP address"})",
+        )
+    }
+
     /** Dials a saved internet address ticket and authenticates as usual. */
     private suspend fun dialIroh(
         contact: Contact,
         ticket: String,
         relayOnly: Boolean = false,
+        relayOverride: String? = null,
+        timeoutMs: Long = IROH_DIAL_TIMEOUT_MS,
     ): PeerConnection {
         val channel = try {
-            iroh.dial(ticket, timeoutMs = 12_000, relayOnly = relayOnly)
+            iroh.dial(
+                ticket,
+                timeoutMs = timeoutMs,
+                relayOnly = relayOnly,
+                relayOverride = relayOverride,
+            )
         } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
             // withTimeout reports a timeout as cancellation; this is a normal
             // failed path, not a reason to cancel the whole connect attempt.
@@ -848,8 +1009,11 @@ class ConnectionManager(
      * Every physical network is tried because the default route is not always
      * the one that can reach the address.
      */
-    private suspend fun dialTcpFallback(contact: Contact): PeerConnection {
-        val endpoints = TcpFallback.endpoints(contact.irohTicket)
+    private suspend fun dialTcpFallback(
+        contact: Contact,
+        ticket: String? = contact.irohTicket,
+    ): PeerConnection {
+        val endpoints = TcpFallback.endpoints(ticket)
         if (endpoints.isEmpty()) throw IOException("no public TCP address")
         var last: Exception? = null
         val factories = networkCandidates().map { it.factory }
@@ -3148,6 +3312,12 @@ class ConnectionManager(
         private const val CONNECT_ATTEMPT_TIMEOUT_MS = 45_000L
         private const val IROH_DIAL_ATTEMPTS = 2
         private const val IROH_DIAL_BACKOFF_MS = 1_500L
+        private const val IROH_DIAL_TIMEOUT_MS = 12_000L
+        private const val IROH_FALLBACK_RELAY_TIMEOUT_MS = 8_000L
+        private const val FRESH_RECORD_BUDGET_MS = 26_000L
+        private const val MIN_FALLBACK_RELAY_MS = 2_000L
+        private const val ENDPOINT_REFRESH_DELAY_MS = 1_500L
+        private const val TCP_REFRESH_WAIT_MS = 8_000L
         private const val LOCAL_PREFERENCE_MS = 1_500L
         private const val REALTIME_STREAM_MS = 1_500L
         private const val BLE_FRESHNESS_MS = 15_000L

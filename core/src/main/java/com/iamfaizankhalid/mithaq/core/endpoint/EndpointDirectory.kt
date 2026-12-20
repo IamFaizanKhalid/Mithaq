@@ -1,0 +1,151 @@
+package com.iamfaizankhalid.mithaq.core.endpoint
+
+import com.iamfaizankhalid.mithaq.core.contacts.Contact
+import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.identity.Identity
+
+data class EndpointPublishResult(
+    val contacts: Int,
+    val stored: Int,
+)
+
+/**
+ * Publishes and resolves signed endpoint records on the public DHT.
+ *
+ * Publication is opt-in and happens only when the engine starts, the network
+ * changes or the user enables the setting. Lookups happen only when a
+ * connection is being attempted and its saved ticket did not answer. Nothing
+ * here runs on a timer or in the background.
+ */
+class EndpointDirectory(
+    private val identity: Identity,
+    private val contacts: ContactStore,
+    private val dht: DhtClient,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val log: (String) -> Unit = {},
+    private val recordTtlMs: Long = EndpointRecord.DEFAULT_TTL_MS,
+) {
+    private fun saltFor(contact: Contact): ByteArray? = runCatching {
+        EndpointLookup.pairwiseSalt(
+            ownContactId = identity.contactId,
+            peerContactId = contact.contactId,
+            ownPrivateKey = identity.privateKey,
+            peerPublicKey = contact.publicKey,
+        )
+    }.onFailure {
+        log("endpoint refresh: could not derive lookup token: ${it.message}")
+    }.getOrNull()
+
+    suspend fun publishAll(local: LocalEndpoint): EndpointPublishResult {
+        val issuedAt = clock()
+        val record = runCatching {
+            EndpointRecord.create(
+                identity = identity,
+                local = local,
+                issuedAt = issuedAt,
+                ttlMs = recordTtlMs,
+            )
+        }.onFailure {
+            log("endpoint refresh: could not build record: ${it.message}")
+        }.getOrNull() ?: return EndpointPublishResult(0, 0)
+        val value = record.toBytes()
+        if (Bencode.encode(value).size > Bep44.MAX_VALUE_BYTES) {
+            log("endpoint refresh: signed record is too large (${value.size} bytes)")
+            return EndpointPublishResult(0, 0)
+        }
+        var published = 0
+        var stored = 0
+        for (contact in contacts.all()) {
+            if (!contact.approved || contact.blocked || contact.unpaired) continue
+            if (contact.signingKey == null) continue
+            val salt = saltFor(contact) ?: continue
+            val target = EndpointLookup.dhtTarget(identity.signingPublicKey, salt)
+            val accepted = runCatching {
+                val signature = Bep44.sign(
+                    identity.signingPrivateKey,
+                    salt,
+                    issuedAt,
+                    value,
+                )
+                dht.putMutable(
+                    target = target,
+                    key = identity.signingPublicKey,
+                    salt = salt,
+                    seq = issuedAt,
+                    value = value,
+                    signature = signature,
+                )
+            }.onFailure {
+                log("endpoint refresh: publish for ${contact.displayName} failed: ${it.message}")
+            }.getOrDefault(0)
+            if (accepted > 0) {
+                published++
+                stored += accepted
+            }
+        }
+        if (published > 0) {
+            log(
+                "endpoint refresh: published current address for $published contact(s) " +
+                    "to $stored DHT node(s)",
+            )
+        }
+        return EndpointPublishResult(published, stored)
+    }
+
+    /**
+     * Fetches and verifies [contact]'s current signed record, saves the ticket
+     * for later dials and returns the record. Returns null on any lookup,
+     * signature, identity, age or expiry failure so the caller keeps using
+     * the saved ticket.
+     */
+    suspend fun lookup(contact: Contact): EndpointRecord? {
+        val signingKey = contact.signingKey
+        if (signingKey == null || signingKey.size != 32) {
+            log("endpoint refresh: ${contact.displayName} has no signing key")
+            return null
+        }
+        val salt = saltFor(contact) ?: return null
+        val target = EndpointLookup.dhtTarget(signingKey, salt)
+        val started = System.currentTimeMillis()
+        val outcome = dht.getMutable(target, signingKey, salt)
+        val elapsed = System.currentTimeMillis() - started
+        val value = outcome.value
+        if (value == null) {
+            log(
+                "endpoint refresh: no record for ${contact.displayName} " +
+                    "(${outcome.nodes} node(s), ${elapsed}ms)",
+            )
+            return null
+        }
+        val record = EndpointRecord.fromBytes(value.value)
+        if (record == null) {
+            log("endpoint refresh: rejected malformed record for ${contact.displayName}")
+            return null
+        }
+        val latest = contacts.get(contact.contactId) ?: return null
+        if (!latest.approved || latest.blocked || latest.unpaired) {
+            log("endpoint refresh: ignored record for ${contact.displayName}: contact changed")
+            return null
+        }
+        val now = clock()
+        val reason = record.rejectionReason(latest, now)
+        if (reason != null) {
+            log("endpoint refresh: rejected record for ${contact.displayName}: $reason")
+            return null
+        }
+        // The Noise handshake still authenticates the contact, so a changed
+        // Iroh endpoint id is safe and can be the very thing a reinstall or a
+        // restored endpoint key needs to fix.
+        val ticket = record.toTicket()
+        contacts.setIroh(contact.contactId, ticket)
+        val ageSeconds = ((now - record.issuedAt) / 1_000L).coerceAtLeast(0L)
+        val expiresInSeconds = ((record.expiresAt - now) / 1_000L).coerceAtLeast(0L)
+        log(
+            "endpoint refresh: ${contact.displayName} record age=${ageSeconds}s " +
+                "expiresIn=${expiresInSeconds}s relay=${record.relay ?: "none"} " +
+                "relays=${record.relays.size} addrs=${record.directAddresses.size} " +
+                "tcp=${record.tcpAddresses.size} nodes=${outcome.nodes} ${elapsed}ms",
+        )
+        return record
+    }
+}

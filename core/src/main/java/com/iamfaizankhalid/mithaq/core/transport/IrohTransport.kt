@@ -409,14 +409,19 @@ class IrohTransport(
         ticket: String,
         timeoutMs: Long,
         relayOnly: Boolean = false,
+        relayOverride: String? = null,
     ): IrohChannel = withTimeout(timeoutMs) {
         val address = parseAddress(ticket)
-        val target = if (relayOnly) {
-            val relay = address.relayUrl()
-                ?: throw IOException("contact has no relay address")
-            EndpointAddr(address.id(), relay, emptyList())
-        } else {
-            address
+        val target = when {
+            relayOnly -> {
+                val relay = relayOverride ?: address.relayUrl()
+                    ?: throw IOException("contact has no relay address")
+                EndpointAddr(address.id(), relay, emptyList())
+            }
+            relayOverride != null -> {
+                EndpointAddr(address.id(), relayOverride, address.directAddresses())
+            }
+            else -> address
         }
         while (true) {
             val bound: computer.iroh.Endpoint?
