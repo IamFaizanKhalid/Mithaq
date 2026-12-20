@@ -69,7 +69,7 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   lowest-latency relay it can reach. Iroh's own DNS/pkarr address discovery is
   off by default. STUN is on by default, sends no key or contact ID, and stops
   probing when turned off. Custom relays must use `https://`.
-- Settings > **Internet** combines Iroh, STUN, relay and pairing settings.
+- Settings > **Internet** is a menu with sub-screens for **Iroh**, **Discovery**, **Relay**, **Pairing** and **STUN**.
 - Under **Relay**, **Relay signaling** (on by default) lets the selected relays
   introduce a direct path even when Relay traffic is off; relayed traffic is
   still rejected in that case.

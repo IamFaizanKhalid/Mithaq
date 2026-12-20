@@ -207,8 +207,10 @@ no root/device split.
 
 ### Internet settings layout
 
-- Settings > Connectivity has one **Internet** entry that opens the combined
-  Iroh, STUN, relay and pairing screen.
+- Settings > Connectivity has one **Internet** entry. The Internet screen is
+  a menu with its own sub-screens: **Iroh**, **Discovery**, **Relay**,
+  **Pairing** and **STUN**, each showing a short status summary. The header
+  back arrow and system back return to the Internet menu before closing it.
 - **Iroh** contains the Iroh and TCP fallback switches.
 - **Discovery** contains **Fresh addresses (DHT)** (on by default; turning it
   off shows a warning first) and **Iroh address discovery** (Iroh's n0

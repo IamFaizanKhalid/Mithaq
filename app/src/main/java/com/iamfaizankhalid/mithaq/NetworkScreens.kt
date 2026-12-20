@@ -100,6 +100,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -327,6 +328,14 @@ internal fun WifiSettingsScreen(
     }
 }
 
+private enum class InternetPage(val title: String) {
+    IROH("Iroh"),
+    DISCOVERY("Discovery"),
+    RELAY("Relay"),
+    PAIRING("Pairing"),
+    STUN("STUN"),
+}
+
 @Composable
 internal fun InternetSettingsScreen(
     state: EngineSnapshot,
@@ -342,6 +351,7 @@ internal fun InternetSettingsScreen(
     var stunServerMenu by remember { mutableStateOf(false) }
     var confirmIrohDiscovery by remember { mutableStateOf(false) }
     var confirmDisableDht by remember { mutableStateOf(false) }
+    var page by remember { mutableStateOf<InternetPage?>(null) }
     val pairingServers = remember(revision) { engine.servers() }
     val selectedPairingServer = remember(revision) { engine.selectedServer() }
     val relayServers = remember(revision) { engine.relayServers() }
@@ -356,13 +366,96 @@ internal fun InternetSettingsScreen(
     val selectedStunServer = remember(revision) { engine.selectedStunServer() }
     val result = state.nat
 
-    ScreenDialog(onDismiss = onDismiss) {
-        ScreenHeader("Internet", onDismiss)
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+    val irohSummary = if (!state.options.iroh) {
+        "Off"
+    } else {
+        "On · direct connections" +
+            if (state.options.tcpFallback) " · TCP fallback on" else " · TCP fallback off"
+    }
+    val discoverySummary =
+        (if (state.options.endpointRefresh) "Fresh addresses on" else "Fresh addresses off") +
+            " · " +
+            (if (state.options.irohDiscovery) "Iroh discovery on" else "Iroh discovery off")
+    val relaySummary = when {
+        !state.options.iroh -> "Needs Iroh"
+        state.options.relay && state.options.signaling -> "On · Relay signaling on"
+        state.options.relay -> "On · Relay signaling off"
+        state.options.signaling -> "Traffic off · Relay signaling on"
+        else -> "Off"
+    }
+    val pairingStatus = if (selectedPairingServer != null) {
+        (if (state.options.rendezvous) "Rendezvous on" else "Rendezvous off") +
+            " · " + selectedPairingServer.substringAfter("://")
+    } else {
+        if (state.options.rendezvous) "Rendezvous on · no server" else "Rendezvous off · no server"
+    }
+    val pairingSummary = if (!state.options.iroh) "Needs Iroh" else pairingStatus
+    val stunSummary = if (state.options.stun) {
+        "On · " + (selectedStunServer?.label() ?: "no server")
+    } else {
+        "Off · no STUN requests"
+    }
+
+    ScreenDialog(
+        onDismiss = {
+            if (page == null) onDismiss() else page = null
+        },
+    ) {
+        val current = page
+        ScreenHeader(
+            current?.title ?: "Internet",
+            onBack = {
+                if (current == null) onDismiss() else page = null
+            },
+        )
+        key(current) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (current == null) {
+                    item {
+                        SettingsCard {
+                            SettingsLinkRow(
+                                title = "Iroh",
+                                subtitle = irohSummary,
+                                onClick = { page = InternetPage.IROH },
+                                iconRes = R.drawable.ic_globe,
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsLinkRow(
+                                title = "Discovery",
+                                subtitle = discoverySummary,
+                                onClick = { page = InternetPage.DISCOVERY },
+                                iconRes = R.drawable.ic_radar,
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsLinkRow(
+                                title = "Relay",
+                                subtitle = relaySummary,
+                                onClick = { page = InternetPage.RELAY },
+                                iconRes = R.drawable.ic_device_hub,
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsLinkRow(
+                                title = "Pairing",
+                                subtitle = pairingSummary,
+                                onClick = { page = InternetPage.PAIRING },
+                                iconRes = R.drawable.ic_qr_code,
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            SettingsLinkRow(
+                                title = "STUN",
+                                subtitle = stunSummary,
+                                onClick = { page = InternetPage.STUN },
+                                iconRes = R.drawable.ic_lan,
+                            )
+                        }
+                    }
+                } else {
+                    when (current) {
+                        InternetPage.IROH -> {
             item {
                 SectionLabel("Iroh")
                 SettingsCard {
@@ -384,6 +477,8 @@ internal fun InternetSettingsScreen(
                     )
                 }
             }
+                        }
+                        InternetPage.DISCOVERY -> {
             item {
                 SectionLabel("Discovery")
                 SettingsCard {
@@ -426,6 +521,8 @@ internal fun InternetSettingsScreen(
                     )
                 }
             }
+                        }
+                        InternetPage.PAIRING -> {
             item {
                 SectionLabel("Pairing")
                 SettingsCard {
@@ -558,6 +655,8 @@ internal fun InternetSettingsScreen(
                     }
                 }
             }
+                        }
+                        InternetPage.RELAY -> {
             item {
                 SectionLabel("Relay")
                 SettingsCard {
@@ -725,6 +824,8 @@ internal fun InternetSettingsScreen(
                     }
                 }
             }
+                        }
+                        InternetPage.STUN -> {
             item {
                 SectionLabel("STUN")
                 SettingsCard {
@@ -975,7 +1076,11 @@ internal fun InternetSettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            item { Spacer(Modifier.height(24.dp)) }
+                        }
+                    }
+                }
+                item { Spacer(Modifier.height(24.dp)) }
+            }
         }
     }
     if (confirmIrohDiscovery) {
