@@ -132,10 +132,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         rendezvous = prefs.getBoolean(KEY_USE_RENDEZVOUS, true),
         iroh = prefs.getBoolean(KEY_USE_IROH, true),
         relay = prefs.getBoolean(KEY_USE_RELAY, true),
-        signaling = prefs.getBoolean(KEY_USE_SIGNALING, true),
+        signaling = prefs.getBoolean(KEY_USE_SIGNALING, false),
         wifiAware = prefs.getBoolean(KEY_USE_WIFI_AWARE, true),
         tcpFallback = prefs.getBoolean(KEY_USE_TCP_FALLBACK, true),
-        endpointRefresh = prefs.getBoolean(KEY_USE_ENDPOINT_REFRESH, false),
+        endpointRefresh = prefs.getBoolean(KEY_USE_ENDPOINT_REFRESH, true),
         stun = prefs.getBoolean(KEY_USE_STUN, true),
     )
 
@@ -2240,7 +2240,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             when {
                 !options.iroh -> "Off — Iroh is disabled"
                 options.relay -> "On — fallback only"
-                options.signaling -> "Signaling only — no relay traffic"
+                options.signaling -> "Relay discovery only — no relay traffic"
                 else -> "Off — direct only"
             },
         )
@@ -2543,9 +2543,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
             if (!allowed) runCatching { link.close("disabled in connection settings") }
         }
-        if (next.relay && enabledRelayUrls().isEmpty()) {
-            // Relay is on, so at least one server must be selectable. Fall back
-            // to the default regions rather than binding with nothing.
+        if ((next.relay || next.signaling) && enabledRelayUrls().isEmpty()) {
+            // Relay or relay discovery is on, so at least one server must be
+            // selectable. Fall back to the default regions rather than
+            // binding with nothing.
             relayStore.setEnabledDefaults(defaultRelayKeys)
         }
         if (next.wifi != previous.wifi || next.wifiAware != previous.wifiAware) {

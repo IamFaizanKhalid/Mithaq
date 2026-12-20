@@ -230,11 +230,12 @@ data class ConnectionOptions(
      */
     val relay: Boolean = true,
     /**
-     * When Relay traffic is off, a relay may still introduce the two devices
-     * so they can try a direct path. Turning this off removes relay contact
-     * entirely and leaves direct addresses only.
+     * Relay discovery: a relay may introduce the two devices so they can try
+     * a direct path. It is implied while Relay traffic is on; when Relay
+     * traffic is off this is opt-in and uses the selected relays only for
+     * introduction. Turning it off leaves direct addresses and DHT.
      */
-    val signaling: Boolean = true,
+    val signaling: Boolean = false,
     /**
      * Wi-Fi Aware connects two nearby devices without a shared network or a
      * system invitation. It is a separate radio mode, so it has its own
@@ -247,12 +248,12 @@ data class ConnectionOptions(
      */
     val tcpFallback: Boolean = true,
     /**
-     * Opt-in signed endpoint records on the public BitTorrent DHT. When on,
+     * Signed endpoint records on the public BitTorrent DHT. On by default:
      * this device publishes its current addresses for approved contacts and
      * fetches a contact's fresh signed record only when a connection is being
-     * requested and its saved ticket did not answer. Off by default.
+     * requested and its saved ticket did not answer.
      */
-    val endpointRefresh: Boolean = false,
+    val endpointRefresh: Boolean = true,
     /** STUN is on by default; turning it off stops all probes immediately. */
     val stun: Boolean = true,
 )

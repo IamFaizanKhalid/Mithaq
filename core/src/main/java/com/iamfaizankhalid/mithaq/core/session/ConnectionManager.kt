@@ -2282,7 +2282,8 @@ class ConnectionManager(
                         // once the peer advertises an address we can reach.
                         // Retry with backoff; a working direct link stops the
                         // loop because the IROH standby then exists.
-                        val wantsDirect = interactive && options().signaling &&
+                        val wantsDirect = interactive &&
+                            (options().relay || options().signaling) &&
                             active.transport == PeerTransport.RELAY &&
                             ticket != null &&
                             now >= nextDirectAt &&

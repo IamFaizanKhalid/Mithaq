@@ -186,7 +186,11 @@ no root/device split.
   its background DNS traffic would leave the device without a user action.
 - Relay is on by default as a fallback. Only the selected relay servers are
   inserted; unchecked servers are never probed or used. Turning Relay off
-  leaves Iroh on direct paths only. Built-in
+  leaves Iroh on direct paths only unless **Use Iroh relay for discovery** is
+  on: then the selected relays only introduce the two devices so they can try
+  a direct path, and no relayed traffic is accepted. Relay discovery is
+  implied while Relay traffic is on and is opt-in (off by default) when it is
+  off. Built-in
   n0 relays are ordered nearest to Pakistan first (Singapore, Europe, US East,
   US West) and Asia Pacific plus Europe start selected. Iroh probes the
   selected set and homes on the lowest-latency relay. A running relay always
@@ -195,13 +199,25 @@ no root/device split.
   key or contact ID. Each binding uses a random transaction ID from an
   ephemeral UDP port; the server learns only the NAT mapping.
 
-### Authenticated endpoint refresh (optional)
+### Iroh settings layout
 
-- **Fresh addresses (DHT)** is an opt-in toggle in the Iroh settings screen
-  (`useEndpointRefresh`, off by default; included in settings export/import).
-  It requires Iroh and lets a cold contact replace a stale ticket without
-  waiting for an inbound session. No Mithaq server is involved and Iroh's
-  n0 DNS/pkarr discovery stays off.
+- **Iroh** contains the Iroh and TCP fallback switches.
+- **Discovery** contains **Fresh addresses (DHT)** (on by default) and
+  **Use Iroh relay for discovery** (implied while Relay traffic is on;
+  opt-in and off by default when Relay traffic is off).
+- **Pairing** contains Rendezvous and the pairing server selector
+  (`rendezvous.wisp.mooo.com` by default; custom `https://` servers can be
+  added).
+- **Relay** contains the Relay traffic switch, the active relay, and the
+  selectable relay server list.
+
+### Authenticated endpoint refresh (on by default)
+
+- **Fresh addresses (DHT)** is on by default under Iroh > Discovery
+  (`useEndpointRefresh`, included in settings export/import). Turning it off
+  stops publishing and lookups. It requires Iroh and lets a cold contact
+  replace a stale ticket without waiting for an inbound session. No Mithaq
+  server is involved and Iroh's n0 DNS/pkarr discovery stays off.
 - Transport is the public BitTorrent Mainline DHT (BEP 5 + BEP 44 mutable
   items) using public bootstrap routers
   (`router.bittorrent.com`, `router.utorrent.com`, `dht.transmissionbt.com`,
@@ -252,7 +268,8 @@ no root/device split.
 
 ### Pairing codes and rendezvous
 
-- Rendezvous (`rendezvous.wisp.mooo.com`) exists only for first-time pairing
+- Rendezvous (`rendezvous.wisp.mooo.com`, shown as the pairing server in the
+  Pairing section of Iroh settings) exists only for first-time pairing
   with a 6-character code. It requires Iroh and carries no traffic after
   pairing; it is never used for endpoint lookup or background refresh.
   Turning it off keeps invite codes and direct connections working.

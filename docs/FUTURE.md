@@ -8,7 +8,7 @@ approval and testing. For uncommitted ideas that are not tasks or plans, see
 
 ## Authenticated endpoint refresh (fresh peer addresses)
 
-**Status:** implemented in the working tree, opt-in and off by default. See
+**Status:** implemented and on by default. See
 [`ARCHITECTURE.md`](ARCHITECTURE.md#authenticated-endpoint-refresh-optional)
 for the current wire format and behaviour.
 **Field failure captured:** 2026-12-18 (see below).
@@ -138,7 +138,7 @@ issuedAt, expiresAt, signature
 
 1. A connection request starts the saved-ticket dial and nearby paths as
    before.
-2. When the opt-in option is on and the contact has a signing key, an
+2. When enabled (on by default) and the contact has a signing key, an
    on-demand DHT lookup starts after a short 1.5 s head start so a cached or
    local path can win first. It is cancelled as soon as any path succeeds.
 3. The record's fresh ticket is dialled while the saved ticket remains the
@@ -159,8 +159,8 @@ issuedAt, expiresAt, signature
 - No Mithaq-hosted endpoint server. The rendezvous server remains only for
   first-time pairing with a 6-character code and carries no traffic after
   pairing; it is never used for endpoint lookups.
-- Publication is opt-in on the public BitTorrent DHT (BEP 5 + BEP 44 mutable
-  items) using public bootstrap routers. Mithaq does not use n0 Iroh
+- Publication is on by default on the public BitTorrent DHT (BEP 5 + BEP 44
+  mutable items) using public bootstrap routers. Mithaq does not use n0 Iroh
   DNS/pkarr discovery.
 - No Mithaq server observes the contact graph or endpoint refresh timing; a
   public record contains only signed reachability data.
@@ -169,8 +169,8 @@ issuedAt, expiresAt, signature
 
 ### Limitations
 
-- The option is off by default. Both sides must have it on for a DHT record to
-  help a stale ticket.
+- Both sides must have Fresh addresses (DHT) enabled (on by default). If
+  either side turns it off, the saved ticket is used as before.
 - Without a periodic timer, a record is only republished on the events above;
   after its TTL a cold lookup rejects it and falls back to the saved ticket
   until the next publish event.
@@ -184,7 +184,8 @@ issuedAt, expiresAt, signature
   QUIC, UDP hole punching, relay fallback and path migration.
 - Do not make TCP fallback the main internet path. It is useful for IPv6 and
   port-mapped networks, but most mobile carriers block inbound TCP.
-- Do not publish endpoint records by default.
+- Do not add a timer or background republish, and never include application
+  payload in a published record.
 - Do not keep trying a direct address that has failed repeatedly; move it
   behind the relay until it is refreshed.
 - Do not treat a relay connection as proof that the direct address is bad;
@@ -260,7 +261,7 @@ Remaining follow-ups from this work (not blockers for the model above):
   next authenticated handshake; contacts that already lost that handshake
   opportunity may need to pair again for rotation support.
 - The optional signed endpoint record in the previous section is implemented
-  (opt-in, public DHT only); see `ARCHITECTURE.md`.
+  (on by default, public DHT only); see `ARCHITECTURE.md`.
 
 ## Per-app network permissions
 

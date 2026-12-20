@@ -374,7 +374,11 @@ internal fun IrohSettingsScreen(
                             engine.setConnectionOptions(state.options.copy(tcpFallback = it))
                         },
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+            item {
+                SectionLabel("Discovery")
+                SettingsCard {
                     TransportToggle(
                         title = "Fresh addresses (DHT)",
                         subtitle = "Share a signed address record on the public BitTorrent DHT " +
@@ -385,10 +389,27 @@ internal fun IrohSettingsScreen(
                             engine.setConnectionOptions(state.options.copy(endpointRefresh = it))
                         },
                     )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    val relayDiscoveryActive = state.options.relay || state.options.signaling
+                    TransportToggle(
+                        title = "Use Iroh relay for discovery",
+                        subtitle = when {
+                            !state.options.iroh -> "Needs Iroh"
+                            state.options.relay -> "Included while Relay traffic is on"
+                            state.options.signaling ->
+                                "Selected relays only introduce a direct path; no relay traffic"
+                            else -> "Opt-in — only direct addresses and DHT are used"
+                        },
+                        enabled = relayDiscoveryActive,
+                        available = state.options.iroh && !state.options.relay,
+                        onEnabled = {
+                            engine.setConnectionOptions(state.options.copy(signaling = it))
+                        },
+                    )
                 }
             }
             item {
-                SectionLabel("Rendezvous")
+                SectionLabel("Pairing")
                 SettingsCard {
                     TransportToggle(
                         title = "Rendezvous",
@@ -404,7 +425,7 @@ internal fun IrohSettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Column(Modifier.fillMaxWidth().padding(16.dp)) {
                         Text(
-                            "Discovery server",
+                            "Pairing server",
                             style = MaterialTheme.typography.bodyLarge,
                         )
                         Spacer(Modifier.height(4.dp))
@@ -483,7 +504,7 @@ internal fun IrohSettingsScreen(
                                     IconButton(onClick = {
                                         if (engine.removeServer(url)) {
                                             revision++
-                                            onNotify("Server removed")
+                                            onNotify("Pairing server removed")
                                         }
                                     }) {
                                         Icon(
@@ -499,7 +520,7 @@ internal fun IrohSettingsScreen(
                         OutlinedTextField(
                             value = newServer,
                             onValueChange = { newServer = it },
-                            label = { Text("Add discovery server") },
+                            label = { Text("Add pairing server") },
                             placeholder = { Text("https://example.com") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
@@ -511,7 +532,7 @@ internal fun IrohSettingsScreen(
                                 engine.selectServer(value)
                                 newServer = ""
                                 revision++
-                                onNotify("Server saved")
+                                onNotify("Pairing server saved")
                             } else {
                                 onNotify("Enter a full https:// address")
                             }
@@ -529,20 +550,6 @@ internal fun IrohSettingsScreen(
                         onEnabled = { engine.setConnectionOptions(state.options.copy(relay = it)) },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    TransportToggle(
-                        title = "Signaling",
-                        subtitle = if (state.options.relay) {
-                            "Use the relay to introduce a direct path"
-                        } else {
-                            "Use the relay only to introduce a direct path"
-                        },
-                        enabled = state.options.signaling,
-                        available = state.options.iroh,
-                        onEnabled = {
-                            engine.setConnectionOptions(state.options.copy(signaling = it))
-                        },
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     LongInfoRow("Active relay", engine.relayServer() ?: "None")
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Text(
@@ -553,14 +560,15 @@ internal fun IrohSettingsScreen(
                                     "and carry traffic as a last resort. Mithaq traffic stays " +
                                     "end-to-end encrypted either way."
                             state.options.signaling ->
-                                "Relay traffic is off. The selected relays only introduce the " +
-                                    "two devices so they can try a direct path; if no direct " +
-                                    "path opens, the connection is not made. Mithaq traffic " +
-                                    "stays end-to-end encrypted either way."
+                                "Relay traffic is off. Relay discovery is on: the selected " +
+                                    "relays only introduce the two devices so they can try a " +
+                                    "direct path; if no direct path opens, the connection is " +
+                                    "not made. Mithaq traffic stays end-to-end encrypted either " +
+                                    "way."
                             else ->
-                                "Relay and signaling are off. Only direct addresses are used, " +
-                                    "so two devices behind strict carrier NAT may not reach " +
-                                    "each other."
+                                "Relay traffic and relay discovery are off. Only direct " +
+                                    "addresses and DHT are used, so two devices behind strict " +
+                                    "carrier NAT may not reach each other."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -656,7 +664,7 @@ internal fun IrohSettingsScreen(
                     }
                     if (state.options.relay || state.options.signaling) {
                         Text(
-                            "At least one relay stays selected while Relay or Signaling is on.",
+                            "At least one relay stays selected while Relay or relay discovery is on.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
