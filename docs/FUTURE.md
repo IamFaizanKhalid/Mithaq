@@ -162,7 +162,7 @@ issuedAt, expiresAt, signature
 - Publication is on by default on the public BitTorrent DHT (BEP 5 + BEP 44
   mutable items) using public bootstrap routers. Iroh's n0 DNS/pkarr
   discovery is off by default and only used if separately enabled under
-  **Discovery**.
+  **Discovery** in Internet settings.
 - No Mithaq server observes the contact graph or endpoint refresh timing; a
   public record contains only signed reachability data.
 - DHT nodes necessarily see the publisher's key, salt, source address and

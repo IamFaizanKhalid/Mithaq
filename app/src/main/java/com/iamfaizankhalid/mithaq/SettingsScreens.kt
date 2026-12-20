@@ -192,8 +192,7 @@ internal fun SettingsScreen(
     onChangeName: () -> Unit,
     onNotify: (String) -> Unit,
     onOpenDiagnostics: () -> Unit,
-    onOpenNat: () -> Unit,
-    onOpenIroh: () -> Unit,
+    onOpenInternet: () -> Unit,
     onOpenBluetooth: () -> Unit,
     onOpenWifi: () -> Unit,
     onOpenBackup: () -> Unit,
@@ -409,22 +408,11 @@ internal fun SettingsScreen(
                     iconRes = R.drawable.ic_wifi,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                TransportToggle(
-                    title = "Iroh",
-                    subtitle = "Direct connections across networks; relay optional",
-                    enabled = state.options.iroh,
-                    onEnabled = { engine.setConnectionOptions(state.options.copy(iroh = it)) },
-                    onOpen = onOpenIroh,
+                SettingsLinkRow(
+                    title = "Internet",
+                    subtitle = "Iroh, STUN, relay and pairing",
+                    onClick = onOpenInternet,
                     iconRes = R.drawable.ic_globe,
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                TransportToggle(
-                    title = "STUN",
-                    subtitle = "Find this network's public address",
-                    enabled = state.options.stun,
-                    onEnabled = { engine.setConnectionOptions(state.options.copy(stun = it)) },
-                    onOpen = onOpenNat,
-                    iconRes = R.drawable.ic_radar,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingsLinkRow(

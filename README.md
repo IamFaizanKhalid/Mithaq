@@ -65,11 +65,12 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   servers the user selected. The built-in n0 list is ordered nearest to
   Pakistan first (Singapore, Europe, US East, US West); Asia Pacific and Europe
   start selected. Every server is individually selectable, and at least one
-  stays selected while Relay or Signaling is on. Iroh homes on the
+  stays selected while Relay or Relay signaling is on. Iroh homes on the
   lowest-latency relay it can reach. Iroh's own DNS/pkarr address discovery is
   off by default. STUN is on by default, sends no key or contact ID, and stops
   probing when turned off. Custom relays must use `https://`.
-- Under **Relay**, **Signaling** (on by default) lets the selected relays
+- Settings > **Internet** combines Iroh, STUN, relay and pairing settings.
+- Under **Relay**, **Relay signaling** (on by default) lets the selected relays
   introduce a direct path even when Relay traffic is off; relayed traffic is
   still rejected in that case.
 - Under **Discovery**, **Fresh addresses (DHT)** is on by default. It publishes
@@ -77,10 +78,11 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   BitTorrent Mainline DHT under a pairwise-salted target, and looks up a
   contact's current record only when a connection is requested and saved
   addresses fail. It uses no Mithaq server and runs no timer or background
-  refresh. **Iroh address discovery** is off by default; turning it on shows a
-  privacy warning and enables Iroh's public DNS/pkarr discovery, which
-  continuously publishes and looks up this device's addresses through Iroh's
-  infrastructure.
+  refresh. Turning it off shows a warning first; without it, stale saved
+  addresses can fail to connect. **Iroh address discovery** is off by default;
+  turning it on shows a privacy warning and enables Iroh's public DNS/pkarr
+  discovery, which continuously publishes and looks up this device's addresses
+  through Iroh's infrastructure.
 - Invite codes carry the Iroh ticket when Iroh is on, so a contact can be
   added across the internet without any rendezvous server.
 - Under **Pairing**, short pairing codes are on by default. They need
@@ -88,6 +90,8 @@ com.iamfaizankhalid.mithaq:sdk:0.2.0-m1
   way to reach this phone (a selected relay or a public direct address). The
   pairing server (`rendezvous.wisp.mooo.com` by default) only swaps the ticket
   for a code and carries no messages.
+- Under **STUN**, the STUN toggle, server list and last measurement live
+  alongside Iroh.
 
 ## Documentation
 

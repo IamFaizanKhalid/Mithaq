@@ -230,9 +230,10 @@ data class ConnectionOptions(
      */
     val relay: Boolean = true,
     /**
-     * When Relay traffic is off, a relay may still introduce the two devices
-     * so they can try a direct path. Turning this off removes relay contact
-     * entirely and leaves direct addresses only.
+     * Relay signaling: when Relay traffic is off, a relay may still introduce
+     * the two devices so they can try a direct path. Turning this off removes
+     * relay contact entirely and leaves direct addresses only. This is
+     * separate from Iroh's n0 address discovery (`irohDiscovery`).
      */
     val signaling: Boolean = true,
     /**

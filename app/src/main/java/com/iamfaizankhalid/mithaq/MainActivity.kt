@@ -303,8 +303,7 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     var contactNav by remember { mutableStateOf<List<ContactDestination>>(emptyList()) }
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
     var showDiagnostics by remember { mutableStateOf(false) }
-    var showNat by remember { mutableStateOf(false) }
-    var showIroh by remember { mutableStateOf(false) }
+    var showInternet by remember { mutableStateOf(false) }
     var showBluetoothSettings by remember { mutableStateOf(false) }
     var showWifiSettings by remember { mutableStateOf(false) }
     var showBackup by remember { mutableStateOf(false) }
@@ -853,8 +852,7 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 onChangeName = { showName = true },
                 onNotify = ::notify,
                 onOpenDiagnostics = { showDiagnostics = true },
-                onOpenNat = { showNat = true },
-                onOpenIroh = { showIroh = true },
+                onOpenInternet = { showInternet = true },
                 onOpenBluetooth = { showBluetoothSettings = true },
                 onOpenWifi = { showWifiSettings = true },
                 onOpenBackup = {
@@ -994,15 +992,6 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
 
     if (showDiagnostics) {
         DiagnosticsScreen(engine = engine, onDismiss = { showDiagnostics = false })
-    }
-
-    if (showNat) {
-        NatDiagnosticsScreen(
-            state = state,
-            engine = engine,
-            onDismiss = { showNat = false },
-            onNotify = ::notify,
-        )
     }
 
     if (showName) {
@@ -1168,11 +1157,11 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         )
     }
 
-    if (showIroh) {
-        IrohSettingsScreen(
+    if (showInternet) {
+        InternetSettingsScreen(
             state = state,
             engine = engine,
-            onDismiss = { showIroh = false },
+            onDismiss = { showInternet = false },
             onNotify = ::notify,
         )
     }

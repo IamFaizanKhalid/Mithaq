@@ -192,9 +192,11 @@ no root/device split.
   `relayMode` still applies only the explicitly selected relays.
 - Relay is on by default as a fallback. Only the selected relay servers are
   inserted; unchecked servers are never probed or used. Turning Relay off
-  leaves Iroh on direct paths only unless Signaling is on: then the selected
-  relays only introduce the two devices so they can try a direct path, and
-  relayed traffic is rejected. Signaling is on by default. Built-in
+  leaves Iroh on direct paths only unless Relay signaling is on: then the
+  selected relays only introduce the two devices so they can try a direct
+  path, and relayed traffic is rejected. Relay signaling is on by default and
+  is separate from Iroh address discovery: it does not publish or look up
+  addresses through Iroh's public service. Built-in
   n0 relays are ordered nearest to Pakistan first (Singapore, Europe, US East,
   US West) and Asia Pacific plus Europe start selected. Iroh probes the
   selected set and homes on the lowest-latency relay. A running relay always
@@ -203,26 +205,32 @@ no root/device split.
   key or contact ID. Each binding uses a random transaction ID from an
   ephemeral UDP port; the server learns only the NAT mapping.
 
-### Iroh settings layout
+### Internet settings layout
 
+- Settings > Connectivity has one **Internet** entry that opens the combined
+  Iroh, STUN, relay and pairing screen.
 - **Iroh** contains the Iroh and TCP fallback switches.
-- **Discovery** contains **Fresh addresses (DHT)** (on by default) and
-  **Iroh address discovery** (Iroh's n0 DNS/pkarr discovery; off by default,
-  with a privacy confirmation before enabling).
+- **Discovery** contains **Fresh addresses (DHT)** (on by default; turning it
+  off shows a warning first) and **Iroh address discovery** (Iroh's n0
+  DNS/pkarr discovery; off by default, with a privacy confirmation before
+  enabling).
 - **Pairing** contains Rendezvous and the pairing server selector
   (`rendezvous.wisp.mooo.com` by default; custom `https://` servers can be
   added).
-- **Relay** contains the Relay traffic switch, Signaling (on by default), the
-  active relay, and the selectable relay server list.
+- **Relay** contains the Relay traffic switch, Relay signaling (on by
+  default), the active relay, and the selectable relay server list.
+- **STUN** contains the STUN switch, the STUN server selector, and the last
+  measurement result.
 
 ### Authenticated endpoint refresh (on by default)
 
-- **Fresh addresses (DHT)** is on by default under Iroh > Discovery
-  (`useEndpointRefresh`, included in settings export/import). Turning it off
-  stops publishing and lookups. It requires Iroh and lets a cold contact
-  replace a stale ticket without waiting for an inbound session. No Mithaq
-  server is involved and Iroh's n0 DNS/pkarr discovery stays off unless
-  **Iroh address discovery** is separately enabled under Discovery.
+- **Fresh addresses (DHT)** is on by default under Settings > Internet >
+  Discovery (`useEndpointRefresh`, included in settings export/import).
+  Turning it off shows a warning and then stops publishing and lookups. It
+  requires Iroh and lets a cold contact replace a stale ticket without waiting
+  for an inbound session. No Mithaq server is involved and Iroh's n0 DNS/pkarr
+  discovery stays off unless **Iroh address discovery** is separately enabled
+  under Discovery.
 - Transport is the public BitTorrent Mainline DHT (BEP 5 + BEP 44 mutable
   items) using public bootstrap routers
   (`router.bittorrent.com`, `router.utorrent.com`, `dht.transmissionbt.com`,
@@ -274,7 +282,7 @@ no root/device split.
 ### Pairing codes and rendezvous
 
 - Rendezvous (`rendezvous.wisp.mooo.com`, shown as the pairing server in the
-  Pairing section of Iroh settings) exists only for first-time pairing
+  Pairing section of Internet settings) exists only for first-time pairing
   with a 6-character code. It requires Iroh and carries no traffic after
   pairing; it is never used for endpoint lookup or background refresh.
   Turning it off keeps invite codes and direct connections working.

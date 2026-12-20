@@ -328,19 +328,22 @@ internal fun WifiSettingsScreen(
 }
 
 @Composable
-internal fun IrohSettingsScreen(
+internal fun InternetSettingsScreen(
     state: EngineSnapshot,
     engine: MithaqEngine,
     onDismiss: () -> Unit,
     onNotify: (String) -> Unit,
 ) {
     var revision by remember { mutableStateOf(0) }
-    var newServer by remember { mutableStateOf("") }
+    var newPairingServer by remember { mutableStateOf("") }
     var newRelay by remember { mutableStateOf("") }
-    var serverMenu by remember { mutableStateOf(false) }
+    var newStunServer by remember { mutableStateOf("") }
+    var pairingServerMenu by remember { mutableStateOf(false) }
+    var stunServerMenu by remember { mutableStateOf(false) }
     var confirmIrohDiscovery by remember { mutableStateOf(false) }
-    val servers = remember(revision) { engine.servers() }
-    val selected = remember(revision) { engine.selectedServer() }
+    var confirmDisableDht by remember { mutableStateOf(false) }
+    val pairingServers = remember(revision) { engine.servers() }
+    val selectedPairingServer = remember(revision) { engine.selectedServer() }
     val relayServers = remember(revision) { engine.relayServers() }
     val defaultRelays = remember(revision) { engine.defaultRelayServers() }
     val defaultChecks = remember(revision, state.options.relay) {
@@ -349,15 +352,19 @@ internal fun IrohSettingsScreen(
     val relayChecks = remember(revision, state.options.relay) {
         relayServers.associateWith { engine.relayServerEnabled(it) }
     }
+    val stunServers = remember(revision) { engine.stunServers() }
+    val selectedStunServer = remember(revision) { engine.selectedStunServer() }
+    val result = state.nat
 
     ScreenDialog(onDismiss = onDismiss) {
-        ScreenHeader("Iroh", onDismiss)
+        ScreenHeader("Internet", onDismiss)
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
+                SectionLabel("Iroh")
                 SettingsCard {
                     TransportToggle(
                         title = "Iroh",
@@ -386,8 +393,14 @@ internal fun IrohSettingsScreen(
                             "and look up a contact's current address when saved addresses fail",
                         enabled = state.options.endpointRefresh,
                         available = state.options.iroh,
-                        onEnabled = {
-                            engine.setConnectionOptions(state.options.copy(endpointRefresh = it))
+                        onEnabled = { enabled ->
+                            if (enabled) {
+                                engine.setConnectionOptions(
+                                    state.options.copy(endpointRefresh = true),
+                                )
+                            } else {
+                                confirmDisableDht = true
+                            }
                         },
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -442,22 +455,22 @@ internal fun IrohSettingsScreen(
                         Spacer(Modifier.height(12.dp))
                         Box {
                             OutlinedButton(
-                                onClick = { serverMenu = true },
+                                onClick = { pairingServerMenu = true },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
-                                    selected?.substringAfter("://") ?: "Not selected",
+                                    selectedPairingServer?.substringAfter("://") ?: "Not selected",
                                     modifier = Modifier.weight(1f),
                                     textAlign = TextAlign.Start,
                                 )
                                 Text("▾")
                             }
                             DropdownMenu(
-                                expanded = serverMenu,
-                                onDismissRequest = { serverMenu = false },
+                                expanded = pairingServerMenu,
+                                onDismissRequest = { pairingServerMenu = false },
                                 modifier = Modifier.fillMaxWidth(0.9f),
                             ) {
-                                servers.forEach { url ->
+                                pairingServers.forEach { url ->
                                     DropdownMenuItem(
                                         text = {
                                             Column {
@@ -475,20 +488,20 @@ internal fun IrohSettingsScreen(
                                             }
                                         },
                                         trailingIcon = {
-                                            if (url == selected) {
+                                            if (url == selectedPairingServer) {
                                                 Text("✓", color = MaterialTheme.colorScheme.primary)
                                             }
                                         },
                                         onClick = {
                                             engine.selectServer(url)
-                                            serverMenu = false
+                                            pairingServerMenu = false
                                             revision++
                                         },
                                     )
                                 }
                             }
                         }
-                        val removable = servers.filterNot { engine.isDefaultServer(it) }
+                        val removable = pairingServers.filterNot { engine.isDefaultServer(it) }
                         if (removable.isNotEmpty()) {
                             Spacer(Modifier.height(12.dp))
                             Text(
@@ -523,8 +536,8 @@ internal fun IrohSettingsScreen(
                         }
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
-                            value = newServer,
-                            onValueChange = { newServer = it },
+                            value = newPairingServer,
+                            onValueChange = { newPairingServer = it },
                             label = { Text("Add pairing server") },
                             placeholder = { Text("https://example.com") },
                             singleLine = true,
@@ -532,10 +545,10 @@ internal fun IrohSettingsScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         Button(onClick = {
-                            val value = newServer.trim()
+                            val value = newPairingServer.trim()
                             if (engine.addServer(value)) {
                                 engine.selectServer(value)
-                                newServer = ""
+                                newPairingServer = ""
                                 revision++
                                 onNotify("Pairing server saved")
                             } else {
@@ -556,7 +569,7 @@ internal fun IrohSettingsScreen(
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     TransportToggle(
-                        title = "Signaling",
+                        title = "Relay signaling",
                         subtitle = if (state.options.relay) {
                             "Use the relay to introduce a direct path"
                         } else {
@@ -584,9 +597,9 @@ internal fun IrohSettingsScreen(
                                     "direct path opens, the connection is not made. Mithaq " +
                                     "traffic stays end-to-end encrypted either way."
                             else ->
-                                "Relay and signaling are off. Only direct addresses and " +
-                                    "DHT are used, so two devices behind strict carrier NAT " +
-                                    "may not reach each other."
+                                "Relay and relay signaling are off. Only direct addresses " +
+                                    "and DHT are used, so two devices behind strict carrier " +
+                                    "NAT may not reach each other."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -682,7 +695,7 @@ internal fun IrohSettingsScreen(
                     }
                     if (state.options.relay || state.options.signaling) {
                         Text(
-                            "At least one relay stays selected while Relay or Signaling is on.",
+                            "At least one relay stays selected while Relay or Relay signaling is on.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -712,65 +725,11 @@ internal fun IrohSettingsScreen(
                     }
                 }
             }
-            item { Spacer(Modifier.height(24.dp)) }
-        }
-    }
-    if (confirmIrohDiscovery) {
-        AlertDialog(
-            onDismissRequest = { confirmIrohDiscovery = false },
-            icon = { Icon(Icons.Filled.Warning, contentDescription = null) },
-            title = { Text("Enable Iroh address discovery?") },
-            text = {
-                Text(
-                    "This turns on Iroh's public DNS/pkarr discovery. While on, " +
-                        "Mithaq continuously publishes this device's endpoint address " +
-                        "and makes background lookups through Iroh's infrastructure, " +
-                        "even when you are not connecting to anyone. That exposes " +
-                        "your public address and that this device is online to Iroh's " +
-                        "service, and adds background traffic outside Mithaq's own " +
-                        "DHT. Mithaq does not need it for pairing or connections: " +
-                        "contacts exchange tickets and Fresh addresses (DHT) handles " +
-                        "stale addresses.",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmIrohDiscovery = false
-                    engine.setConnectionOptions(state.options.copy(irohDiscovery = true))
-                }) { Text("Enable anyway") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmIrohDiscovery = false }) { Text("Cancel") }
-            },
-        )
-    }
-}
-
-@Composable
-internal fun NatDiagnosticsScreen(
-    state: EngineSnapshot,
-    engine: MithaqEngine,
-    onDismiss: () -> Unit,
-    onNotify: (String) -> Unit,
-) {
-    var revision by remember { mutableStateOf(0) }
-    var newServer by remember { mutableStateOf("") }
-    var serverMenu by remember { mutableStateOf(false) }
-    val servers = remember(revision) { engine.stunServers() }
-    val selected = remember(revision) { engine.selectedStunServer() }
-    val result = state.nat
-
-    ScreenDialog(onDismiss = onDismiss) {
-        ScreenHeader("STUN", onDismiss)
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
             item {
+                SectionLabel("STUN")
                 SettingsCard {
                     TransportToggle(
-                        title = "Use STUN",
+                        title = "STUN",
                         subtitle = if (state.options.stun) {
                             "On — used only when a public address is needed"
                         } else {
@@ -783,7 +742,6 @@ internal fun NatDiagnosticsScreen(
                     )
                 }
             }
-
             item {
                 Text(
                     "STUN only asks the network what public address it shows. Mithaq " +
@@ -794,29 +752,28 @@ internal fun NatDiagnosticsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-
             item {
                 SectionLabel("STUN server")
                 SettingsCard {
                     Column(Modifier.fillMaxWidth().padding(16.dp)) {
                         Box {
                             OutlinedButton(
-                                onClick = { serverMenu = true },
+                                onClick = { stunServerMenu = true },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
-                                    selected?.label() ?: "Not selected",
+                                    selectedStunServer?.label() ?: "Not selected",
                                     modifier = Modifier.weight(1f),
                                     textAlign = TextAlign.Start,
                                 )
                                 Text("▾")
                             }
                             DropdownMenu(
-                                expanded = serverMenu,
-                                onDismissRequest = { serverMenu = false },
+                                expanded = stunServerMenu,
+                                onDismissRequest = { stunServerMenu = false },
                                 modifier = Modifier.fillMaxWidth(0.9f),
                             ) {
-                                servers.forEach { server ->
+                                stunServers.forEach { server ->
                                     DropdownMenuItem(
                                         text = {
                                             Column {
@@ -834,20 +791,20 @@ internal fun NatDiagnosticsScreen(
                                             }
                                         },
                                         trailingIcon = {
-                                            if (server.label() == selected?.label()) {
+                                            if (server.label() == selectedStunServer?.label()) {
                                                 Text("✓", color = MaterialTheme.colorScheme.primary)
                                             }
                                         },
                                         onClick = {
                                             engine.selectStunServer(server)
-                                            serverMenu = false
+                                            stunServerMenu = false
                                             revision++
                                         },
                                     )
                                 }
                             }
                         }
-                        val removable = servers.filterNot { it.builtIn }
+                        val removable = stunServers.filterNot { it.builtIn }
                         if (removable.isNotEmpty()) {
                             Spacer(Modifier.height(12.dp))
                             Text(
@@ -883,8 +840,8 @@ internal fun NatDiagnosticsScreen(
                         }
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
-                            value = newServer,
-                            onValueChange = { newServer = it },
+                            value = newStunServer,
+                            onValueChange = { newStunServer = it },
                             label = { Text("Add STUN server") },
                             placeholder = { Text("stun.example.com:3478") },
                             singleLine = true,
@@ -892,11 +849,11 @@ internal fun NatDiagnosticsScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         Button(onClick = {
-                            val value = newServer.trim()
+                            val value = newStunServer.trim()
                             val parsed = StunServer.parse(value)
                             if (parsed != null && engine.addStunServer(value)) {
                                 engine.selectStunServer(parsed)
-                                newServer = ""
+                                newStunServer = ""
                                 revision++
                                 onNotify("STUN server saved")
                             } else {
@@ -906,7 +863,6 @@ internal fun NatDiagnosticsScreen(
                     }
                 }
             }
-
             if (result != null) {
                 item {
                     SectionLabel("Last result")
@@ -1010,7 +966,6 @@ internal fun NatDiagnosticsScreen(
                     }
                 }
             }
-
             item {
                 Text(
                     "STUN can reveal this device's public address and how the router maps " +
@@ -1022,6 +977,61 @@ internal fun NatDiagnosticsScreen(
             }
             item { Spacer(Modifier.height(24.dp)) }
         }
+    }
+    if (confirmIrohDiscovery) {
+        AlertDialog(
+            onDismissRequest = { confirmIrohDiscovery = false },
+            icon = { Icon(Icons.Filled.Warning, contentDescription = null) },
+            title = { Text("Enable Iroh address discovery?") },
+            text = {
+                Text(
+                    "This turns on Iroh's public DNS/pkarr discovery. While on, " +
+                        "Mithaq continuously publishes this device's endpoint address " +
+                        "and makes background lookups through Iroh's infrastructure, " +
+                        "even when you are not connecting to anyone. That exposes " +
+                        "your public address and that this device is online to Iroh's " +
+                        "service, and adds background traffic outside Mithaq's own " +
+                        "DHT. Mithaq does not need it for pairing or connections: " +
+                        "contacts exchange tickets and Fresh addresses (DHT) handles " +
+                        "stale addresses.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmIrohDiscovery = false
+                    engine.setConnectionOptions(state.options.copy(irohDiscovery = true))
+                }) { Text("Enable anyway") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmIrohDiscovery = false }) { Text("Cancel") }
+            },
+        )
+    }
+    if (confirmDisableDht) {
+        AlertDialog(
+            onDismissRequest = { confirmDisableDht = false },
+            icon = { Icon(Icons.Filled.Warning, contentDescription = null) },
+            title = { Text("Turn off Fresh addresses (DHT)?") },
+            text = {
+                Text(
+                    "Fresh addresses (DHT) lets approved contacts find your current " +
+                        "signed address on the public BitTorrent DHT when their saved " +
+                        "ticket is stale. Turning it off stops publishing and looking " +
+                        "up fresh addresses. Contacts may then fail to connect when " +
+                        "saved addresses are stale and direct paths are blocked. Your " +
+                        "contacts and saved tickets are kept.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDisableDht = false
+                    engine.setConnectionOptions(state.options.copy(endpointRefresh = false))
+                }) { Text("Turn off anyway") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDisableDht = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 

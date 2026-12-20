@@ -2246,7 +2246,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             when {
                 !options.iroh -> "Off — Iroh is disabled"
                 options.relay -> "On — fallback only"
-                options.signaling -> "Signaling only — no relay traffic"
+                options.signaling -> "Relay signaling only — no relay traffic"
                 else -> "Off — direct only"
             },
         )
