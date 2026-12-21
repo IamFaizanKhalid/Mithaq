@@ -856,9 +856,16 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 onOpenBluetooth = { showBluetoothSettings = true },
                 onOpenWifi = { showWifiSettings = true },
                 onOpenBackup = {
-                    verifyDeviceThen(
-                        "Confirm it's you before showing your identity backup",
-                    ) { showBackup = true }
+                    val keyguard = context.getSystemService(KeyguardManager::class.java)
+                    if (keyguard?.isDeviceSecure == true) {
+                        verifyDeviceThen(
+                            "Confirm it's you before showing your identity backup",
+                        ) { showBackup = true }
+                    } else {
+                        // No device lock is configured; don't nag the user to
+                        // add one just to export a backup.
+                        showBackup = true
+                    }
                 },
                 onOpenRestore = { showRestore = true },
                 onImportPhoneContacts = { startPhoneImport() },
