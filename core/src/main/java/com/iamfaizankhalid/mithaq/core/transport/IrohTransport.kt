@@ -5,6 +5,7 @@ import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.net.addressHost
 import com.iamfaizankhalid.mithaq.core.net.sanitizeDialAddresses
 import com.iamfaizankhalid.mithaq.core.net.sanitizeTicketAddresses
+import computer.iroh.Accepting
 import computer.iroh.BiStream
 import computer.iroh.Connection
 import computer.iroh.EndpointAddr
@@ -673,6 +674,7 @@ class IrohTransport(
                 // Network changed mid-dial; retry on the rebound endpoint.
                 continue
             }
+            var channel: IrohChannel? = null
             try {
                 if (requireDirect) {
                     val remaining = (timeoutMs - (System.currentTimeMillis() - startedAt))
@@ -682,15 +684,22 @@ class IrohTransport(
                     }
                 }
                 val bi = conn.openBi()
-                val channel = IrohChannel(conn, bi, scope, log) { relayTrafficEnabled }
-                channel.logPaths()
-                channel.watchPaths()
-                if (!channel.enforceRelayPolicy()) {
+                val opened = IrohChannel(conn, bi, scope, log) { relayTrafficEnabled }
+                channel = opened
+                opened.logPaths()
+                opened.watchPaths()
+                if (!opened.enforceRelayPolicy()) {
                     throw IOException("relayed path disabled")
                 }
-                return@withTimeout channel
+                return@withTimeout opened
             } catch (error: Throwable) {
-                runCatching { conn.close(0L, "direct path unavailable".toByteArray()) }
+                val opened = channel
+                if (opened != null) {
+                    runCatching { opened.close() }
+                } else {
+                    runCatching { conn.close(0L, "direct path unavailable".toByteArray()) }
+                    runCatching { conn.destroy() }
+                }
                 throw error
             }
         }
@@ -773,16 +782,27 @@ class IrohTransport(
                 next
             } ?: return
             scope.launch(Dispatchers.IO) {
-                runCatching {
-                    val accepting = incoming.accept()
-                    if (!accepting.alpn().contentEquals(ALPN)) return@runCatching
-                    val conn = accepting.connect()
-                    val bi = conn.acceptBi()
-                    val channel = IrohChannel(conn, bi, scope, log) { relayTrafficEnabled }
+                var accepting: Accepting? = null
+                var conn: Connection? = null
+                try {
+                    val pending = incoming.accept()
+                    accepting = pending
+                    if (!pending.alpn().contentEquals(ALPN)) return@launch
+                    val connected = pending.connect()
+                    runCatching { pending.destroy() }
+                    accepting = null
+                    conn = connected
+                    val bi = connected.acceptBi()
+                    val channel = IrohChannel(connected, bi, scope, log) { relayTrafficEnabled }
+                    conn = null
                     channel.watchPaths()
                     onIncoming(channel)
-                }.onFailure {
-                    log("iroh: inbound failed: ${it.javaClass.simpleName}: ${it.message}")
+                } catch (error: Throwable) {
+                    log("iroh: inbound failed: ${error.javaClass.simpleName}: ${error.message}")
+                } finally {
+                    runCatching { accepting?.destroy() }
+                    runCatching { conn?.destroy() }
+                    runCatching { incoming.destroy() }
                 }
             }
         }
@@ -891,14 +911,14 @@ private suspend fun awaitDirectPath(
  */
 class IrohChannel(
     private val connection: Connection,
-    bi: BiStream,
+    private val stream: BiStream,
     private val scope: CoroutineScope,
     private val log: (String) -> Unit = {},
     /** Whether relay paths may carry this stream right now. */
     private val allowRelay: () -> Boolean = { true },
 ) : DuplexChannel {
-    private val send = bi.send()
-    private val recv = bi.recv()
+    private val send = stream.send()
+    private val recv = stream.recv()
     private val inbound = BytePipe()
     private val outbound = LinkedBlockingQueue<ByteArray>(256)
     private val closed = AtomicBoolean(false)
@@ -1062,10 +1082,16 @@ class IrohChannel(
         reader.cancel()
         val watch = pathWatch
         pathWatch = null
-        if (watch != null) {
-            scope.launch(Dispatchers.IO) { runCatching { watch.stop() } }
-        }
+        if (watch != null) runCatching { watch.destroy() }
         runCatching { connection.close(0L, "closed".toByteArray()) }
+        // Drop the native handles explicitly. Sending CONNECTION_CLOSE only
+        // tells QUIC to close; its Java wrappers and streams still hold arcs
+        // that keep the old endpoint's UDP socket bound until GC, which makes
+        // the next rebind fail to reclaim its fixed port.
+        runCatching { send.destroy() }
+        runCatching { recv.destroy() }
+        runCatching { stream.destroy() }
+        runCatching { connection.destroy() }
     }
 
     private companion object {

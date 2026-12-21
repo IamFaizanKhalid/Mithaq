@@ -781,6 +781,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         ) == true
     }
 
+    /** Whether any tracked non-VPN network currently carries internet. */
+    private fun hasPhysicalInternet(): Boolean =
+        synchronized(networkLock) { monitoredNetworks.isNotEmpty() }
+
     /**
      * True when the default network no longer claims internet access, which
      * means an iroh or relay session cannot send anything. The check is
@@ -805,7 +809,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         networkRecoveryJob?.cancel()
         networkRecoveryJob = scope.launch {
             delay(700)
-            val online = hasDefaultInternet()
+            // A VPN default network keeps reporting internet while its
+            // underlying Wi-Fi is gone. Wait for a real physical network
+            // before rebinding, or a Wi-Fi handoff tears down and recreates
+            // the endpoint once on loss and again on association.
+            val online = hasDefaultInternet() && hasPhysicalInternet()
             log("reachability: network changed ($reason), online=$online")
             var rebound = false
             if (started && options.iroh && online) {
