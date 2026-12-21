@@ -31,6 +31,7 @@ import com.iamfaizankhalid.mithaq.core.transport.ConnectionPathInfo
 import com.iamfaizankhalid.mithaq.core.transport.DuplexChannel
 import com.iamfaizankhalid.mithaq.core.transport.IrohChannel
 import com.iamfaizankhalid.mithaq.core.transport.IrohDialPolicy
+import com.iamfaizankhalid.mithaq.core.transport.IrohTicket
 import com.iamfaizankhalid.mithaq.core.transport.IrohTransport
 import com.iamfaizankhalid.mithaq.core.transport.TcpChannel
 import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
@@ -668,24 +669,7 @@ class ConnectionManager(
                 add(
                     scope.async {
                         val ticket = contact.irohTicket ?: return@async null
-                        // A network that just came up often drops the first dial;
-                        // keep trying for as long as this attempt is allowed to run.
-                        var last: Exception? = null
-                        for (attempt in 0 until IROH_DIAL_ATTEMPTS) {
-                            try {
-                                return@async dialIroh(contact, ticket)
-                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                                if (!kotlinx.coroutines.currentCoroutineContext().isActive) {
-                                    throw cancelled
-                                }
-                                last = cancelled
-                                if (attempt + 1 < IROH_DIAL_ATTEMPTS) delay(IROH_DIAL_BACKOFF_MS)
-                            } catch (error: Exception) {
-                                last = error
-                                if (attempt + 1 < IROH_DIAL_ATTEMPTS) delay(IROH_DIAL_BACKOFF_MS)
-                            }
-                        }
-                        throw last ?: IOException("iroh dial failed")
+                        dialIrohTicket(contact, ticket)
                     },
                 )
                 if (endpointRefresh != null) {
@@ -874,6 +858,56 @@ class ConnectionManager(
     }
 
     /**
+     * Dials a saved ticket. A network that just came up often drops the first
+     * dial, so the primary path is retried after one backoff. Extra relays in
+     * the ticket (for example from a signed record whose relay list arrived
+     * before its home relay) are tried between the two primary attempts.
+     */
+    private suspend fun dialIrohTicket(
+        contact: Contact,
+        ticket: String,
+    ): PeerConnection {
+        val relays = if (IrohDialPolicy.usesRelays(options())) {
+            IrohTicket.relays(ticket)
+        } else {
+            emptyList()
+        }
+        val deadline = System.currentTimeMillis() + IROH_TICKET_BUDGET_MS
+        fun remaining(): Long = (deadline - System.currentTimeMillis()).coerceAtLeast(1_000L)
+        var last: Exception? = null
+        suspend fun attempt(relayOverride: String? = null, timeoutMs: Long): PeerConnection? {
+            return try {
+                dialIroh(
+                    contact,
+                    ticket,
+                    relayOverride = relayOverride,
+                    timeoutMs = minOf(timeoutMs, remaining()),
+                )
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw cancelled
+                last = cancelled
+                null
+            } catch (error: Exception) {
+                last = error
+                null
+            }
+        }
+        attempt(timeoutMs = IROH_DIAL_TIMEOUT_MS)?.let { return it }
+        for (relay in relays.drop(1)) {
+            if (System.currentTimeMillis() >= deadline - MIN_FALLBACK_RELAY_MS) break
+            attempt(
+                relayOverride = relay,
+                timeoutMs = IROH_FALLBACK_RELAY_TIMEOUT_MS,
+            )?.let { return it }
+        }
+        if (System.currentTimeMillis() < deadline - MIN_FALLBACK_RELAY_MS) {
+            delay(minOf(IROH_DIAL_BACKOFF_MS, remaining()))
+            attempt(timeoutMs = IROH_DIAL_TIMEOUT_MS)?.let { return it }
+        }
+        throw last ?: IOException("iroh dial failed")
+    }
+
+    /**
      * Dials the fresh candidates from a verified signed record: its primary
      * relay first, then the other selected relays the publisher currently
      * homes on. Falling back to saved ticket/relay remains the caller's job.
@@ -883,7 +917,7 @@ class ConnectionManager(
         record: EndpointRecord,
     ): PeerConnection {
         val ticket = record.toTicket()
-        val primary = record.relay
+        val primary = IrohTicket.primaryRelay(ticket)
         val deadline = System.currentTimeMillis() + FRESH_RECORD_BUDGET_MS
         fun remaining(): Long = (deadline - System.currentTimeMillis()).coerceAtLeast(1_000L)
         var last: Exception? = null
@@ -904,7 +938,7 @@ class ConnectionManager(
             )
         }
         val relays = if (IrohDialPolicy.usesRelays(options())) {
-            (listOfNotNull(primary) + record.relays).distinct()
+            IrohTicket.relays(ticket)
         } else {
             emptyList()
         }
@@ -3353,11 +3387,11 @@ class ConnectionManager(
         // Hard cap for one full dial. Without it a stalled transport can hold
         // the contact in "Connecting…" far longer than a caller waits.
         private const val CONNECT_ATTEMPT_TIMEOUT_MS = 45_000L
-        private const val IROH_DIAL_ATTEMPTS = 2
         private const val IROH_DIAL_BACKOFF_MS = 1_500L
         private const val IROH_DIAL_TIMEOUT_MS = 12_000L
         private const val IROH_DIRECT_UPGRADE_WAIT_MS = 12_000L
         private const val IROH_FALLBACK_RELAY_TIMEOUT_MS = 8_000L
+        private const val IROH_TICKET_BUDGET_MS = 30_000L
         private const val FRESH_RECORD_BUDGET_MS = 26_000L
         private const val MIN_FALLBACK_RELAY_MS = 2_000L
         private const val ENDPOINT_REFRESH_DELAY_MS = 1_500L

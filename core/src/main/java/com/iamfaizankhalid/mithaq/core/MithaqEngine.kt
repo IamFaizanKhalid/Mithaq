@@ -1726,11 +1726,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (!options.endpointRefresh || !options.iroh) return
         endpointPublishJob?.cancel()
         endpointPublishJob = scope.launch(Dispatchers.IO) {
-            // Let a relay-mode or network-change rebind start before taking
-            // the ticket, otherwise the record would advertise the old socket.
-            delay(200)
             if (!iroh.awaitReady(15_000)) {
                 log("endpoint refresh: iroh not ready; skipping publish")
+                return@launch
+            }
+            // Never publish a relay-less record while Iroh is still waiting
+            // to attach its home relay; peers would overwrite their saved
+            // ticket and stop dialling the relay.
+            if (!iroh.awaitPublishReady(15_000)) {
+                log("endpoint refresh: relay not attached; skipping publish")
                 return@launch
             }
             val ticket = localIrohTicket() ?: return@launch

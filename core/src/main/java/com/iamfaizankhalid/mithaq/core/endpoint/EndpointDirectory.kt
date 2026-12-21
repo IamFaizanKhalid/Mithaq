@@ -3,6 +3,7 @@ package com.iamfaizankhalid.mithaq.core.endpoint
 import com.iamfaizankhalid.mithaq.core.contacts.Contact
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.transport.IrohTicket
 
 data class EndpointPublishResult(
     val contacts: Int,
@@ -136,7 +137,14 @@ class EndpointDirectory(
         // The Noise handshake still authenticates the contact, so a changed
         // Iroh endpoint id is safe and can be the very thing a reinstall or a
         // restored endpoint key needs to fix.
-        val ticket = record.toTicket()
+        val recordTicket = record.toTicket()
+        val ticket = IrohTicket.preserveRelays(recordTicket, latest.irohTicket)
+        if (ticket != recordTicket) {
+            log(
+                "endpoint refresh: ${contact.displayName} record has no relay; " +
+                    "keeping the previously saved relay",
+            )
+        }
         contacts.setIroh(contact.contactId, ticket)
         val ageSeconds = ((now - record.issuedAt) / 1_000L).coerceAtLeast(0L)
         val expiresInSeconds = ((record.expiresAt - now) / 1_000L).coerceAtLeast(0L)

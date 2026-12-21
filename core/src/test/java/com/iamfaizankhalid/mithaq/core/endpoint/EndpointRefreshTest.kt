@@ -3,6 +3,7 @@ package com.iamfaizankhalid.mithaq.core.endpoint
 import com.iamfaizankhalid.mithaq.core.contacts.Contact
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.transport.IrohTicket
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -235,6 +236,67 @@ class EndpointRefreshTest {
                 clock = { now + EndpointRecord.DEFAULT_TTL_MS + 1_000 },
             )
             assertNull(expiredDirectory.lookup(bobDirectory.contacts.get(alice.contactId)!!))
+        }
+    }
+
+    @Test
+    fun lookupPreservesPreviousRelayWhenFreshRecordHasNoRelay() = runBlocking {
+        val alice = Identity.generate()
+        val bob = Identity.generate()
+        val aliceDirectory = DirectoryFixture(alice)
+        val bobDirectory = DirectoryFixture(bob)
+        FakeDht().use { dht ->
+            val client = DhtClient(
+                bootstrap = listOf("127.0.0.1" to dht.port),
+                allowPrivateNodes = true,
+                queryTimeoutMs = 500,
+                overallTimeoutMs = 2_000,
+            )
+            var clock = now
+            val aliceNode = EndpointDirectory(
+                identity = alice,
+                contacts = aliceDirectory.contacts,
+                dht = client,
+                clock = { clock },
+            )
+            val bobNode = EndpointDirectory(
+                identity = bob,
+                contacts = bobDirectory.contacts,
+                dht = client,
+                clock = { clock },
+            )
+            aliceDirectory.contacts.upsert(contactFor(bob, approved = true))
+            bobDirectory.contacts.upsert(contactFor(alice, approved = true))
+
+            val initial = LocalEndpoint(
+                endpointId = "cd".repeat(32),
+                relay = "https://aps1.relay.example/",
+                relays = listOf("https://euc1.relay.example/"),
+                directAddresses = listOf("203.0.113.10:47822"),
+                tcpAddresses = emptyList(),
+            )
+            assertTrue(aliceNode.publishAll(initial).stored >= 1)
+            assertNotNull(bobNode.lookup(bobDirectory.contacts.get(alice.contactId)!!))
+
+            clock += 1_000L
+            val relayless = initial.copy(
+                relay = null,
+                relays = emptyList(),
+                directAddresses = listOf("203.0.113.11:47822"),
+            )
+            assertTrue(aliceNode.publishAll(relayless).stored >= 1)
+            val record = bobNode.lookup(bobDirectory.contacts.get(alice.contactId)!!)
+            assertNotNull(record)
+            assertNull(record!!.relay)
+
+            val savedTicket = bobDirectory.contacts.get(alice.contactId)!!.irohTicket
+            assertEquals(
+                listOf("https://aps1.relay.example/", "https://euc1.relay.example/"),
+                IrohTicket.relays(savedTicket),
+            )
+            val savedAddrs = JSONObject(savedTicket!!).getJSONArray("addrs")
+            assertEquals(1, savedAddrs.length())
+            assertEquals("203.0.113.11:47822", savedAddrs.getString(0))
         }
     }
 

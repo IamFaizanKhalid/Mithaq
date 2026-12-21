@@ -63,6 +63,9 @@ class IrohTransport(
     @Volatile private var ready = CompletableDeferred<Boolean>()
     @Volatile private var endpoint: computer.iroh.Endpoint? = null
     @Volatile private var endpointStop: CompletableDeferred<Unit>? = null
+    /** Bumped whenever a bind-time setting changes and a rebind is required. */
+    @Volatile private var configRevision = 0L
+    @Volatile private var endpointRevision = -1L
     private val activeDials = AtomicInteger(0)
     private var acceptJob: Job? = null
     @Volatile private var running = false
@@ -131,6 +134,7 @@ class IrohTransport(
                     oldFallback = relayFallbackJob
                     endpoint = null
                     endpointStop = null
+                    endpointRevision = -1L
                     acceptJob = null
                     relayFallbackJob = null
                     relayFallbackActive = false
@@ -165,6 +169,7 @@ class IrohTransport(
         return try {
             computer.iroh.IrohAndroid.installAndroidContext(context)
             val key = loadOrCreateKey()
+            val revision = configRevision
             val selectedRelays = if (relayEnabled) relayUrls else emptyList()
             val bootstrapRelays = when {
                 selectedRelays.isEmpty() -> emptyList()
@@ -229,6 +234,7 @@ class IrohTransport(
                 } else {
                     endpoint = bound
                     endpointStop = stop
+                    endpointRevision = revision
                     relayFallbackActive = fallbackNow && RelayPolicy.preferred(selectedRelays) != null
                     relayFallbackJob?.cancel()
                     relayFallbackJob = null
@@ -360,6 +366,69 @@ class IrohTransport(
         }
     }
 
+    /**
+     * Waits until the endpoint matches the latest bind-time configuration and,
+     * when relays are enabled, has attached to a home relay. A freshly bound
+     * endpoint can report no relay for the first few seconds; publishing its
+     * signed record in that window makes peers discard relay reachability.
+     * This is a bounded local state check inside the publish job, not a
+     * background refresh.
+     */
+    suspend fun awaitPublishReady(timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val bound: computer.iroh.Endpoint?
+            val stop: CompletableDeferred<Unit>?
+            val current: Boolean
+            val relaysExpected: Boolean
+            synchronized(stateLock) {
+                bound = endpoint
+                stop = endpointStop
+                current = bound != null && stop != null && endpointRevision == configRevision
+                relaysExpected = relayEnabled
+            }
+            if (current && bound != null && stop != null) {
+                if (!relaysExpected) return true
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0) return false
+                // addr().relayUrl() can name a configured relay before the
+                // connection to it succeeds. online() resolves only once a
+                // usable home relay is actually attached.
+                val online = withTimeoutOrNull(remaining) {
+                    coroutineScope {
+                        val readyJob = async {
+                            try {
+                                bound.online()
+                                true
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Throwable) {
+                                false
+                            }
+                        }
+                        val retiredJob = async {
+                            stop.await()
+                            false
+                        }
+                        try {
+                            select<Boolean> {
+                                readyJob.onAwait { it }
+                                retiredJob.onAwait { false }
+                            }
+                        } finally {
+                            readyJob.cancel()
+                            retiredJob.cancel()
+                        }
+                    }
+                } ?: false
+                if (online && endpoint === bound && endpointRevision == configRevision) return true
+            }
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) return false
+            delay(minOf(PUBLISH_READY_POLL_MS, remaining))
+        }
+    }
+
     /** A self-contained address ticket that another device can dial directly. */
     fun ticket(): String? {
         val bound = endpoint ?: return null
@@ -370,10 +439,13 @@ class IrohTransport(
                 externalAddrs.mapTo(HashSet()) { addressHost(it) },
             )
             val relay = addr.relayUrl()
+            val candidates = (listOfNotNull(relay) + if (relayEnabled) relayUrls else emptyList())
+                .distinct()
             val ticket = JSONObject()
                 .put("id", addr.id().toString())
                 .apply {
-                    relay?.let { put("relay", it) }
+                    candidates.firstOrNull()?.let { put("relay", it) }
+                    if (candidates.size > 1) put("relays", JSONArray(candidates.drop(1)))
                     put("addrs", JSONArray(direct))
                 }
                 .toString()
@@ -381,7 +453,7 @@ class IrohTransport(
             // ticket only when it changes so a stale direct address is visible.
             if (ticket != lastLoggedTicket) {
                 lastLoggedTicket = ticket
-                log("iroh: ticket relay=${relay ?: "none"} addrs=$direct")
+                log("iroh: ticket relay=${candidates.firstOrNull() ?: "none"} addrs=$direct")
             }
             ticket
         }.getOrNull()
@@ -466,16 +538,23 @@ class IrohTransport(
         relayTrafficEnabled: Boolean = relayEnabled,
     ) {
         val target = if (relayEnabled) urls.distinct() else emptyList()
-        val previous = relayUrls
-        val discoveryChanged = discovery != discoveryEnabled
-        val preferredChanged =
-            RelayPolicy.preferred(previous) != RelayPolicy.preferred(target)
-        val modeChanged = target.isEmpty() != previous.isEmpty() ||
-            discoveryChanged || preferredChanged
-        this.relayEnabled = relayEnabled
-        this.relayTrafficEnabled = relayTrafficEnabled
-        relayUrls = target
-        discoveryEnabled = discovery
+        var previous: List<String> = emptyList()
+        var discoveryChanged = false
+        var preferredChanged = false
+        var modeChanged = false
+        synchronized(stateLock) {
+            previous = relayUrls
+            discoveryChanged = discovery != discoveryEnabled
+            preferredChanged =
+                RelayPolicy.preferred(previous) != RelayPolicy.preferred(target)
+            modeChanged = target.isEmpty() != previous.isEmpty() ||
+                discoveryChanged || preferredChanged
+            this.relayEnabled = relayEnabled
+            this.relayTrafficEnabled = relayTrafficEnabled
+            relayUrls = target
+            discoveryEnabled = discovery
+            if (modeChanged) configRevision++
+        }
         if (discoveryChanged) {
             log("iroh: address discovery ${if (discovery) "on" else "off"}")
         }
@@ -642,6 +721,7 @@ class IrohTransport(
             oldFallback = relayFallbackJob
             endpoint = null
             endpointStop = null
+            endpointRevision = -1L
             acceptJob = null
             relayFallbackJob = null
             relayFallbackActive = false
@@ -698,7 +778,7 @@ class IrohTransport(
         val json = runCatching { JSONObject(trimmed) }.getOrNull()
             ?: return EndpointAddr(EndpointId.fromString(trimmed), null, emptyList())
         val id = EndpointId.fromString(json.getString("id"))
-        val relay = json.optString("relay").takeIf { it.isNotEmpty() }
+        val relay = IrohTicket.relays(json).firstOrNull()
         val advertised = buildList {
             val array = json.optJSONArray("addrs") ?: JSONArray()
             for (i in 0 until array.length()) add(array.optString(i))
@@ -743,6 +823,9 @@ class IrohTransport(
 
         /** Grace period for aps1 before other selected relays are added. */
         const val PREFERRED_RELAY_FALLBACK_MS = 5_000L
+
+        /** Local bind/relay check interval while publishing an endpoint record. */
+        private const val PUBLISH_READY_POLL_MS = 100L
     }
 }
 
