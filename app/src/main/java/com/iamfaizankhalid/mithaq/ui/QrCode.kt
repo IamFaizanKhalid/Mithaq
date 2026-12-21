@@ -120,24 +120,30 @@ private fun ScanningFrame() {
     }
 }
 
+/** Whether [content] fits in a QR code at the default error correction level. */
+fun qrFits(content: String): Boolean =
+    runCatching { QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, 64, 64) }.isSuccess
+
 /** Renders text as a QR bitmap. */
 @Composable
 fun QrCodeImage(content: String, size: Dp = 260.dp) {
     val bitmap = remember(content) {
-        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, 512, 512)
-        val pixels = IntArray(matrix.width * matrix.height)
-        for (y in 0 until matrix.height) {
-            for (x in 0 until matrix.width) {
-                pixels[y * matrix.width + x] = if (matrix[x, y]) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+        runCatching {
+            val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, 512, 512)
+            val pixels = IntArray(matrix.width * matrix.height)
+            for (y in 0 until matrix.height) {
+                for (x in 0 until matrix.width) {
+                    pixels[y * matrix.width + x] = if (matrix[x, y]) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+                }
             }
-        }
-        android.graphics.Bitmap.createBitmap(
-            pixels,
-            matrix.width,
-            matrix.height,
-            android.graphics.Bitmap.Config.ARGB_8888,
-        )
-    }
+            android.graphics.Bitmap.createBitmap(
+                pixels,
+                matrix.width,
+                matrix.height,
+                android.graphics.Bitmap.Config.ARGB_8888,
+            )
+        }.getOrNull()
+    } ?: return
     Image(
         bitmap = bitmap.asImageBitmap(),
         contentDescription = "Mithaq QR code",

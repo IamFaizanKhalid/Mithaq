@@ -168,6 +168,7 @@ import com.iamfaizankhalid.mithaq.ui.BrandLink
 import com.iamfaizankhalid.mithaq.ui.BrandMark
 import com.iamfaizankhalid.mithaq.ui.MithaqTheme
 import com.iamfaizankhalid.mithaq.ui.QrCodeImage
+import com.iamfaizankhalid.mithaq.ui.qrFits
 import com.iamfaizankhalid.mithaq.ui.QrScannerDialog
 import com.iamfaizankhalid.mithaq.ui.noRippleClickable
 import kotlinx.coroutines.Dispatchers
@@ -244,6 +245,8 @@ internal fun BackupIdentityScreen(
         }
         if (code.isNotBlank()) error = null
     }
+
+    val showQr = remember(code) { qrFits(code) }
 
     val saveFile = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
@@ -420,33 +423,45 @@ internal fun BackupIdentityScreen(
                 }
             }
             if (code.isNotBlank()) {
-                item {
-                    Card(
-                        shape = RoundedCornerShape(20.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                        ),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
-                        ),
-                    ) {
-                        Column(
-                            Modifier.fillMaxWidth().padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
+                if (showQr) {
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(20.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                            ),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            ),
                         ) {
-                            QrCodeImage(code, size = 240.dp)
+                            Column(
+                                Modifier.fillMaxWidth().padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                QrCodeImage(code, size = 240.dp)
+                            }
                         }
                     }
-                }
-                item {
-                    Text(
-                        "Scan this on the new device, or copy the code below.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    item {
+                        Text(
+                            "Scan this on the new device, or copy the code below.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                } else {
+                    item {
+                        Text(
+                            "This backup is too large for a QR code. Copy the code below or save it to a file.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
                 item {
                     SettingsCard {
