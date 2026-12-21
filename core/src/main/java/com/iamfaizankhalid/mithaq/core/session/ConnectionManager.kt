@@ -1016,6 +1016,7 @@ class ConnectionManager(
         relayOnly: Boolean = false,
         relayOverride: String? = null,
         timeoutMs: Long = IROH_DIAL_TIMEOUT_MS,
+        requireDirect: Boolean = false,
     ): PeerConnection {
         if (relayOnly && !options().relay) throw IOException("relayed path disabled")
         val current = options()
@@ -1027,7 +1028,8 @@ class ConnectionManager(
                 relayOnly = relayOnly,
                 relayOverride = if (allowRelaySignaling) relayOverride else null,
                 directOnly = IrohDialPolicy.directOnly(current) && !relayOnly,
-                requireDirect = IrohDialPolicy.requireDirect(current) && !relayOnly,
+                requireDirect = (IrohDialPolicy.requireDirect(current) || requireDirect) &&
+                    !relayOnly,
             )
         } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
             // withTimeout reports a timeout as cancellation; this is a normal
@@ -2339,6 +2341,7 @@ class ConnectionManager(
                 try {
                     var nextBluetoothAt = 0L
                     var nextDirectAt = 0L
+                    var nextDirectBackoffMs = 30_000L
                     var nextRelayAt = 0L
                     var internetBackoffMs = 2_000L
                     while (true) {
@@ -2356,18 +2359,34 @@ class ConnectionManager(
                             !active.transport.internet && ticket != null &&
                             !hasStandby(contactId) { it.transport.internet }
                         // A relay link can be upgraded to a direct iroh link
-                        // once the peer advertises an address we can reach.
-                        // Retry with backoff; a working direct link stops the
-                        // loop because the IROH standby then exists.
+                        // once the peers can open a direct path. The dial must
+                        // end on a direct path: a relay-introduced dial that
+                        // falls back to relay would only create a duplicate
+                        // relay session and churn the active link. Retry with
+                        // backoff so an away peer is not hammered every loop.
                         val wantsDirect = interactive && options().signaling &&
                             active.transport == PeerTransport.RELAY &&
                             ticket != null &&
                             now >= nextDirectAt &&
                             !hasStandby(contactId) { it.transport == PeerTransport.IROH }
                         if (wantsInternet || wantsDirect) {
-                            val ok = runCatching { dialIroh(contact, ticket) }.isSuccess
+                            val ok = if (wantsDirect && !wantsInternet) {
+                                runCatching {
+                                    dialIroh(contact, ticket, requireDirect = true)
+                                }.isSuccess
+                            } else {
+                                runCatching { dialIroh(contact, ticket) }.isSuccess
+                            }
                             if (wantsDirect) {
-                                nextDirectAt = now + if (ok) 30_000L else 60_000L
+                                if (ok) {
+                                    nextDirectBackoffMs = 30_000L
+                                    nextDirectAt = now + nextDirectBackoffMs
+                                } else {
+                                    nextDirectAt = now + nextDirectBackoffMs
+                                    nextDirectBackoffMs =
+                                        (nextDirectBackoffMs * 2)
+                                            .coerceAtMost(DIRECT_UPGRADE_MAX_BACKOFF_MS)
+                                }
                             }
                             if (!ok) {
                                 internetBackoffMs =
@@ -2634,8 +2653,10 @@ class ConnectionManager(
             // P2P Wi-Fi path, not just one that already saw the peer over
             // Bluetooth. A relay or direct Iroh peer that happens to be in
             // the same room should still move onto Wi-Fi Direct.
+            // Only a peer with a nearby signal should trigger Wi-Fi Direct.
+            // Treating every internet session as nearby made an away peer
+            // start P2P discovery and show system prompts on every tick.
             val nearby = current.transport == PeerTransport.BLUETOOTH ||
-                current.transport.internet ||
                 ble.freshest(
                     BleTransport.tagFor(contact.publicKey),
                     BLE_FRESHNESS_MS,
@@ -3393,6 +3414,7 @@ class ConnectionManager(
         private const val IROH_FALLBACK_RELAY_TIMEOUT_MS = 8_000L
         private const val IROH_TICKET_BUDGET_MS = 30_000L
         private const val FRESH_RECORD_BUDGET_MS = 26_000L
+        private const val DIRECT_UPGRADE_MAX_BACKOFF_MS = 5 * 60_000L
         private const val MIN_FALLBACK_RELAY_MS = 2_000L
         private const val ENDPOINT_REFRESH_DELAY_MS = 1_500L
         private const val TCP_REFRESH_WAIT_MS = 8_000L

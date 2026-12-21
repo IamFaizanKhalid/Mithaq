@@ -28,6 +28,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -284,40 +285,54 @@ class IrohTransport(
     }
 
     /**
-     * Keeps aps1 as Iroh's only home relay unless it fails to connect within
+     * Keeps aps1 as Iroh's only home relay unless it fails to attach within
      * a short grace period. This is a one-shot check per bind, not a periodic
-     * poll: network changes rebind and try aps1 first again.
+     * poll: network changes rebind and try aps1 first again. When aps1 does
+     * not attach, the other selected relays are added to the live endpoint so
+     * existing connections are not torn down by a rebind.
      */
     private fun schedulePreferredFallback(
         bound: computer.iroh.Endpoint,
         stop: CompletableDeferred<Unit>,
     ) {
         val job = scope.launch(Dispatchers.IO) {
-            delay(PREFERRED_RELAY_FALLBACK_MS)
             if (stop.isCompleted || endpoint !== bound) return@launch
-            val home = runCatching { bound.addr().relayUrl() }.getOrNull()
-            if (home != null) {
-                if (RelayPolicy.isPreferred(home)) {
-                    log("iroh: preferred relay reachable ($home)")
-                } else {
-                    synchronized(stateLock) {
-                        if (endpoint === bound) relayFallbackActive = true
-                    }
-                }
+            // addr().relayUrl() can name the configured relay before the
+            // endpoint has connected to it. online() resolves only when a
+            // usable home relay is actually attached, so a timeout is the
+            // signal to add the staged fallbacks.
+            val online = try {
+                withTimeoutOrNull(PREFERRED_RELAY_FALLBACK_MS) {
+                    bound.online()
+                    true
+                } ?: false
+            } catch (cancelled: CancellationException) {
+                if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw cancelled
+                false
+            } catch (_: Throwable) {
+                false
+            }
+            if (stop.isCompleted || endpoint !== bound) return@launch
+            if (online) {
+                val home = runCatching { bound.addr().relayUrl() }.getOrNull()
+                log("iroh: preferred relay reachable (${home ?: "online"})")
                 return@launch
             }
             if (!relayEnabled) return@launch
-            val fallbacks = RelayPolicy.fallbacks(relayUrls)
+            val selected = relayUrls
+            val fallbacks = RelayPolicy.fallbacksWhenOffline(selected, online = false)
             synchronized(stateLock) {
                 if (endpoint !== bound || stop.isCompleted) return@launch
                 relayFallbackActive = true
             }
             if (fallbacks.isEmpty()) return@launch
-            log("iroh: preferred relay unreachable, trying fallback relays: ${fallbacks.joinToString()}")
-            if (running) {
-                scope.launch(Dispatchers.IO) {
-                    rebind("preferred relay unreachable", fallbackNow = true)
-                }
+            log("iroh: preferred relay unreachable, adding fallback relays: ${fallbacks.joinToString()}")
+            for (url in fallbacks) {
+                if (stop.isCompleted || endpoint !== bound) return@launch
+                log("iroh: adding fallback relay $url")
+                runCatching { bound.insertRelay(RelayConfig(url = url, quicPort = RELAY_QUIC_PORT)) }
+                    .onSuccess { log("iroh: added fallback relay $url") }
+                    .onFailure { log("iroh: fallback relay add failed for $url: ${it.message}") }
             }
         }
         synchronized(stateLock) {
@@ -590,7 +605,7 @@ class IrohTransport(
                 if (!relayFallbackActive && RelayPolicy.preferred(target) != null) {
                     return@forEach
                 }
-                runCatching { bound.insertRelay(RelayConfig(url = url)) }
+                runCatching { bound.insertRelay(RelayConfig(url = url, quicPort = RELAY_QUIC_PORT)) }
                     .onFailure { log("iroh: relay add failed for $url: ${it.message}") }
             }
             toRemove.forEach { url ->
@@ -823,6 +838,13 @@ class IrohTransport(
 
         /** Grace period for aps1 before other selected relays are added. */
         const val PREFERRED_RELAY_FALLBACK_MS = 5_000L
+
+        /**
+         * QUIC address-discovery port matching iroh's RelayConfig.from(url).
+         * Leaving quicPort unset disables QAD probes for a live-inserted
+         * relay, so net_report can never pick it as the home relay.
+         */
+        private const val RELAY_QUIC_PORT: UShort = 7842u
 
         /** Local bind/relay check interval while publishing an endpoint record. */
         private const val PUBLISH_READY_POLL_MS = 100L

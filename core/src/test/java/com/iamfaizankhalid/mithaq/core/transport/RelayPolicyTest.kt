@@ -41,4 +41,18 @@ class RelayPolicyTest {
         assertNull(RelayPolicy.preferred(listOf(euc1, use1, custom)))
         assertNull(RelayPolicy.preferred(emptyList()))
     }
+
+    @Test
+    fun fallbacksAreOnlyAddedWhenTheEndpointIsNotOnline() {
+        val selected = listOf(euc1, aps1, use1)
+        assertEquals(emptyList<String>(), RelayPolicy.fallbacksWhenOffline(selected, online = true))
+        assertEquals(
+            listOf(euc1, use1),
+            RelayPolicy.fallbacksWhenOffline(selected, online = false),
+        )
+        assertEquals(
+            emptyList<String>(),
+            RelayPolicy.fallbacksWhenOffline(listOf(euc1, use1), online = false),
+        )
+    }
 }

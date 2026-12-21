@@ -198,6 +198,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         log = ::log,
     )
     private var endpointPublishJob: Job? = null
+    private val endpointPublishLock = Any()
+    @Volatile
+    private var lastEndpointPublishStartedAt = 0L
     private val relayStore = RelayStore(appContext)
     private val builtInRelays: List<String> by lazy { iroh.defaultRelayServers() }
     /** Closest two regions, Asia Pacific and Europe, on until chosen. */
@@ -1718,28 +1721,46 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /**
      * Publishes this device's signed, short-lived endpoint record for each
-     * approved contact under that pair's DHT target. Only called on startup,
-     * after a network change and when the user turns the setting on; there is
-     * no timer and no background refresh.
+     * approved contact under that pair's DHT target. There is no timer and no
+     * background refresh: it runs on startup, network changes, explicit
+     * connection/app events and foreground. Event-triggered refreshes are
+     * throttled so frequent stream opens do not flood the DHT, while a record
+     * is renewed well before its TTL expires.
      */
-    private fun publishEndpointRecords() {
+    private fun publishEndpointRecords(
+        reason: String = "state",
+        minIntervalMs: Long = 0L,
+    ) {
         if (!options.endpointRefresh || !options.iroh) return
-        endpointPublishJob?.cancel()
-        endpointPublishJob = scope.launch(Dispatchers.IO) {
-            if (!iroh.awaitReady(15_000)) {
-                log("endpoint refresh: iroh not ready; skipping publish")
-                return@launch
+        val now = System.currentTimeMillis()
+        synchronized(endpointPublishLock) {
+            if (minIntervalMs > 0L &&
+                (endpointPublishJob?.isActive == true ||
+                    now - lastEndpointPublishStartedAt < minIntervalMs)
+            ) {
+                return
             }
-            // Never publish a relay-less record while Iroh is still waiting
-            // to attach its home relay; peers would overwrite their saved
-            // ticket and stop dialling the relay.
-            if (!iroh.awaitPublishReady(15_000)) {
-                log("endpoint refresh: relay not attached; skipping publish")
-                return@launch
+            lastEndpointPublishStartedAt = now
+            endpointPublishJob?.cancel()
+            endpointPublishJob = scope.launch(Dispatchers.IO) {
+                log("endpoint refresh: publishing ($reason)")
+                if (!iroh.awaitReady(15_000)) {
+                    log("endpoint refresh: iroh not ready; skipping publish ($reason)")
+                    return@launch
+                }
+                // Never publish a relay-less record while Iroh is still waiting
+                // to attach a home relay; peers would overwrite their saved
+                // ticket and stop dialling the relay. A device whose preferred
+                // relay is unreachable needs time for the staged fallback relay
+                // to win home-relay selection, hence the longer bounded wait.
+                if (!iroh.awaitPublishReady(ENDPOINT_PUBLISH_READY_MS)) {
+                    log("endpoint refresh: relay not attached; skipping publish ($reason)")
+                    return@launch
+                }
+                val ticket = localIrohTicket() ?: return@launch
+                val local = localEndpointPublication(ticket) ?: return@launch
+                endpointDirectory.publishAll(local)
             }
-            val ticket = localIrohTicket() ?: return@launch
-            val local = localEndpointPublication(ticket) ?: return@launch
-            endpointDirectory.publishAll(local)
         }
     }
 
@@ -2970,7 +2991,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * MithaqDrop also only runs while the app is open.
      */
     fun setUiVisible(visible: Boolean) {
-        if (uiVisible != visible) log("ui: ${if (visible) "visible" else "hidden"}")
+        val wasVisible = uiVisible
+        if (wasVisible != visible) log("ui: ${if (visible) "visible" else "hidden"}")
         uiVisible = visible
         ble.setUiVisible(visible)
         ble.setDropMode(mithaqDrop && visible)
@@ -2978,6 +3000,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             clearDropCandidate()
         } else {
             scanDrop()
+            if (!wasVisible) {
+                publishEndpointRecords("foreground", ENDPOINT_REFRESH_MIN_INTERVAL_MS)
+            }
         }
     }
 
@@ -3144,6 +3169,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         announce: Boolean = false,
     ) {
         log("reachability: request $contactId force=$force announce=$announce")
+        publishEndpointRecords("connect", ENDPOINT_REFRESH_MIN_INTERVAL_MS)
         connections.requestReachability(contactId, force, announce)
     }
 
@@ -3372,6 +3398,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     suspend fun openStream(appId: String, contactId: String, streamName: String): Int {
         log("stream: open request app=$appId contact=$contactId")
+        publishEndpointRecords("stream", ENDPOINT_REFRESH_MIN_INTERVAL_MS)
         if (!isApplicationApproved(appId)) throw IOException("app access is not approved")
         val contact = contacts.get(contactId) ?: throw IOException("unknown contact")
         if (contact.blocked) throw IOException("contact is blocked")
@@ -4255,6 +4282,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     )
 
     companion object {
+        /** Event-triggered DHT record refresh floor (record TTL is 12 min). */
+        private const val ENDPOINT_REFRESH_MIN_INTERVAL_MS = 3 * 60_000L
+
+        /** Bounded wait for a home relay before publishing a DHT record. */
+        private const val ENDPOINT_PUBLISH_READY_MS = 45_000L
+
         const val STATE_REGISTERED = 0
         const val STATE_UNAVAILABLE = 1
         const val STATE_PENDING = 2

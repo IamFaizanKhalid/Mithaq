@@ -49,6 +49,15 @@ internal object RelayPolicy {
         return urls.filterNot { key(it) == preferredKey }.distinct()
     }
 
+    /**
+     * Fallback relays to add after the preferred relay's grace period.
+     * `online` is the endpoint's actual home-relay state, not a configured
+     * URL: iroh can report the preferred relay in its address before it has
+     * connected to it, so only `online()` is authoritative.
+     */
+    fun fallbacksWhenOffline(urls: List<String>, online: Boolean): List<String> =
+        if (online) emptyList() else fallbacks(urls)
+
     /** The first [count] servers in nearest-first order, as selection keys. */
     fun defaultKeys(urls: List<String>, count: Int = 2): Set<String> =
         urls.take(count).map(::key).toSet()
