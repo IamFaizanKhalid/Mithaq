@@ -240,6 +240,59 @@ class EndpointRefreshTest {
     }
 
     @Test
+    fun restoredDeviceFindsPeerUsingPreRestoreKeyUntilAcknowledged() = runBlocking {
+        val oldA07 = Identity.generate()
+        val firstRestore = Identity.successorOf(oldA07)
+        val restoredA07 = Identity.successorOf(firstRestore)
+        val a35 = Identity.generate()
+        val a07 = DirectoryFixture(restoredA07)
+        val a35Fixture = DirectoryFixture(a35)
+        FakeDht().use { dht ->
+            val client = DhtClient(
+                bootstrap = listOf("127.0.0.1" to dht.port),
+                allowPrivateNodes = true,
+                queryTimeoutMs = 500,
+                overallTimeoutMs = 2_000,
+            )
+            val a07Node = EndpointDirectory(
+                identity = restoredA07,
+                contacts = a07.contacts,
+                dht = client,
+                clock = { now },
+            )
+            val a35Node = EndpointDirectory(
+                identity = a35,
+                contacts = a35Fixture.contacts,
+                dht = client,
+                clock = { now },
+            )
+            // A35 still knows A07's pre-restore identity; restored A07 knows
+            // A35 and is waiting to deliver its move on the first connection.
+            a35Fixture.contacts.upsert(contactFor(oldA07, approved = true))
+            a07.contacts.upsert(contactFor(a35, approved = true))
+            a07.contacts.markAllAwaitingMyRotation()
+
+            val local = LocalEndpoint(
+                endpointId = "ab".repeat(32),
+                relay = "https://aps1.relay.example/",
+                relays = emptyList(),
+                directAddresses = emptyList(),
+                tcpAddresses = listOf("198.51.100.20:47821"),
+            )
+            assertEquals(1, a35Node.publishAll(local).contacts)
+
+            val resolved = a07Node.lookup(a07.contacts.get(a35.contactId)!!)
+            assertNotNull(resolved)
+            assertEquals(local.endpointId, resolved!!.endpointId)
+
+            // After A35 acknowledges the move, normal new-identity lookups
+            // apply and the old pairwise address no longer resolves.
+            a07.contacts.markMyRotationDelivered(a35.contactId)
+            assertNull(a07Node.lookup(a07.contacts.get(a35.contactId)!!))
+        }
+    }
+
+    @Test
     fun lookupPreservesPreviousRelayWhenFreshRecordHasNoRelay() = runBlocking {
         val alice = Identity.generate()
         val bob = Identity.generate()

@@ -81,6 +81,7 @@ class IrohTransport(
     @Volatile private var incomingCallback: ((IrohChannel) -> Unit)? = null
     @Volatile private var externalAddrs: Set<String> = emptySet()
     private val externalLock = Mutex()
+    private val activeChannels = java.util.concurrent.ConcurrentHashMap.newKeySet<IrohChannel>()
 
     /**
      * Fires with the UDP port iroh actually bound, so a router mapping can be
@@ -445,6 +446,15 @@ class IrohTransport(
         }
     }
 
+    /** Relays currently selected for signaling and traffic, empty when disabled. */
+    fun selectedRelayUrls(): List<String> = synchronized(stateLock) {
+        if (relayEnabled) relayUrls else emptyList()
+    }
+
+    /** Whether [url] is currently selected for signaling and traffic. */
+    fun isRelaySelected(url: String): Boolean =
+        RelayPolicy.isSelected(url, selectedRelayUrls())
+
     /** A self-contained address ticket that another device can dial directly. */
     fun ticket(): String? {
         val bound = endpoint ?: return null
@@ -454,9 +464,13 @@ class IrohTransport(
                 addr.directAddresses(),
                 externalAddrs.mapTo(HashSet()) { addressHost(it) },
             )
-            val relay = addr.relayUrl()
-            val candidates = (listOfNotNull(relay) + if (relayEnabled) relayUrls else emptyList())
-                .distinct()
+            val selected = selectedRelayUrls()
+            val relay = addr.relayUrl()?.takeIf { RelayPolicy.isSelected(it, selected) }
+            // Never advertise a relay this device does not have selected.
+            val candidates = RelayPolicy.filterSelected(
+                listOfNotNull(relay) + selected,
+                selected,
+            )
             val ticket = JSONObject()
                 .put("id", addr.id().toString())
                 .apply {
@@ -553,18 +567,24 @@ class IrohTransport(
         discovery: Boolean,
         relayTrafficEnabled: Boolean = relayEnabled,
     ) {
-        val target = if (relayEnabled) urls.distinct() else emptyList()
+        val target = if (relayEnabled) RelayPolicy.distinctByKey(urls) else emptyList()
         var previous: List<String> = emptyList()
         var discoveryChanged = false
+        var selectionChanged = false
         var preferredChanged = false
         var modeChanged = false
+        var trafficChanged = false
         synchronized(stateLock) {
             previous = relayUrls
             discoveryChanged = discovery != discoveryEnabled
+            selectionChanged = previous.map(RelayPolicy::key).toSet() !=
+                target.map(RelayPolicy::key).toSet()
             preferredChanged =
-                RelayPolicy.preferred(previous) != RelayPolicy.preferred(target)
+                RelayPolicy.preferred(previous)?.let(RelayPolicy::key) !=
+                    RelayPolicy.preferred(target)?.let(RelayPolicy::key)
+            trafficChanged = relayTrafficEnabled != this.relayTrafficEnabled
             modeChanged = target.isEmpty() != previous.isEmpty() ||
-                discoveryChanged || preferredChanged
+                discoveryChanged || preferredChanged || selectionChanged
             this.relayEnabled = relayEnabled
             this.relayTrafficEnabled = relayTrafficEnabled
             relayUrls = target
@@ -574,17 +594,28 @@ class IrohTransport(
         if (discoveryChanged) {
             log("iroh: address discovery ${if (discovery) "on" else "off"}")
         }
+        if (selectionChanged) {
+            log("iroh: selected relays ${target.joinToString().ifEmpty { "none" }}")
+        }
+        if (selectionChanged || trafficChanged) {
+            // Re-check live streams immediately instead of waiting for iroh's
+            // next path-change callback; a stream over a relay that was just
+            // unchecked or disabled must not keep carrying traffic.
+            activeChannels.forEach { runCatching { it.recheckRelayPolicy() } }
+        }
         if (modeChanged) {
-            // Enabling or disabling relays or discovery changes how the
-            // endpoint binds, so the socket has to be recreated. Active
-            // streams keep their own sessions and rebound paths are picked up
-            // by the connection manager.
+            // Enabling, disabling or changing relays or discovery changes how
+            // the endpoint binds, so the socket has to be recreated. A fresh
+            // bind contains only the currently selected relays, never a
+            // removed one. Active streams keep their own sessions and rebound
+            // paths are picked up by the connection manager.
             val callback = incomingCallback
             scope.launch(Dispatchers.IO) {
                 if (running) {
                     rebind(
                         when {
                             discoveryChanged -> "address discovery changed"
+                            selectionChanged -> "relay selection changed"
                             preferredChanged -> "preferred relay changed"
                             else -> "relay mode changed"
                         },
@@ -596,9 +627,10 @@ class IrohTransport(
             return
         }
         val bound = endpoint ?: return
-        val removed = previous - target.toSet()
-        val toAdd = target - previous.toSet()
-        val toRemove = removed
+        val previousKeys = previous.map(RelayPolicy::key).toSet()
+        val targetKeys = target.map(RelayPolicy::key).toSet()
+        val toAdd = target.filterNot { RelayPolicy.key(it) in previousKeys }
+        val toRemove = previous.filterNot { RelayPolicy.key(it) in targetKeys }
         scope.launch(Dispatchers.IO) {
             toAdd.forEach { url ->
                 // While aps1 is staged, wait for its one-shot fallback check
@@ -633,11 +665,15 @@ class IrohTransport(
         requireDirect: Boolean = false,
     ): IrohChannel = withTimeout(timeoutMs) {
         val startedAt = System.currentTimeMillis()
-        val address = parseAddress(ticket)
+        val selected = selectedRelayUrls()
+        val address = parseAddress(ticket, selected)
+        if (relayOverride != null && !RelayPolicy.isSelected(relayOverride, selected)) {
+            throw IOException("relay is not selected: $relayOverride")
+        }
         val target = when {
             relayOnly -> {
                 val relay = relayOverride ?: address.relayUrl()
-                    ?: throw IOException("contact has no relay address")
+                    ?: throw IOException("contact has no selected relay address")
                 EndpointAddr(address.id(), relay, emptyList())
             }
             directOnly -> {
@@ -684,7 +720,7 @@ class IrohTransport(
                     }
                 }
                 val bi = conn.openBi()
-                val opened = IrohChannel(conn, bi, scope, log) { relayTrafficEnabled }
+                val opened = openChannel(conn, bi)
                 channel = opened
                 opened.logPaths()
                 opened.watchPaths()
@@ -705,6 +741,20 @@ class IrohTransport(
         }
         @Suppress("UNREACHABLE_CODE")
         error("unreachable")
+    }
+
+    private fun openChannel(connection: Connection, stream: BiStream): IrohChannel {
+        val channel = IrohChannel(
+            connection = connection,
+            stream = stream,
+            scope = scope,
+            log = log,
+            allowRelay = { relayTrafficEnabled },
+            selectedRelays = { selectedRelayUrls() },
+            onClosed = { activeChannels.remove(it) },
+        )
+        activeChannels.add(channel)
+        return channel
     }
 
     private suspend fun connectWithRetire(
@@ -771,49 +821,92 @@ class IrohTransport(
         onIncoming: (IrohChannel) -> Unit,
     ) {
         while (true) {
-            val incoming = coroutineScope {
-                val accept = async { runCatching { bound.acceptNext() }.getOrNull() }
-                val retired = async { stop.await() }
-                val next = select<Incoming?> {
-                    accept.onAwait { it }
-                    retired.onAwait { null }
+            if (stop.isCompleted) return
+            val outcome = coroutineScope {
+                val accept = async {
+                    try {
+                        val next = bound.acceptNext()
+                        if (next != null) {
+                            AcceptOutcome.Arrived(next)
+                        } else {
+                            AcceptOutcome.Failed(IOException("accept returned null"))
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        AcceptOutcome.Failed(error)
+                    }
                 }
-                if (next == null) accept.cancel() else retired.cancel()
-                next
-            } ?: return
-            scope.launch(Dispatchers.IO) {
-                var accepting: Accepting? = null
-                var conn: Connection? = null
+                val retired = async {
+                    stop.await()
+                    AcceptOutcome.Stopped
+                }
                 try {
-                    val pending = incoming.accept()
-                    accepting = pending
-                    if (!pending.alpn().contentEquals(ALPN)) return@launch
-                    val connected = pending.connect()
-                    runCatching { pending.destroy() }
-                    accepting = null
-                    conn = connected
-                    val bi = connected.acceptBi()
-                    val channel = IrohChannel(connected, bi, scope, log) { relayTrafficEnabled }
-                    conn = null
-                    channel.watchPaths()
-                    onIncoming(channel)
-                } catch (error: Throwable) {
-                    log("iroh: inbound failed: ${error.javaClass.simpleName}: ${error.message}")
+                    select<AcceptOutcome> {
+                        accept.onAwait { it }
+                        retired.onAwait { it }
+                    }
                 } finally {
-                    runCatching { accepting?.destroy() }
-                    runCatching { conn?.destroy() }
-                    runCatching { incoming.destroy() }
+                    accept.cancel()
+                    retired.cancel()
+                }
+            }
+            when (outcome) {
+                AcceptOutcome.Stopped -> return
+                is AcceptOutcome.Failed -> {
+                    // A transient accept error must not silently kill inbound
+                    // connectivity for the rest of the endpoint's life.
+                    log(
+                        "iroh: accept failed: " +
+                            "${outcome.error.javaClass.simpleName}: ${outcome.error.message}",
+                    )
+                    delay(200)
+                }
+                is AcceptOutcome.Arrived -> {
+                    val incoming = outcome.incoming
+                    scope.launch(Dispatchers.IO) {
+                        var accepting: Accepting? = null
+                        var conn: Connection? = null
+                        var stage = "incoming.accept"
+                        try {
+                            val pending = incoming.accept()
+                            accepting = pending
+                            if (!pending.alpn().contentEquals(ALPN)) return@launch
+                            stage = "pending.connect"
+                            val connected = pending.connect()
+                            runCatching { pending.destroy() }
+                            accepting = null
+                            conn = connected
+                            stage = "acceptBi"
+                            val bi = connected.acceptBi()
+                            val channel = openChannel(connected, bi)
+                            conn = null
+                            channel.watchPaths()
+                            onIncoming(channel)
+                        } catch (error: Throwable) {
+                            log(
+                                "iroh: inbound failed at $stage: " +
+                                    "${error.javaClass.simpleName}: ${error.message}",
+                            )
+                        } finally {
+                            runCatching { accepting?.destroy() }
+                            runCatching { conn?.destroy() }
+                            runCatching { incoming.destroy() }
+                        }
+                    }
                 }
             }
         }
     }
 
-    private fun parseAddress(ticket: String): EndpointAddr {
+    private fun parseAddress(ticket: String, selected: List<String>): EndpointAddr {
         val trimmed = ticket.trim()
         val json = runCatching { JSONObject(trimmed) }.getOrNull()
             ?: return EndpointAddr(EndpointId.fromString(trimmed), null, emptyList())
         val id = EndpointId.fromString(json.getString("id"))
-        val relay = IrohTicket.relays(json).firstOrNull()
+        // A ticket is peer-controlled input. Only relays selected on this
+        // device may be dialled, even if the ticket names another one first.
+        val relay = RelayPolicy.filterSelected(IrohTicket.relays(json), selected).firstOrNull()
         val advertised = buildList {
             val array = json.optJSONArray("addrs") ?: JSONArray()
             for (i in 0 until array.length()) add(array.optString(i))
@@ -876,6 +969,12 @@ data class ConnectionPathInfo(val kind: String, val address: String)
 
 private class EndpointRetiredException : IOException("iroh endpoint is being rebound")
 
+private sealed interface AcceptOutcome {
+    data class Arrived(val incoming: Incoming) : AcceptOutcome
+    data class Failed(val error: Throwable) : AcceptOutcome
+    data object Stopped : AcceptOutcome
+}
+
 private fun Connection.directSelected(): Boolean = runCatching {
     paths().any { it.isSelected && it.isIp }
 }.getOrDefault(false)
@@ -916,15 +1015,21 @@ class IrohChannel(
     private val log: (String) -> Unit = {},
     /** Whether relay paths may carry this stream right now. */
     private val allowRelay: () -> Boolean = { true },
+    /** Relays currently selected on this device. */
+    private val selectedRelays: () -> List<String> = { emptyList() },
+    private val onClosed: (IrohChannel) -> Unit = {},
 ) : DuplexChannel {
     private val send = stream.send()
     private val recv = stream.recv()
     private val inbound = BytePipe()
     private val outbound = LinkedBlockingQueue<ByteArray>(256)
     private val closed = AtomicBoolean(false)
+    private val remoteClosed = CompletableDeferred<Unit>()
     @Volatile private var lastLoggedPaths: String? = null
     @Volatile private var pathWatch: WatchHandle? = null
-    @Volatile private var enforceRelayPolicy = false
+    @Volatile private var relayPolicyEnforced = false
+
+    val isClosed: Boolean get() = closed.get()
 
     /** True when iroh is currently carrying this stream over a relay. */
     val relayed: Boolean
@@ -958,14 +1063,31 @@ class IrohChannel(
      * whenever Relay traffic is off.
      */
     fun enforceRelayPolicy(): Boolean {
-        enforceRelayPolicy = true
-        val paths = runCatching { connection.paths() }.getOrNull()
-        if (paths != null) checkRelayPolicy(paths)
+        relayPolicyEnforced = true
+        recheckRelayPolicy()
         return !closed.get()
     }
 
+    /** Re-applies the current relay selection/traffic policy to live paths. */
+    fun recheckRelayPolicy() {
+        if (closed.get() || !relayPolicyEnforced) return
+        val paths = runCatching { connection.paths() }.getOrNull() ?: return
+        checkRelayPolicy(paths)
+    }
+
     private fun checkRelayPolicy(paths: List<PathSnapshot>) {
-        if (closed.get() || !enforceRelayPolicy) return
+        if (closed.get() || !relayPolicyEnforced) return
+        // A relay path whose URL is no longer selected is refused even when it
+        // is only a candidate, so iroh can never fall back onto it later.
+        val selected = selectedRelays()
+        val forbidden = paths.firstOrNull { path ->
+            !RelayPolicy.pathAllowed(path.remoteAddr, path.isRelay, selected)
+        }
+        if (forbidden != null) {
+            log("iroh: path uses unselected relay ${forbidden.remoteAddr}; closing stream")
+            close()
+            return
+        }
         if (paths.any { it.isSelected && it.isRelay } && !allowRelay()) {
             log("iroh: relay path is disabled; closing stream")
             close()
@@ -1032,7 +1154,20 @@ class IrohChannel(
             // Closed or reset; the input side reports EOF.
         } finally {
             inbound.close()
+            remoteClosed.complete(Unit)
         }
+    }
+
+    /**
+     * Drains the outbound writer after a final handshake message and waits
+     * briefly for the peer to close. [close] sends CONNECTION_CLOSE
+     * immediately, which can discard a proof that was queued but not yet
+     * handed to the QUIC stream.
+     */
+    suspend fun finishOutputAndAwaitPeer(timeoutMs: Long) {
+        if (closed.get()) return
+        runCatching { outbound.put(END) }
+        withTimeoutOrNull(timeoutMs) { remoteClosed.await() }
     }
 
     override val input: InputStream = object : InputStream() {
@@ -1092,6 +1227,7 @@ class IrohChannel(
         runCatching { recv.destroy() }
         runCatching { stream.destroy() }
         runCatching { connection.destroy() }
+        runCatching { onClosed(this) }
     }
 
     private companion object {

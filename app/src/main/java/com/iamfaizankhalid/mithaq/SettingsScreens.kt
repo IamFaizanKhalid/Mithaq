@@ -197,6 +197,7 @@ internal fun SettingsScreen(
     onOpenWifi: () -> Unit,
     onOpenBackup: () -> Unit,
     onOpenRestore: () -> Unit,
+    onShareLogs: () -> Unit,
     onImportPhoneContacts: () -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
@@ -443,18 +444,24 @@ internal fun SettingsScreen(
         }
 
         item {
-            SectionLabel("Backup")
+            SectionLabel("Backup and Restore")
             SettingsCard {
                 IdentityActionRow(
                     iconRes = R.drawable.ic_backup,
-                    title = "Back up identity",
+                    title = "Backup",
                     onClick = onOpenBackup,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 IdentityActionRow(
                     iconRes = R.drawable.ic_restore,
-                    title = "Restore identity",
+                    title = "Restore",
                     onClick = onOpenRestore,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                IdentityActionRow(
+                    iconRes = R.drawable.ic_share,
+                    title = "Share app logs",
+                    onClick = onShareLogs,
                 )
             }
         }

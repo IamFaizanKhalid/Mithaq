@@ -4,6 +4,10 @@ import com.iamfaizankhalid.mithaq.core.contacts.Contact
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.transport.IrohTicket
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 
 data class EndpointPublishResult(
     val contacts: Int,
@@ -25,17 +29,50 @@ class EndpointDirectory(
     private val clock: () -> Long = System::currentTimeMillis,
     private val log: (String) -> Unit = {},
     private val recordTtlMs: Long = EndpointRecord.DEFAULT_TTL_MS,
+    private val selectedRelays: (() -> List<String>)? = null,
 ) {
-    private fun saltFor(contact: Contact): ByteArray? = runCatching {
+    private fun saltFor(ownIdentity: Identity, contact: Contact): ByteArray? = runCatching {
         EndpointLookup.pairwiseSalt(
-            ownContactId = identity.contactId,
+            ownContactId = ownIdentity.contactId,
             peerContactId = contact.contactId,
-            ownPrivateKey = identity.privateKey,
+            ownPrivateKey = ownIdentity.privateKey,
             peerPublicKey = contact.publicKey,
         )
     }.onFailure {
         log("endpoint refresh: could not derive lookup token: ${it.message}")
     }.getOrNull()
+
+    private fun saltFor(contact: Contact): ByteArray? {
+        // A contact that has not learned our restored identity yet still knows
+        // a key from before a restore. Use the immediate predecessor for
+        // publication; lookup below tries every retired key.
+        val ownIdentity = if (contact.awaitingMyRotation) {
+            identity.previousHandshakeIdentity() ?: identity
+        } else {
+            identity
+        }
+        return saltFor(ownIdentity, contact)
+    }
+
+    /**
+     * Pairwise lookup salts a contact might still have published under. After
+     * one or more restores a contact may know any ancestor key in our chain,
+     * not only the immediate predecessor, and it publishes under the key it
+     * saved until our first handshake reaches it.
+     */
+    private fun lookupSaltsFor(contact: Contact): List<ByteArray> {
+        val ownIdentities = if (contact.awaitingMyRotation) {
+            identity.handshakeIdentities()
+        } else {
+            listOf(identity)
+        }
+        val salts = ArrayList<ByteArray>(ownIdentities.size)
+        for (ownIdentity in ownIdentities) {
+            val salt = saltFor(ownIdentity, contact) ?: continue
+            if (salts.none { it.contentEquals(salt) }) salts += salt
+        }
+        return salts
+    }
 
     suspend fun publishAll(local: LocalEndpoint): EndpointPublishResult {
         val issuedAt = clock()
@@ -105,16 +142,24 @@ class EndpointDirectory(
             log("endpoint refresh: ${contact.displayName} has no signing key")
             return null
         }
-        val salt = saltFor(contact) ?: return null
-        val target = EndpointLookup.dhtTarget(signingKey, salt)
+        val salts = lookupSaltsFor(contact)
+        if (salts.isEmpty()) return null
         val started = System.currentTimeMillis()
-        val outcome = dht.getMutable(target, signingKey, salt)
+        val outcomes = coroutineScope {
+            salts.map { salt ->
+                async(Dispatchers.IO) {
+                    val target = EndpointLookup.dhtTarget(signingKey, salt)
+                    dht.getMutable(target, signingKey, salt)
+                }
+            }.awaitAll()
+        }
         val elapsed = System.currentTimeMillis() - started
-        val value = outcome.value
+        val value = outcomes.mapNotNull { it.value }.maxByOrNull { it.seq }
+        val nodes = outcomes.maxOfOrNull { it.nodes } ?: 0
         if (value == null) {
             log(
                 "endpoint refresh: no record for ${contact.displayName} " +
-                    "(${outcome.nodes} node(s), ${elapsed}ms)",
+                    "($nodes node(s), ${elapsed}ms)",
             )
             return null
         }
@@ -138,11 +183,19 @@ class EndpointDirectory(
         // Iroh endpoint id is safe and can be the very thing a reinstall or a
         // restored endpoint key needs to fix.
         val recordTicket = record.toTicket()
-        val ticket = IrohTicket.preserveRelays(recordTicket, latest.irohTicket)
+        val merged = IrohTicket.preserveRelays(recordTicket, latest.irohTicket)
+        val ticket = selectedRelays?.let { provider ->
+            IrohTicket.retainRelays(merged, provider())
+        } ?: merged
         if (ticket != recordTicket) {
+            val hadRecordRelay = IrohTicket.relays(recordTicket).isNotEmpty()
             log(
-                "endpoint refresh: ${contact.displayName} record has no relay; " +
-                    "keeping the previously saved relay",
+                if (!hadRecordRelay && IrohTicket.relays(ticket).isNotEmpty()) {
+                    "endpoint refresh: ${contact.displayName} record has no relay; " +
+                        "keeping the previously saved selected relay"
+                } else {
+                    "endpoint refresh: ${contact.displayName} record relays filtered to selected relays"
+                },
             )
         }
         contacts.setIroh(contact.contactId, ticket)
@@ -152,7 +205,7 @@ class EndpointDirectory(
             "endpoint refresh: ${contact.displayName} record age=${ageSeconds}s " +
                 "expiresIn=${expiresInSeconds}s relay=${record.relay ?: "none"} " +
                 "relays=${record.relays.size} addrs=${record.directAddresses.size} " +
-                "tcp=${record.tcpAddresses.size} nodes=${outcome.nodes} ${elapsed}ms",
+                "tcp=${record.tcpAddresses.size} nodes=$nodes ${elapsed}ms",
         )
         return record
     }

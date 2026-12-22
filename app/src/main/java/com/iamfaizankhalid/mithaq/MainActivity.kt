@@ -183,6 +183,18 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
+    private val openContactRequests = MutableStateFlow<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val contactId = intent.getStringExtra(MithaqNotifier.EXTRA_CONTACT_ID)
+        if (!contactId.isNullOrBlank()) {
+            MithaqNotifier.cancelDeviceChanged(applicationContext, contactId)
+            openContactRequests.value = contactId
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         // Somebody opening Mithaq is usually about to exchange a contact, so
@@ -207,11 +219,22 @@ class MainActivity : ComponentActivity() {
         } else {
             Tab.CONTACTS
         }
+        val initialContactId = intent.getStringExtra(MithaqNotifier.EXTRA_CONTACT_ID)
+        if (!initialContactId.isNullOrBlank()) {
+            MithaqNotifier.cancelDeviceChanged(applicationContext, initialContactId)
+        }
+        openContactRequests.value = initialContactId
         AppLock.refresh(applicationContext)
         setContent {
             MithaqTheme {
                 AppLockGate(this@MainActivity) {
-                    MithaqApp(engine, initialTab)
+                    val openContactId by openContactRequests.collectAsStateWithLifecycle()
+                    MithaqApp(
+                        engine = engine,
+                        initialTab = initialTab,
+                        openContactId = openContactId,
+                        onOpenContactHandled = { openContactRequests.value = null },
+                    )
                 }
             }
         }
@@ -285,7 +308,12 @@ internal sealed interface ContactDestination {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
+internal fun MithaqApp(
+    engine: MithaqEngine,
+    initialTab: Tab = Tab.CONTACTS,
+    openContactId: String? = null,
+    onOpenContactHandled: () -> Unit = {},
+) {
     val state by engine.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -314,35 +342,95 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         scope.launch { snackbar.showSnackbar(text) }
     }
 
-    // First-open setup: explain the core permissions before Android's own
-    // dialogs. Optional permissions (camera, phonebook, pop-ups) stay tied to
-    // the action that needs them.
-    var showPermissionSetup by rememberSaveable { mutableStateOf(false) }
-    var permissionPromptHandled by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(openContactId, state.contacts) {
+        val contactId = openContactId ?: return@LaunchedEffect
+        if (state.contacts.any { it.contactId == contactId }) {
+            tab = Tab.CONTACTS
+            contactNav = listOf(ContactDestination.Device(contactId))
+            onOpenContactHandled()
+        } else if (state.contactId.isNotBlank()) {
+            onOpenContactHandled()
+        }
+    }
+
+    // Direct permission setup: every time Mithaq comes to the foreground ask
+    // Android for the missing runtime permissions, then walk through battery
+    // optimization and display-over-other-apps if still needed. Optional
+    // permissions (camera, phonebook) stay tied to the action that needs them.
     var missingPermissions by remember { mutableStateOf(missingCorePermissions(context)) }
+    var batteryOptimized by remember { mutableStateOf(!isIgnoringBatteryOptimizations(context)) }
+    var overlaysAllowed by remember { mutableStateOf(canDrawOverlays(context)) }
+    val permissionPrefs = remember {
+        context.getSharedPreferences("mithaq_permissions", android.content.Context.MODE_PRIVATE)
+    }
+    var backgroundGuidanceDismissed by remember {
+        mutableStateOf(permissionPrefs.getBoolean("background_guidance_dismissed", false))
+    }
+    var promptedThisForeground by remember { mutableStateOf(false) }
+    var awaitingSystemSetting by remember { mutableStateOf<String?>(null) }
+    fun refreshPermissionState() {
+        missingPermissions = missingCorePermissions(context)
+        batteryOptimized = !isIgnoringBatteryOptimizations(context)
+        overlaysAllowed = canDrawOverlays(context)
+    }
+    fun promptSystemSettings() {
+        if (!isIgnoringBatteryOptimizations(context)) {
+            awaitingSystemSetting = "battery"
+            requestIgnoreBatteryOptimization(context)
+        } else if (!canDrawOverlays(context)) {
+            awaitingSystemSetting = "overlay"
+            openOverlaySettings(context)
+        } else {
+            awaitingSystemSetting = null
+        }
+    }
+    val startupPermissions = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        engine.retryBluetooth()
+        refreshPermissionState()
+        promptSystemSettings()
+    }
+    fun startStartupPrompts() {
+        refreshPermissionState()
+        if (missingPermissions.isNotEmpty()) {
+            startupPermissions.launch(missingPermissions.toTypedArray())
+        } else {
+            promptSystemSettings()
+        }
+    }
     val permissionLifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(permissionLifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                missingPermissions = missingCorePermissions(context)
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    refreshPermissionState()
+                    when (awaitingSystemSetting) {
+                        "battery" -> {
+                            awaitingSystemSetting = null
+                            if (isIgnoringBatteryOptimizations(context) && !canDrawOverlays(context)) {
+                                awaitingSystemSetting = "overlay"
+                                openOverlaySettings(context)
+                            }
+                        }
+                        "overlay", "manual" -> awaitingSystemSetting = null
+                        else -> if (!promptedThisForeground) {
+                            promptedThisForeground = true
+                            startStartupPrompts()
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> promptedThisForeground = false
+                else -> Unit
             }
         }
         permissionLifecycleOwner.lifecycle.addObserver(observer)
         onDispose { permissionLifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    val startupPermissions = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions(),
-    ) { grants ->
-        engine.retryBluetooth()
-        if (grants.values.any { !it }) {
-            notify("Some permissions were denied. You can grant them in Android settings.")
-        }
-    }
     LaunchedEffect(Unit) {
-        if (!permissionPromptHandled) {
-            permissionPromptHandled = true
-            missingPermissions = missingCorePermissions(context)
-            showPermissionSetup = missingPermissions.isNotEmpty()
+        if (!promptedThisForeground) {
+            promptedThisForeground = true
+            startStartupPrompts()
         }
     }
 
@@ -547,6 +635,18 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         )
     }
 
+    fun openRestoreWithAuth() {
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        if (keyguard?.isDeviceSecure == true) {
+            verifyDeviceThen("Confirm it's you before restoring your Mithaq data") {
+                showRestore = true
+            }
+        } else {
+            // No device lock is configured; mirror backup and open directly.
+            showRestore = true
+        }
+    }
+
     // Nearby devices are refreshed only while the app is in front. Discovery
     // is passive: it updates addresses but never opens a connection by itself.
     LaunchedEffect(Unit) {
@@ -581,10 +681,11 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     }
 
     fun applyCode(text: String) {
-        if (com.iamfaizankhalid.mithaq.core.net.HotspotCode.isHotspotCode(text)) {
+        val trimmed = text.trim()
+        if (com.iamfaizankhalid.mithaq.core.net.HotspotCode.isHotspotCode(trimmed)) {
             scope.launch {
                 notify("Joining the hotspot…")
-                engine.joinHotspot(text)
+                engine.joinHotspot(trimmed)
                     .onSuccess { outcome ->
                         if (outcome.added) {
                             engine.requestConnection(outcome.contact.contactId)
@@ -598,7 +699,22 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             }
             return
         }
-        when (val result = engine.addContact(text.trim())) {
+        if (InviteCode.isCompact(trimmed)) {
+            scope.launch {
+                engine.joinShareCode(trimmed)
+                    .onSuccess { outcome ->
+                        engine.requestConnection(outcome.contact.contactId)
+                        if (outcome.added) {
+                            finishAdd(outcome.contact.contactId, outcome.contact.displayName)
+                        } else {
+                            notify("${outcome.contact.displayName} is already a contact")
+                        }
+                    }
+                    .onFailure { notify(it.message ?: "Could not use that code") }
+            }
+            return
+        }
+        when (val result = engine.addContact(trimmed)) {
             is AddContactResult.Added -> {
                 engine.requestConnection(result.contact.contactId)
                 finishAdd(result.contact.contactId, result.contact.displayName)
@@ -615,6 +731,7 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
         val saved = PhoneContacts.savedIdentities(context)
         var added = 0
         var known = 0
+        var skipped = 0
         var invalid = 0
         saved.forEach { entry ->
             val key = runCatching {
@@ -624,18 +741,44 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
                 invalid++
                 return@forEach
             }
-            when (engine.importContact(entry.mithaqId, entry.displayName, key)) {
-                is AddContactResult.Added -> added++
-                is AddContactResult.AlreadyExists -> known++
+            if (!engine.canImportPhonebookContact(entry.mithaqId)) {
+                skipped++
+                return@forEach
+            }
+            when (val result = engine.importContact(entry.mithaqId, entry.displayName, key)) {
+                is AddContactResult.Added -> {
+                    added++
+                    engine.linkPhoneContact(
+                        result.contact.contactId,
+                        entry.phoneContactId,
+                        entry.phoneName,
+                    )
+                }
+                is AddContactResult.AlreadyExists -> {
+                    known++
+                    engine.linkPhoneContact(
+                        result.contact.contactId,
+                        entry.phoneContactId,
+                        entry.phoneName,
+                    )
+                }
                 is AddContactResult.Invalid -> invalid++
             }
-            engine.linkPhoneContact(entry.mithaqId, entry.phoneContactId, entry.phoneName)
         }
         notify(
             when {
                 saved.isEmpty() -> "No Mithaq identities found in your phone contacts"
+                added > 0 && skipped > 0 ->
+                    "Imported $added contact${if (added == 1) "" else "s"}; " +
+                        "skipped $skipped not in your restored contacts"
                 added > 0 -> "Imported $added contact${if (added == 1) "" else "s"}"
+                known > 0 && skipped > 0 ->
+                    "Linked $known phonebook contact${if (known == 1) "" else "s"}; " +
+                        "skipped $skipped not in your restored contacts"
                 known > 0 -> "All $known phonebook contacts are already here"
+                skipped > 0 ->
+                    "Skipped $skipped phonebook contact${if (skipped == 1) "" else "s"} " +
+                        "not in your restored contacts"
                 else -> "No valid identities found"
             },
         )
@@ -817,99 +960,104 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
             }
         },
     ) { padding ->
-        if (state.identityLocked) {
-            Box(Modifier.fillMaxSize().padding(padding)) {
-                IdentityLockedScreen(onRestore = { showRestore = true })
-            }
-        } else if (tab == Tab.CONTACTS) {
-            ContactsScreen(
-                state = state,
-                modifier = Modifier.fillMaxSize().padding(padding),
-                onAdd = { showAdd = true },
-                onOpen = { deviceId -> openDevice(deviceId) },
-                onOpenPerson = { personId -> openPerson(personId) },
-                onApprove = {
-                    engine.approvePerson(it)
-                    notify("Connection allowed")
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            PermissionBanners(
+                notificationMissing = notificationPermissionMissing(context),
+                nearbyMissing = nearbyPermissionsMissing(context),
+                batteryOptimized = batteryOptimized,
+                overlaysAllowed = overlaysAllowed,
+                backgroundRunNeeded = needsBackgroundRunGuidance() &&
+                    !backgroundGuidanceDismissed,
+                onAllowNotifications = {
+                    awaitingSystemSetting = "manual"
+                    openNotificationSettings(context)
                 },
-                onDeny = {
-                    engine.rejectPerson(it)
-                    notify("Request rejected")
+                onAllowNearby = {
+                    val missing = missingCorePermissions(context)
+                    if (missing.isNotEmpty()) startupPermissions.launch(missing.toTypedArray())
+                },
+                onDisableBatteryOptimization = {
+                    awaitingSystemSetting = "battery"
+                    requestIgnoreBatteryOptimization(context)
+                },
+                onAllowOverlays = {
+                    awaitingSystemSetting = "overlay"
+                    openOverlaySettings(context)
+                },
+                onOpenBackgroundSettings = {
+                    awaitingSystemSetting = "manual"
+                    openAppDetails(context)
+                },
+                onDismissBackgroundGuidance = {
+                    permissionPrefs.edit()
+                        .putBoolean("background_guidance_dismissed", true)
+                        .apply()
+                    backgroundGuidanceDismissed = true
                 },
             )
-        } else if (tab == Tab.APPS) {
-            AppsScreen(
-                state = state,
-                engine = engine,
-                modifier = Modifier.fillMaxSize().padding(padding),
-                onNotify = ::notify,
-            )
-        } else {
-            SettingsScreen(
-                state = state,
-                engine = engine,
-                modifier = Modifier.fillMaxSize().padding(padding),
-                onChangeName = { showName = true },
-                onNotify = ::notify,
-                onOpenDiagnostics = { showDiagnostics = true },
-                onOpenInternet = { showInternet = true },
-                onOpenBluetooth = { showBluetoothSettings = true },
-                onOpenWifi = { showWifiSettings = true },
-                onOpenBackup = {
-                    val keyguard = context.getSystemService(KeyguardManager::class.java)
-                    if (keyguard?.isDeviceSecure == true) {
-                        verifyDeviceThen(
-                            "Confirm it's you before showing your identity backup",
-                        ) { showBackup = true }
-                    } else {
-                        // No device lock is configured; don't nag the user to
-                        // add one just to export a backup.
-                        showBackup = true
-                    }
-                },
-                onOpenRestore = { showRestore = true },
-                onImportPhoneContacts = { startPhoneImport() },
-            )
-        }
-    }
-
-    if (showPermissionSetup) {
-        AlertDialog(
-            onDismissRequest = { showPermissionSetup = false },
-            title = { Text("Set up Mithaq") },
-            text = {
-                Column {
-                    Text(
-                        "Mithaq needs these permissions to find nearby phones and keep " +
-                            "the connection service running:",
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    missingPermissionSummary(context).forEach { line ->
-                        Text("• $line", style = MaterialTheme.typography.bodyMedium)
-                        Spacer(Modifier.height(6.dp))
-                    }
-                    Text(
-                        "Android will ask for each group next. Camera, phonebook and " +
-                            "pop-ups are optional and are requested when you use them.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            if (state.identityLocked) {
+                Box(Modifier.fillMaxSize()) {
+                    IdentityLockedScreen(onRestore = { openRestoreWithAuth() })
                 }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showPermissionSetup = false
-                        if (missingPermissions.isNotEmpty()) {
-                            startupPermissions.launch(missingPermissions.toTypedArray())
+            } else if (tab == Tab.CONTACTS) {
+                ContactsScreen(
+                    state = state,
+                    modifier = Modifier.fillMaxSize(),
+                    onAdd = { showAdd = true },
+                    onOpen = { deviceId -> openDevice(deviceId) },
+                    onOpenPerson = { personId -> openPerson(personId) },
+                    onApprove = {
+                        engine.approvePerson(it)
+                        notify("Connection allowed")
+                    },
+                    onDeny = {
+                        engine.rejectPerson(it)
+                        notify("Request rejected")
+                    },
+                    onDismissRotation = { contactId ->
+                        engine.dismissRotationNotice(contactId)
+                        MithaqNotifier.cancelDeviceChanged(context, contactId)
+                    },
+                )
+            } else if (tab == Tab.APPS) {
+                AppsScreen(
+                    state = state,
+                    engine = engine,
+                    modifier = Modifier.fillMaxSize(),
+                    onNotify = ::notify,
+                )
+            } else {
+                SettingsScreen(
+                    state = state,
+                    engine = engine,
+                    modifier = Modifier.fillMaxSize(),
+                    onChangeName = { showName = true },
+                    onNotify = ::notify,
+                    onOpenDiagnostics = { showDiagnostics = true },
+                    onOpenInternet = { showInternet = true },
+                    onOpenBluetooth = { showBluetoothSettings = true },
+                    onOpenWifi = { showWifiSettings = true },
+                    onOpenBackup = {
+                        val keyguard = context.getSystemService(KeyguardManager::class.java)
+                        if (keyguard?.isDeviceSecure == true) {
+                            verifyDeviceThen(
+                                "Confirm it's you before backing up your Mithaq data",
+                            ) { showBackup = true }
+                        } else {
+                            // No device lock is configured; don't nag the user to
+                            // add one just to export a backup.
+                            showBackup = true
                         }
                     },
-                ) { Text("Continue") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPermissionSetup = false }) { Text("Not now") }
-            },
-        )
+                    onOpenRestore = { openRestoreWithAuth() },
+                    onShareLogs = {
+                        runCatching { AppLogSharing.share(context) }
+                            .onFailure { notify("Could not share app logs") }
+                    },
+                    onImportPhoneContacts = { startPhoneImport() },
+                )
+            }
+        }
     }
 
     if (showAdd) {
@@ -1218,7 +1366,9 @@ internal fun MithaqApp(engine: MithaqEngine, initialTab: Tab = Tab.CONTACTS) {
     }
 
     val pendingApp = state.apps.firstOrNull { !it.approved && !it.revoked }
-    if (pendingApp != null && pendingApp.appId != dismissedAccess) {
+    // Keep permission prompts out of the way while a restore is in progress and
+    // until Mithaq restarts to finish it.
+    if (pendingApp != null && pendingApp.appId != dismissedAccess && !showRestore) {
         val pendingLabel = appLabel(pendingApp.appId)
         AlertDialog(
             onDismissRequest = { dismissedAccess = pendingApp.appId },

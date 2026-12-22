@@ -35,6 +35,7 @@ class MithaqService : Service() {
     private val streamOwners = ConcurrentHashMap<Int, String>()
     private val requestScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var knownRequests: Set<String> = emptySet()
+    private val knownDeviceAlerts = HashSet<String>()
 
     private inner class BoundApplication(
         val appId: String,
@@ -226,6 +227,7 @@ class MithaqService : Service() {
             MithaqNotifier.serviceNotification(this),
         )
         watchConnectionRequests()
+        watchDeviceChanges()
     }
 
     /** Pops a modal card for every new inbound request, even over other apps. */
@@ -248,6 +250,43 @@ class MithaqService : Service() {
                             onReject = { engine.rejectPerson(it) },
                         ),
                     )
+                }
+            }
+        }
+    }
+
+    /**
+     * Posts one "changed their device" notification per rotation notice and
+     * clears it once the contact acknowledges the notice. If notifications are
+     * unavailable, the persistent list pill is shown instead.
+     */
+    private fun watchDeviceChanges() {
+        requestScope.launch {
+            engine.state.collect { snapshot ->
+                val changed = snapshot.contacts.filter {
+                    it.rotationNotice != null || it.rotationConflict
+                }
+                val activeIds = changed.mapTo(HashSet()) { it.contactId }
+                val stale = knownDeviceAlerts.filter { it !in activeIds }
+                stale.forEach { contactId ->
+                    MithaqNotifier.cancelDeviceChanged(this@MithaqService, contactId)
+                    knownDeviceAlerts.remove(contactId)
+                }
+                changed.forEach { contact ->
+                    if (contact.rotationAlerted) return@forEach
+                    val posted = MithaqNotifier.notifyDeviceChanged(
+                        context = this@MithaqService,
+                        contactId = contact.contactId,
+                        displayName = contact.displayName,
+                        conflict = contact.rotationConflict && contact.rotationNotice == null,
+                    )
+                    if (posted) {
+                        knownDeviceAlerts += contact.contactId
+                        engine.markRotationAlerted(contact.contactId)
+                    } else {
+                        engine.markRotationAlerted(contact.contactId)
+                        engine.showRotationPill(contact.contactId)
+                    }
                 }
             }
         }

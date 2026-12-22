@@ -10,8 +10,52 @@ package com.iamfaizankhalid.mithaq.core.transport
  */
 internal object RelayPolicy {
 
-    /** Stable identity for a relay URL: no surrounding space or trailing slash. */
-    fun key(url: String): String = url.trim().trimEnd('/')
+    /**
+     * Stable identity for a relay URL: no surrounding space, trailing slash
+     * or DNS root dot, and case-insensitive. The stores save origins without
+     * a trailing slash while iroh reports them with one, so both must match.
+     */
+    fun key(url: String): String =
+        url.trim().trimEnd('/').removeSuffix(".").lowercase()
+
+    /**
+     * Relay dial candidates that are actually selected on this device.
+     *
+     * A ticket or signed record is supplied by a peer and may advertise a
+     * relay this device disabled. Only selected relays may be used for
+     * signaling, fallback or traffic, so everything else is dropped here
+     * before any dial path sees it.
+     */
+    fun filterSelected(candidates: List<String>, selected: List<String>): List<String> {
+        if (candidates.isEmpty() || selected.isEmpty()) return emptyList()
+        val allowed = selected.mapTo(HashSet(), ::key)
+        val seen = HashSet<String>()
+        return candidates.filter { candidate ->
+            val candidateKey = key(candidate)
+            candidateKey.isNotEmpty() && candidateKey in allowed && seen.add(candidateKey)
+        }
+    }
+
+    /** Whether [url] is one of the [selected] relays. */
+    fun isSelected(url: String, selected: List<String>): Boolean =
+        filterSelected(listOf(url), selected).isNotEmpty()
+
+    /**
+     * Whether a connection path may carry or introduce traffic. Direct IP
+     * paths are always allowed; a relay path is allowed only when its URL is
+     * one of the relays currently selected on this device.
+     */
+    fun pathAllowed(remoteAddr: String, isRelay: Boolean, selected: List<String>): Boolean =
+        !isRelay || isSelected(remoteAddr, selected)
+
+    /** Normalized keys of [urls], preserving order and dropping duplicates. */
+    fun distinctByKey(urls: List<String>): List<String> {
+        val seen = HashSet<String>()
+        return urls.filter { url ->
+            val key = key(url)
+            key.isNotEmpty() && seen.add(key)
+        }
+    }
 
     fun rank(url: String): Int {
         val host = url.lowercase()
@@ -38,15 +82,17 @@ internal object RelayPolicy {
      * while aps1 is reachable.
      */
     fun bootstrap(urls: List<String>): List<String> {
-        val preferred = preferred(urls) ?: return urls.distinct()
+        val distinct = distinctByKey(urls)
+        val preferred = preferred(distinct) ?: return distinct
         return listOf(preferred)
     }
 
     /** Other selected relays, added only when the preferred relay is unreachable. */
     fun fallbacks(urls: List<String>): List<String> {
-        val preferred = preferred(urls) ?: return emptyList()
+        val distinct = distinctByKey(urls)
+        val preferred = preferred(distinct) ?: return emptyList()
         val preferredKey = key(preferred)
-        return urls.filterNot { key(it) == preferredKey }.distinct()
+        return distinct.filterNot { key(it) == preferredKey }
     }
 
     /**

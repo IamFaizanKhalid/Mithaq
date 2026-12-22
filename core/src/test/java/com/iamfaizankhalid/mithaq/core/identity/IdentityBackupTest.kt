@@ -36,6 +36,8 @@ class IdentityBackupTest {
         assertArrayEquals(current.signingPrivateKey, decoded.identity!!.signingPrivateKey)
         assertArrayEquals(current.signingPublicKey, decoded.identity!!.signingPublicKey)
         assertEquals(current.rotationChain, decoded.identity!!.rotationChain)
+        assertEquals(1, decoded.identity!!.previousPrivateKeys.size)
+        assertArrayEquals(old.privateKey, decoded.identity!!.previousPrivateKeys.single())
         assertEquals("Faizan", decoded.displayName)
         assertEquals("X", decoded.contacts!!.getJSONObject(0).getString("contactId"))
         assertEquals("dark", decoded.settings!!.getString("theme"))
@@ -60,6 +62,21 @@ class IdentityBackupTest {
         assertFalse(decoded.hasIdentity)
         assertTrue(decoded.hasContacts)
         assertNull(decoded.identity)
+    }
+
+    @Test
+    fun backupOfRestoredIdentityKeepsAllRetiredKeysAcrossAnotherRestore() {
+        val original = Identity.generate()
+        val firstRestore = Identity.successorOf(original)
+        val code = IdentityBackup.encode(
+            IdentityBackup.Bundle(identity = firstRestore, displayName = "A"),
+            "secret",
+        )
+        val decoded = IdentityBackup.decode(code, "secret").getOrThrow()
+        val secondRestore = Identity.successorOf(decoded.identity!!)
+        assertEquals(2, secondRestore.previousPrivateKeys.size)
+        assertArrayEquals(original.privateKey, secondRestore.previousPrivateKeys[0])
+        assertArrayEquals(firstRestore.privateKey, secondRestore.previousPrivateKeys[1])
     }
 
     @Test

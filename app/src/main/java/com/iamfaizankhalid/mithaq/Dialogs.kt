@@ -343,6 +343,14 @@ internal fun PersonDialog(
                                     )
                                     .padding(horizontal = 48.dp),
                             )
+                            if (person.showsIdChangedPill) {
+                                Spacer(Modifier.height(6.dp))
+                                IdChangedPill()
+                            }
+                            if (person.showsNotSyncedPill) {
+                                Spacer(Modifier.height(6.dp))
+                                NotSyncedPill()
+                            }
                             Spacer(Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(
@@ -470,6 +478,16 @@ internal fun PersonDialog(
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
+                                        }
+                                        if (device.showsIdChangedPill || device.showsNotSyncedPill) {
+                                            Spacer(Modifier.width(8.dp))
+                                            Column(
+                                                horizontalAlignment = Alignment.End,
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                if (device.showsIdChangedPill) IdChangedPill()
+                                                if (device.showsNotSyncedPill) NotSyncedPill()
+                                            }
                                         }
                                         Text(
                                             "›",
@@ -801,6 +819,7 @@ internal fun ContactDialog(
     onRequest: () -> Unit,
     traffic: String,
 ) {
+    val context = LocalContext.current
     var confirmRemove by remember { mutableStateOf(false) }
     var moving by remember { mutableStateOf(false) }
     var editingName by remember { mutableStateOf(false) }
@@ -842,14 +861,16 @@ internal fun ContactDialog(
                     contact.rotationNotice?.let { notice ->
                         item {
                             Card(
+                                border = BorderStroke(1.dp, WarningOutline),
                                 colors = CardDefaults.cardColors(
-                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    containerColor = WarningContainer,
                                 ),
                             ) {
                                 Column(Modifier.fillMaxWidth().padding(14.dp)) {
                                     Text(
                                         "${contact.displayName} moved to a new identity",
                                         style = MaterialTheme.typography.titleSmall,
+                                        color = WarningContent,
                                     )
                                     Spacer(Modifier.height(6.dp))
                                     Text(
@@ -857,6 +878,7 @@ internal fun ContactDialog(
                                             "Old fingerprint: ${notice.oldFingerprint}\n" +
                                             "New fingerprint: ${notice.newFingerprint}",
                                         style = MaterialTheme.typography.bodySmall,
+                                        color = WarningContent,
                                     )
                                     Spacer(Modifier.height(8.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -865,15 +887,24 @@ internal fun ContactDialog(
                                                 engine.dismissRotationNotice(
                                                     contact.contactId,
                                                 )
+                                                MithaqNotifier.cancelDeviceChanged(
+                                                    context,
+                                                    contact.contactId,
+                                                )
                                             },
-                                        ) { Text("OK") }
+                                        ) { Text("OK", color = WarningContent) }
                                         TextButton(
                                             onClick = {
                                                 engine.rejectRotation(contact.contactId)
                                                 onNotify("Contact removed")
                                                 onDismiss()
                                             },
-                                        ) { Text("This wasn't ${contact.displayName}") }
+                                        ) {
+                                            Text(
+                                                "This wasn't ${contact.displayName}",
+                                                color = WarningContent,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -902,6 +933,10 @@ internal fun ContactDialog(
                                     TextButton(
                                         onClick = {
                                             engine.dismissRotationNotice(contact.contactId)
+                                            MithaqNotifier.cancelDeviceChanged(
+                                                context,
+                                                contact.contactId,
+                                            )
                                         },
                                     ) { Text("Dismiss") }
                                 }
@@ -924,6 +959,14 @@ internal fun ContactDialog(
                                     .clickable { editingName = true }
                                     .padding(horizontal = 10.dp, vertical = 2.dp),
                             )
+                            if (contact.showsIdChangedPill) {
+                                Spacer(Modifier.height(6.dp))
+                                IdChangedPill()
+                            }
+                            if (contact.showsNotSyncedPill) {
+                                Spacer(Modifier.height(6.dp))
+                                NotSyncedPill()
+                            }
                             Spacer(Modifier.height(6.dp))
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(

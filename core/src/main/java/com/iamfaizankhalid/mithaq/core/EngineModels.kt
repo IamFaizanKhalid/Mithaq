@@ -113,6 +113,15 @@ data class ContactView(
     val rotationNotice: RotationNotice? = null,
     /** Two different successors were seen for the same sequence. */
     val rotationConflict: Boolean = false,
+    /** The Android device-change notification was already posted. */
+    val rotationAlerted: Boolean = false,
+    /** The notification was dismissed or skipped; show a "Device changed" pill. */
+    val rotationPill: Boolean = false,
+    /**
+     * This contact still knows our pre-restore identity. The engine keeps
+     * retrying until a handshake confirms the signed move; show "Not synced".
+     */
+    val awaitingMyRotation: Boolean = false,
     val requestedAtEpochMs: Long = 0L,
     val paths: List<PathView> = emptyList(),
     val phoneContactId: Long = 0L,
@@ -157,6 +166,8 @@ data class ContactGroupView(
     val rejected: Boolean = false,
     val removedByPeer: Boolean = false,
     val unpaired: Boolean = false,
+    /** At least one device in this group still needs our new identity. */
+    val awaitingMyRotation: Boolean = false,
     val nearby: Boolean,
     val addedAtEpochMs: Long = 0L,
     val lastConnectedAtEpochMs: Long = 0L,

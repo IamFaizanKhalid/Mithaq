@@ -24,14 +24,56 @@ class Identity private constructor(
     val seq: Long = 0L,
     /** Moves from earlier keys to this one, oldest first. */
     val rotationChain: List<KeyRotation> = emptyList(),
+    /**
+     * Noise private keys this identity retired through restores, oldest
+     * first. Each entry is used for the first handshake after a restore or
+     * for looking up a contact that still saved that older key. Keys are kept
+     * across repeated restores so a contact stuck on any ancestor can still
+     * reach this device on any network. Never used again after that contact
+     * acknowledges the current key.
+     */
+    val previousPrivateKeys: List<ByteArray> = emptyList(),
 ) {
     val contactId: String = ContactId.fromPublicKey(publicKey)
+
+    /** The key immediately before the current one, if any. */
+    val previousPrivateKey: ByteArray? get() = previousPrivateKeys.lastOrNull()
 
     /** The contact id contacts knew before this identity replaced it. */
     val previousContactId: String? get() = rotationChain.lastOrNull()?.from
 
     /** Retired keys this identity moved away from. Never deleted. */
     val previousKeys: List<KeyRotation> get() = rotationChain
+
+    private fun noiseIdentity(privateKey: ByteArray): Identity {
+        val public = ByteArray(32)
+        Curve25519.eval(public, 0, privateKey, null)
+        return Identity(
+            privateKey = privateKey.copyOf(),
+            publicKey = public,
+            signingPrivateKey = signingPrivateKey.copyOf(),
+            signingPublicKey = signingPublicKey.copyOf(),
+            seq = seq,
+            rotationChain = rotationChain,
+        )
+    }
+
+    /**
+     * A Noise identity using the key from before the restore. The signing key
+     * stays the current one so the handshake payload carries the signed move.
+     */
+    fun previousHandshakeIdentity(): Identity? {
+        val key = previousPrivateKey ?: return null
+        return noiseIdentity(key)
+    }
+
+    /**
+     * Current identity first, then every retired Noise identity. Used when a
+     * contact may still know any earlier key, for example before it has
+     * acknowledged our signed move.
+     */
+    fun handshakeIdentities(): List<Identity> =
+        listOf(this) + previousPrivateKeys.asReversed().map(::noiseIdentity)
 
     fun identityKeyBase64(): String = Base64.encodeToString(publicKey, Base64.NO_WRAP)
 
@@ -45,10 +87,17 @@ class Identity private constructor(
         .put("signingPublicKey", Base64.encodeToString(signingPublicKey, Base64.NO_WRAP))
         .put("seq", seq)
         .put("rotationChain", JSONArray().apply { rotationChain.forEach { put(it.toJson()) } })
+        .put(
+            "previousPrivateKeys",
+            JSONArray().apply {
+                previousPrivateKeys.forEach { put(Base64.encodeToString(it, Base64.NO_WRAP)) }
+            },
+        )
 
     fun destroy() {
         privateKey.fill(0)
         signingPrivateKey.fill(0)
+        previousPrivateKeys.forEach { it.fill(0) }
     }
 
     companion object {
@@ -93,9 +142,9 @@ class Identity private constructor(
 
         /**
          * Creates the new active identity after restoring [old]'s backup.
-         * The new key pair is fresh and its sequence is one past the old
-         * identity; [old]'s keys only sign the move record and are not kept
-         * active.
+         * The new key pair is fresh; the backed-up Noise key is kept only so
+         * existing contacts can be reached once with the key they already
+         * know, and then learn the signed successor.
          */
         fun successorOf(old: Identity, issuedAt: Long = System.currentTimeMillis()): Identity {
             val fresh = generate(
@@ -110,6 +159,8 @@ class Identity private constructor(
                 signingPublicKey = fresh.signingPublicKey,
                 seq = fresh.seq,
                 rotationChain = old.rotationChain + record,
+                previousPrivateKeys = old.previousPrivateKeys.map { it.copyOf() } +
+                    old.privateKey.copyOf(),
             )
         }
 
@@ -177,6 +228,43 @@ class Identity private constructor(
             check(chain.lastOrNull()?.to?.let { it == base.contactId } != false) {
                 "identity rotation chain does not end at the active key"
             }
+            val retiredIds = (chain.map { it.from } + chain.map { it.to }).toSet()
+            val retiredArray = json.optJSONArray("previousPrivateKeys")
+            val retiredKeys = if (retiredArray != null) {
+                (0 until retiredArray.length()).map { index ->
+                    Base64.decode(retiredArray.getString(index), Base64.NO_WRAP)
+                }
+            } else {
+                // Identity files written before multiple retired keys were
+                // kept stored only the immediate predecessor key.
+                json.optString("previousPrivateKey")
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { listOf(Base64.decode(it, Base64.NO_WRAP)) }
+                    .orEmpty()
+            }
+            val seenRetiredIds = HashSet<String>()
+            retiredKeys.forEach { key ->
+                require(key.size == 32) { "previous identity key is not 32 bytes" }
+                val previousPublic = ByteArray(32)
+                Curve25519.eval(previousPublic, 0, key, null)
+                val retiredId = ContactId.fromPublicKey(previousPublic)
+                check(retiredId != base.contactId) {
+                    "previous identity key is still the active key"
+                }
+                check(retiredId in retiredIds) {
+                    "previous identity key does not match the rotation chain"
+                }
+                check(seenRetiredIds.add(retiredId)) {
+                    "previous identity key is listed twice"
+                }
+            }
+            if (retiredKeys.isNotEmpty()) {
+                val lastRetiredPublic = ByteArray(32)
+                Curve25519.eval(lastRetiredPublic, 0, retiredKeys.last(), null)
+                check(chain.lastOrNull()?.from == ContactId.fromPublicKey(lastRetiredPublic)) {
+                    "previous identity key does not match the rotation chain"
+                }
+            }
             return Identity(
                 privateKey = base.privateKey,
                 publicKey = base.publicKey,
@@ -184,6 +272,7 @@ class Identity private constructor(
                 signingPublicKey = base.signingPublicKey,
                 seq = seq,
                 rotationChain = chain,
+                previousPrivateKeys = retiredKeys,
             )
         }
 

@@ -17,6 +17,7 @@ import com.iamfaizankhalid.mithaq.core.contacts.Person
 import com.iamfaizankhalid.mithaq.core.contacts.PersonStore
 import com.iamfaizankhalid.mithaq.core.contacts.ProfileStore
 import com.iamfaizankhalid.mithaq.core.contacts.RequestNotifier
+import com.iamfaizankhalid.mithaq.core.contacts.RotationSync
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
@@ -63,8 +64,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -87,10 +90,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     val identity: Identity = Identity.loadOrCreate(appContext)
     val profile = ProfileStore(appContext)
     val localDeviceKind: DeviceKind by lazy { DeviceKind.detect(appContext) }
-    val contacts = ContactStore(appContext) { refresh() }
+    private val rotationSyncWake = Channel<Unit>(Channel.CONFLATED)
+    val contacts = ContactStore(appContext) {
+        refresh()
+        rotationSyncWake.trySend(Unit)
+    }
     private val persons = PersonStore(appContext) { refresh() }
     private val notifier = RequestNotifier(appContext)
     private val prefs = appContext.getSharedPreferences("mithaq", Context.MODE_PRIVATE)
+    private val phonebookPrefs = appContext.getSharedPreferences(
+        "mithaq_phonebook",
+        Context.MODE_PRIVATE,
+    )
 
     @Volatile
     private var discoverable: Boolean = prefs.getBoolean(KEY_DISCOVERABLE, true)
@@ -196,6 +207,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         contacts = contacts,
         dht = endpointDht,
         log = ::log,
+        selectedRelays = { iroh.selectedRelayUrls() },
     )
     private var endpointPublishJob: Job? = null
     private val endpointPublishLock = Any()
@@ -210,6 +222,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val servers = ServerStore(appContext)
     @Volatile
     private var pairingWindowUntil = 0L
+    private var shareScreenOpen = false
     @Volatile
     private var activePairing: PairingOffer? = null
     private val discovery = LanDiscovery(
@@ -375,6 +388,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private var physicalNetworkCallback: android.net.ConnectivityManager.NetworkCallback? = null
     private var bluetoothReceiver: android.content.BroadcastReceiver? = null
     private var networkRecoveryJob: Job? = null
+    private var rotationSyncJob: Job? = null
+    private val rotationSyncAttempts = ConcurrentHashMap<String, Job>()
     private val monitoredNetworks = HashMap<android.net.Network, String>()
     private val networkLock = Any()
     @Volatile
@@ -492,6 +507,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             log("mithaqdrop: off (Bluetooth is disabled)")
         }
         connections.start()
+        startRotationSync()
         startTransportMonitor()
         nat.start(transport.port)
         log("engine: identity ${identity.contactId}, tcp ${transport.port}")
@@ -508,6 +524,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     fun stop() {
+        rotationSyncJob?.cancel()
+        rotationSyncJob = null
+        rotationSyncAttempts.values.forEach { it.cancel() }
+        rotationSyncAttempts.clear()
         endpointPublishJob?.cancel()
         endpointPublishJob = null
         pathWatchJob?.cancel()
@@ -517,6 +537,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         discardNatResult()
         hotspot.stop()
         hotspotSharing = false
+        shareScreenOpen = false
         nat.stop()
         ble.setDropMode(false)
         dropCandidate = null
@@ -799,6 +820,73 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
+     * Keeps telling every contact about the identity restored on this device.
+     * The first attempt is immediate; failed contacts wait on the persisted
+     * [RotationSync] schedule and stay marked until a handshake confirms they
+     * learned the new key.
+     */
+    private fun startRotationSync() {
+        rotationSyncJob?.cancel()
+        rotationSyncJob = scope.launch(Dispatchers.IO) {
+            while (started && !identityLocked) {
+                val now = System.currentTimeMillis()
+                val pending = contacts.all().filter(RotationSync::isPending)
+                if (pending.isEmpty()) {
+                    rotationSyncWake.receive()
+                    continue
+                }
+                val due = pending.filter { RotationSync.isDue(it, now) }
+                if (due.isEmpty()) {
+                    val nextAt = pending.minOf { it.myRotationNextAttemptAtEpochMs }
+                    val waitMs = (nextAt - now).coerceAtLeast(1L)
+                    withTimeoutOrNull(waitMs) { rotationSyncWake.receive() }
+                    continue
+                }
+                val jobs = due.mapNotNull { contact ->
+                    val id = contact.contactId
+                    if (rotationSyncAttempts[id]?.isActive == true) {
+                        null
+                    } else {
+                        val job = scope.launch(Dispatchers.IO) {
+                            attemptRotationSync(id)
+                        }
+                        rotationSyncAttempts[id] = job
+                        job.invokeOnCompletion {
+                            rotationSyncAttempts.remove(id, job)
+                            rotationSyncWake.trySend(Unit)
+                        }
+                        job
+                    }
+                }
+                if (jobs.isEmpty()) {
+                    rotationSyncWake.receive()
+                } else {
+                    jobs.joinAll()
+                }
+            }
+        }
+    }
+
+    private suspend fun attemptRotationSync(contactId: String) {
+        val contact = contacts.get(contactId) ?: return
+        if (!RotationSync.isDue(contact, System.currentTimeMillis())) return
+        val connected = runCatching {
+            connections.ensureConnection(contactId, force = true)
+        }.isSuccess
+        if (connected && contacts.get(contactId)?.awaitingMyRotation != true) {
+            log("identity sync: ${contact.displayName} learned the new identity")
+            return
+        }
+        val updated = contacts.markMyRotationAttemptFailed(contactId) ?: return
+        val waitSeconds = RotationSync.retryDelayMs(updated.myRotationAttempts) / 1_000
+        log(
+            "identity sync: ${contact.displayName} " +
+                (if (connected) "not confirmed" else "unavailable") +
+                "; retry #${updated.myRotationAttempts} in ${waitSeconds}s",
+        )
+    }
+
+    /**
      * Android's own network monitor is authoritative for which interface is
      * the default route. iroh's native monitor cannot see Android handovers,
      * so wait for the burst of callbacks to settle, rebuild the endpoint on
@@ -846,6 +934,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     override fun onNetworkAvailable() {
+        rotationSyncWake.trySend(Unit)
         val waiting = streams.values
             .filter { it.connection == null }
             .mapTo(HashSet()) { it.contactId }
@@ -1050,7 +1139,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     /** Selected relays in the order they are offered. */
     private fun enabledRelayUrls(): List<String> {
         val defaults = builtInRelays.filter { relayDefaultEnabled(it) }
-        return (defaults + relayStore.enabledServers()).distinct()
+        return RelayPolicy.distinctByKey(defaults + relayStore.enabledServers())
     }
 
     private fun syncRelays(enabled: Boolean = options.relay || options.signaling) {
@@ -1376,6 +1465,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         publicKey: ByteArray,
     ): AddContactResult {
         if (contactId == identity.contactId) return AddContactResult.Invalid("that is this device")
+        if (!canImportPhonebookContact(contactId)) {
+            return AddContactResult.Invalid("not in the restored contact book")
+        }
+        contacts.resolve(contactId)?.takeIf { it.contactId != contactId }?.let { moved ->
+            return AddContactResult.AlreadyExists(moved)
+        }
         val result = contacts.add(
             contactId = contactId,
             displayName = displayName,
@@ -1390,40 +1485,52 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return result
     }
 
+    /**
+     * After a restore, the restored contact book is authoritative. Phonebook
+     * identities that were not part of it are only linked when they already
+     * exist, never added as new contacts automatically.
+     */
+    fun canImportPhonebookContact(contactId: String): Boolean {
+        if (!phonebookPrefs.getBoolean(KEY_PHONEBOOK_RESTORE_ONLY, false)) return true
+        return contacts.resolve(contactId) != null
+    }
+
     fun exportIdentity(password: String): String =
         IdentityBackup.encode(identity, displayName(), password)
 
+    /** Full backup: identity, contacts, settings and app settings together. */
+    fun exportBackup(password: String): String = exportBackup(password, IdentityBackup.Selection())
+
     /**
-     * Builds a backup bundle containing exactly the sections the user
-     * selected. Identity keys require a password; contacts and settings can be
-     * saved without one.
+     * Builds a backup bundle. Backups always contain every section; the
+     * selection parameter is retained only for source compatibility.
      */
+    @Suppress("UNUSED_PARAMETER")
     fun exportBackup(password: String, selection: IdentityBackup.Selection): String {
-        require(selection.any) { "Choose something to back up" }
-        if (selection.identity && password.isBlank()) {
-            throw IllegalArgumentException("A backup with identity keys needs a password")
+        if (password.isBlank()) {
+            throw IllegalArgumentException("A backup needs a password")
         }
-        val contactsJson = if (selection.contacts) {
-            JSONArray().apply { contacts.all().forEach { put(it.toBackupJson()) } }
-        } else {
-            null
-        }
-        val settingsJson = if (selection.settings) exportSettings() else null
-        val appSettingsJson = if (selection.appSettings) exportAppSettings() else null
+        val contactsJson = JSONArray().apply { contacts.all().forEach { put(it.toBackupJson()) } }
         return IdentityBackup.encode(
             IdentityBackup.Bundle(
-                identity = if (selection.identity) identity else null,
+                identity = identity,
                 displayName = displayName(),
                 contacts = contactsJson,
-                settings = settingsJson,
-                appSettings = appSettingsJson,
+                settings = exportSettings(),
+                appSettings = exportAppSettings(),
             ),
             password,
         )
     }
 
+    /** Restores every section in the backup. */
+    fun restoreBackup(code: String, password: String): Result<RestoreSummary> =
+        restoreBackup(code, password, IdentityBackup.Selection())
+
     /**
-     * Restores the selected sections from a backup bundle.
+     * Restores the selected sections from a backup bundle. A restore is a
+     * full replacement for the selected sections: previous contacts, removal
+     * tombstones, people and settings are cleared before backup data is applied.
      *
      * Contacts restored without identity keys become unpaired address-book
      * entries; they must be paired fresh. An identity restore overwrites the
@@ -1450,6 +1557,21 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             throw IllegalArgumentException("This backup has no app settings")
         }
 
+        val wasLocked = identityLocked
+        if (selection.contacts) {
+            connections.disconnectAll("restored from backup")
+            streams.values.toList().forEach { closeStreamHandle(it, "restored from backup") }
+            remoteApps.clear()
+            appLinkContacts.clear()
+            appConnectionTypes.clear()
+            contactBytesSent.clear()
+            contactBytesReceived.clear()
+            contacts.clearAll()
+            persons.clearAll()
+            clearAvatarFiles()
+        }
+        if (selection.settings) clearSettingsState()
+
         var identityRestored = false
         if (selection.identity) {
             // Restoring never makes the backed-up key active again: it becomes
@@ -1458,11 +1580,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             Identity.persist(appContext, successor)
             // Restoring identity also clears a moved-identity lock from an
             // older installation, since the user supplied a newer backup.
-            if (identityLocked) {
-                identityLocked = false
-                prefs.edit().remove(KEY_IDENTITY_LOCKED).apply()
-            }
+            identityLocked = false
+            prefs.edit().remove(KEY_IDENTITY_LOCKED).apply()
             identityRestored = true
+            // The running engine still holds the superseded identity in
+            // memory. Stop all transports and background reconnects now so it
+            // cannot connect with the old key or write runtime endpoint state
+            // before the user restarts Mithaq.
+            stop()
             log("identity: restored as new device key seq ${successor.seq}; restart required")
         }
         val contactsRestored = if (selection.contacts) {
@@ -1474,6 +1599,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         } else {
             0
         }
+        if (selection.contacts) {
+            phonebookPrefs.edit()
+                .putBoolean(KEY_PHONEBOOK_RESTORE_ONLY, true)
+                .apply()
+        }
         if (identityRestored) {
             // Any contact that was already on this device also still knows the
             // superseded key and must receive the signed move on its next
@@ -1484,6 +1614,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (selection.settings) {
             importSettings(bundle.settings!!)
             settingsRestored = true
+        }
+        // The old identity lock only survives a restore that kept settings and
+        // did not replace the identity.
+        if (!identityRestored && wasLocked && selection.settings) {
+            identityLocked = true
+            prefs.edit().putBoolean(KEY_IDENTITY_LOCKED, true).apply()
+        }
+        if (selection.identity || selection.settings) {
+            profile.displayName = bundle.displayName
         }
         val appSettingsRestored = if (selection.appSettings) {
             importAppSettings(bundle.appSettings!!)
@@ -1498,6 +1637,39 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             settingsRestored = settingsRestored,
             appSettingsRestored = appSettingsRestored,
         )
+    }
+
+    private fun clearAvatarFiles() {
+        val dir = java.io.File(appContext.filesDir, "avatars")
+        runCatching { dir.listFiles()?.forEach { it.delete() } }
+    }
+
+    /**
+     * Drops all restorable settings and app-access state before applying a
+     * settings backup, so values that were not in the backup do not survive.
+     */
+    private fun clearSettingsState() {
+        relayStore.importState(JSONObject())
+        servers.importState(JSONObject())
+        stunStore.importState(JSONObject())
+        prefs.edit()
+            .clear()
+            .putInt(KEY_APP_ACCESS_SCHEMA, 2)
+            .apply()
+        synchronized(approvedApps) { approvedApps.clear() }
+        synchronized(revokedApps) { revokedApps.clear() }
+        appApprovedAt.clear()
+        appLastActive.clear()
+        appConnectionTypes.clear()
+        appLinkContacts.clear()
+        remoteApps.clear()
+        contactBytesSent.clear()
+        contactBytesReceived.clear()
+        discoverable = true
+        identityLocked = false
+        mithaqDrop = false
+        options = ConnectionOptions()
+        photoSync = PhotoSyncMode.OFF
     }
 
     /**
@@ -1574,17 +1746,19 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 ),
                 stun = values.optBoolean(KEY_USE_STUN, options.stun),
             )
-            if (next != options) setConnectionOptions(next)
+            setConnectionOptions(next)
             val visible = values.optBoolean(KEY_DISCOVERABLE, discoverable)
-            if (visible != discoverable) setDiscoverable(visible)
-            if (values.has(KEY_PHOTO_SYNC)) {
-                val mode = runCatching {
+            setDiscoverable(visible)
+            val mode = if (values.has(KEY_PHOTO_SYNC)) {
+                runCatching {
                     PhotoSyncMode.valueOf(values.optString(KEY_PHOTO_SYNC, PhotoSyncMode.OFF.name))
                 }.getOrDefault(PhotoSyncMode.OFF)
-                if (mode != photoSync) setPhotoSync(mode)
+            } else {
+                PhotoSyncMode.OFF
             }
+            setPhotoSync(mode)
             val drop = values.optBoolean(KEY_MITHAQ_DROP, mithaqDrop)
-            if (drop != mithaqDrop) setMithaqDrop(drop)
+            setMithaqDrop(drop)
         }
         ensureRelaySelection()
         syncRelays()
@@ -1623,6 +1797,28 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             deviceKind = localDeviceKind.id,
             signingKey = identity.signingPublicKey,
         )
+    }
+
+    /**
+     * The small QR/paste card shown on the Share screen: public identity keys
+     * plus the current pairing code when one is available.
+     */
+    fun shareCode(pairingCode: String? = null): String = InviteCode.createCompact(
+        contactId = identity.contactId,
+        displayName = displayName(),
+        publicKey = identity.publicKey,
+        signingKey = identity.signingPublicKey,
+        pairingCode = pairingCode,
+        deviceKind = localDeviceKind.id,
+    )
+
+    /** Share screen is open, so unknown peers carrying our ID may reach us. */
+    fun beginShareWindow() {
+        shareScreenOpen = true
+    }
+
+    fun endShareWindow() {
+        shareScreenOpen = false
     }
 
     fun addContact(code: String): AddContactResult {
@@ -1683,7 +1879,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      */
     private fun isVisible(): Boolean = discoverable || pairingOpen() || hotspotSharing
 
-    private fun pairingOpen(): Boolean = pairingWindowUntil > System.currentTimeMillis()
+    private fun pairingOpen(): Boolean =
+        shareScreenOpen || pairingWindowUntil > System.currentTimeMillis()
 
     /**
      * A pairing code is only useful when the other device can dial this phone:
@@ -1864,7 +2061,43 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * the peer's identity, so the usual contact request and approval flow runs
      * unchanged and no manual address entry is needed.
      */
-    suspend fun joinWithCode(code: String): Result<ContactAddOutcome> = runCatching {
+    suspend fun joinWithCode(code: String): Result<ContactAddOutcome> =
+        joinWithPairingCode(code, expected = null)
+
+    /**
+     * Handles a compact Share QR/code. When it carries a pairing code, claim it
+     * over the internet and verify that the claimed ticket matches the public
+     * key pinned in the shared code. If the code is unavailable (expired or
+     * offline), fall back to adding the pinned public key so other channels
+     * such as the same Wi-Fi can still connect.
+     */
+    suspend fun joinShareCode(code: String): Result<ContactAddOutcome> = runCatching {
+        val parsed = runCatching { InviteCode.parse(code) }.getOrElse {
+            throw java.io.IOException(it.message ?: "invalid share code")
+        }
+        if (parsed.contactId == identity.contactId) {
+            throw java.io.IOException("That is this device's own code")
+        }
+        val pairingCode = parsed.pairingCode
+        if (pairingCode != null) {
+            val paired = joinWithPairingCode(pairingCode, expected = parsed)
+            if (paired.isSuccess) return@runCatching paired.getOrThrow()
+            log(
+                "pairing: shared code unavailable, using public key only: " +
+                    paired.exceptionOrNull()?.message,
+            )
+        }
+        when (val result = contacts.addFromInvite(parsed)) {
+            is AddContactResult.Added -> ContactAddOutcome(result.contact, true)
+            is AddContactResult.AlreadyExists -> ContactAddOutcome(result.contact, false)
+            is AddContactResult.Invalid -> throw java.io.IOException(result.reason)
+        }
+    }
+
+    private suspend fun joinWithPairingCode(
+        code: String,
+        expected: InviteCode.Parsed?,
+    ): Result<ContactAddOutcome> = runCatching {
         if (!options.rendezvous) throw java.io.IOException("Rendezvous is disabled in settings")
         val normalized = RendezvousClient.normalizeCode(code)
         if (!iroh.awaitReady(25_000)) throw java.io.IOException("Internet connection is not ready")
@@ -1880,15 +2113,33 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         ) {
             throw java.io.IOException("That code belongs to an incompatible device")
         }
+        if (expected != null) {
+            if (expected.contactId != ticket.contactId ||
+                !expected.publicKey.contentEquals(ticket.publicKey)
+            ) {
+                throw java.io.IOException("That code belongs to a different device")
+            }
+            val expectedSigning = expected.signingKey
+            if (expectedSigning != null && ticket.signingKey != null &&
+                !expectedSigning.contentEquals(ticket.signingKey)
+            ) {
+                throw java.io.IOException("That code belongs to a different device")
+            }
+        }
+        val displayName = ticket.displayName.ifBlank {
+            expected?.displayName.orEmpty()
+        }.ifBlank { "Mithaq peer" }
+        val deviceKind = ticket.deviceKind.ifBlank { expected?.deviceKind.orEmpty() }
+        val signingKey = ticket.signingKey ?: expected?.signingKey
         val result = contacts.add(
             ticket.contactId,
-            ticket.displayName,
+            displayName,
             ticket.publicKey,
             null,
             approved = false,
             pendingOutgoing = true,
-            deviceKind = ticket.deviceKind,
-            signingKey = ticket.signingKey,
+            deviceKind = deviceKind,
+            signingKey = signingKey,
         )
         val contact = when (result) {
             is AddContactResult.Added -> result.contact
@@ -2772,6 +3023,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun dismissRotationNotice(contactId: String) {
         contacts.dismissRotationNotice(contactId)
         refresh()
+    }
+
+    /** Marks the Android device-change notification as posted for this notice. */
+    fun markRotationAlerted(contactId: String) {
+        contacts.markRotationAlerted(contactId)
+    }
+
+    /** Shows the persistent "Device changed" pill after the alert is dismissed. */
+    fun showRotationPill(contactId: String) {
+        contacts.showRotationPill(contactId)
     }
 
     /**
@@ -4100,6 +4361,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private fun log(message: String) {
         val line = "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}  $message"
         android.util.Log.d("Mithaq", message)
+        com.iamfaizankhalid.mithaq.core.logging.AppLogStore.append(appContext, message)
         synchronized(logLock) {
             logLines.addFirst(line)
             while (logLines.size > 200) logLines.removeLast()
@@ -4158,6 +4420,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 unpaired = contact.unpaired,
                 rotationNotice = contact.rotationNotice,
                 rotationConflict = contact.rotationConflict,
+                rotationAlerted = contact.rotationAlerted,
+                rotationPill = contact.rotationPill,
+                awaitingMyRotation = contact.awaitingMyRotation,
                 requestedAtEpochMs = contact.requestedAtEpochMs,
                 paths = pathsFor(contact.contactId),
                 phoneContactId = person?.phoneContactId ?: 0L,
@@ -4204,6 +4469,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     rejected = devices.all { it.rejected },
                     removedByPeer = devices.all { it.removedByPeer },
                     unpaired = devices.all { it.unpaired },
+                    awaitingMyRotation = devices.any { it.awaitingMyRotation },
                     nearby = devices.any { it.nearby },
                     addedAtEpochMs = devices
                         .map { it.addedAtEpochMs }
@@ -4359,6 +4625,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_APPROVED_APPS = "approvedApps"
         private const val KEY_APP_APPROVED_AT_PREFIX = "appApprovedAt."
         private const val KEY_APP_ACCESS_SCHEMA = "appAccessSchema"
+        private const val KEY_PHONEBOOK_RESTORE_ONLY = "phonebookRestoreOnly"
 
         @Volatile
         private var instance: MithaqEngine? = null

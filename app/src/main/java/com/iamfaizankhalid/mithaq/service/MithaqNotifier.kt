@@ -18,13 +18,17 @@ import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
 /** Notifications for the always-on service and for app access requests. */
 object MithaqNotifier {
     const val CHANNEL_ACCESS = "app_access"
+    const val CHANNEL_DEVICE_CHANGES = "device_changes"
     const val CHANNEL_SERVICE = "service"
 
     const val SERVICE_NOTIFICATION_ID = 1001
 
     const val ACTION_ALLOW = "com.iamfaizankhalid.mithaq.APP_ACCESS_ALLOW"
     const val ACTION_DENY = "com.iamfaizankhalid.mithaq.APP_ACCESS_DENY"
+    const val ACTION_DISMISS_DEVICE_CHANGE =
+        "com.iamfaizankhalid.mithaq.DEVICE_CHANGE_DISMISS"
     const val EXTRA_APP_ID = "com.iamfaizankhalid.mithaq.extra.APP_ID"
+    const val EXTRA_CONTACT_ID = "contactId"
 
     fun appLabel(context: Context, appId: String): String =
         runCatching {
@@ -57,6 +61,16 @@ object MithaqNotifier {
                 enableVibration(true)
             },
         )
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_DEVICE_CHANGES,
+                "Device changes",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "A contact reported that they changed their device"
+                enableVibration(true)
+            },
+        )
     }
 
     fun serviceNotification(context: Context): Notification {
@@ -73,7 +87,7 @@ object MithaqNotifier {
             .setSmallIcon(R.drawable.ic_mithaq_notification)
             .setColor(ContextCompat.getColor(context, R.color.ic_launcher_background))
             .setContentTitle("Mithaq is running")
-            .setContentText("Your contacts and connections stay available.")
+            .setShowWhen(false)
             .setContentIntent(pending)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -124,6 +138,80 @@ object MithaqNotifier {
         context.getSystemService(NotificationManager::class.java)
             ?.cancel(accessNotificationId(appId))
     }
+
+    /**
+     * Announces a signed identity move from a contact. Returns false when
+     * notifications are not permitted so the caller can fall back to the list
+     * pill instead of silently dropping the alert.
+     */
+    fun notifyDeviceChanged(
+        context: Context,
+        contactId: String,
+        displayName: String,
+        conflict: Boolean = false,
+    ): Boolean {
+        ensureChannels(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+        val reviewIntent = Intent(context, MainActivity::class.java)
+            .putExtra(EXTRA_CONTACT_ID, contactId)
+            .addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+            )
+        val review = PendingIntent.getActivity(
+            context,
+            ("review:$contactId").hashCode(),
+            reviewIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val dismiss = PendingIntent.getBroadcast(
+            context,
+            ("dismiss:$contactId").hashCode(),
+            Intent(context, MithaqDeviceChangeReceiver::class.java)
+                .setAction(ACTION_DISMISS_DEVICE_CHANGE)
+                .putExtra(EXTRA_CONTACT_ID, contactId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val name = displayName.ifBlank { "A contact" }
+        val text = if (conflict) {
+            "A conflicting device change was reported. Open Mithaq to review it."
+        } else {
+            "Their identity move was signed by their previous key. Open Mithaq to review it."
+        }
+        val notification = NotificationCompat.Builder(context, CHANNEL_DEVICE_CHANGES)
+            .setSmallIcon(R.drawable.ic_mithaq_notification)
+            .setColor(android.graphics.Color.rgb(224, 181, 74))
+            .setContentTitle("$name has changed their device")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+            .setAutoCancel(true)
+            .setContentIntent(review)
+            .setDeleteIntent(dismiss)
+            .addAction(0, "Dismiss", dismiss)
+            .addAction(0, "Review", review)
+            .build()
+        return runCatching {
+            manager.notify(deviceChangedNotificationId(contactId), notification)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun cancelDeviceChanged(context: Context, contactId: String) {
+        context.getSystemService(NotificationManager::class.java)
+            ?.cancel(deviceChangedNotificationId(contactId))
+    }
+
+    private fun deviceChangedNotificationId(contactId: String): Int =
+        4000 + contactId.hashCode()
 
     private fun accessNotificationId(appId: String): Int = 2000 + appId.hashCode()
 

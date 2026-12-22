@@ -108,6 +108,55 @@ class IrohTicketTest {
     }
 
     @Test
+    fun retainRelaysDropsUnselectedRelaysAndKeepsAddresses() {
+        val ticket = JSONObject()
+            .put("id", "endpoint")
+            .put("relay", "https://usw1.relay.example/")
+            .put(
+                "relays",
+                JSONArray(
+                    listOf(
+                        "https://aps1.relay.example/",
+                        "https://euc1.relay.example/",
+                    ),
+                ),
+            )
+            .put("addrs", JSONArray(listOf("203.0.113.5:47822")))
+            .toString()
+
+        val filtered = IrohTicket.retainRelays(
+            ticket,
+            listOf("https://aps1.relay.example", "https://use1.relay.example"),
+        )
+        assertEquals(listOf("https://aps1.relay.example/"), IrohTicket.relays(filtered))
+        assertEquals(
+            listOf("203.0.113.5:47822"),
+            JSONObject(filtered).getJSONArray("addrs").let { array ->
+                (0 until array.length()).map { array.getString(it) }
+            },
+        )
+
+        val onlyUsw1 = IrohTicket.retainRelays(ticket, listOf("https://usw1.relay.example"))
+        assertEquals(listOf("https://usw1.relay.example/"), IrohTicket.relays(onlyUsw1))
+
+        val none = IrohTicket.retainRelays(ticket, emptyList())
+        assertEquals(emptyList<String>(), IrohTicket.relays(none))
+        assertEquals("endpoint", JSONObject(none).getString("id"))
+
+        assertEquals(
+            ticket,
+            IrohTicket.retainRelays(
+                ticket,
+                listOf(
+                    "https://usw1.relay.example",
+                    "https://aps1.relay.example",
+                    "https://euc1.relay.example",
+                ),
+            ),
+        )
+    }
+
+    @Test
     fun missingOrMalformedTicketsHaveNoRelays() {
         assertNull(IrohTicket.primaryRelay(null))
         assertNull(IrohTicket.primaryRelay(""))

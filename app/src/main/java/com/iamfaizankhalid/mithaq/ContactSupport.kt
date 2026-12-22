@@ -278,7 +278,27 @@ internal fun AddContactDialog(
     }
 
     fun addByInvite() {
-        when (val result = engine.addContact(invite.trim())) {
+        val text = invite.trim()
+        if (InviteCode.isCompact(text)) {
+            if (busy) return
+            busy = true
+            scope.launch {
+                engine.joinShareCode(text)
+                    .onSuccess { outcome ->
+                        engine.requestConnection(outcome.contact.contactId)
+                        if (outcome.added) {
+                            onAdded(outcome.contact.contactId, outcome.contact.displayName)
+                        } else {
+                            onNotify("${outcome.contact.displayName} is already a contact")
+                            onDismiss()
+                        }
+                    }
+                    .onFailure { onNotify(it.message ?: "Could not use that code") }
+                busy = false
+            }
+            return
+        }
+        when (val result = engine.addContact(text)) {
             is AddContactResult.Added -> {
                 engine.requestConnection(result.contact.contactId)
                 onAdded(result.contact.contactId, result.contact.displayName)
@@ -691,13 +711,26 @@ internal val bluetoothAddress = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 internal fun ContactView.usesBluetooth(): Boolean =
     endpoint?.substringBeforeLast(":")?.let { bluetoothAddress.matches(it) } == true
 
+/** Identity changes are shown as a pill next to the name, never as connection status. */
+internal val ContactView.showsIdChangedPill: Boolean
+    get() = rotationNotice != null || rotationPill
+
+internal val ContactGroupView.showsIdChangedPill: Boolean
+    get() = devices.any { it.showsIdChangedPill }
+
+/** True until the peer confirms it learned our identity after a restore. */
+internal val ContactView.showsNotSyncedPill: Boolean
+    get() = awaitingMyRotation
+
+internal val ContactGroupView.showsNotSyncedPill: Boolean
+    get() = awaitingMyRotation || devices.any { it.showsNotSyncedPill }
+
 internal fun contactGroupStatus(group: ContactGroupView): String {
     val deviceCount = group.devices.size
     val prefix = if (deviceCount > 1) "$deviceCount devices · " else ""
     return prefix + when {
         group.unpaired -> "Not connected — pair to connect"
         group.devices.any { it.rotationConflict } -> "Identity conflict"
-        group.devices.any { it.rotationNotice != null } -> "Identity changed"
         group.pendingIncoming -> "Wants to connect"
         group.pendingOutgoing && group.requestQueued -> "Sending request…"
         group.pendingOutgoing -> "Waiting for approval"
@@ -713,7 +746,6 @@ internal fun contactGroupStatus(group: ContactGroupView): String {
 internal fun contactGroupStatusColor(group: ContactGroupView): Color = when {
     group.unpaired -> MaterialTheme.colorScheme.outline
     group.devices.any { it.rotationConflict } -> MaterialTheme.colorScheme.error
-    group.devices.any { it.rotationNotice != null } -> MaterialTheme.colorScheme.tertiary
     group.pendingIncoming -> MaterialTheme.colorScheme.error
     group.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
     group.rejected -> MaterialTheme.colorScheme.error
@@ -725,7 +757,6 @@ internal fun contactGroupStatusColor(group: ContactGroupView): Color = when {
 internal fun contactStatus(contact: ContactView): String = when {
     contact.unpaired -> "Not connected — pair to connect"
     contact.rotationConflict -> "Identity conflict"
-    contact.rotationNotice != null -> "Identity changed"
     contact.pendingIncoming -> "Wants to connect"
     contact.pendingOutgoing && contact.requestQueued -> "Sending request…"
     contact.pendingOutgoing -> "Waiting for approval"
@@ -769,7 +800,6 @@ internal fun approvalLabel(contact: ContactView): String = when {
 internal fun contactStatusColor(contact: ContactView): Color = when {
     contact.unpaired -> MaterialTheme.colorScheme.outline
     contact.rotationConflict -> MaterialTheme.colorScheme.error
-    contact.rotationNotice != null -> MaterialTheme.colorScheme.tertiary
     contact.pendingIncoming -> MaterialTheme.colorScheme.error
     contact.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
     contact.rejected -> MaterialTheme.colorScheme.error

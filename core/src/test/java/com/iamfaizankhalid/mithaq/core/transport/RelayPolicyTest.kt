@@ -10,6 +10,7 @@ class RelayPolicyTest {
     private val aps1 = "https://aps1-1.relay.n0.iroh.link./"
     private val euc1 = "https://euc1-1.relay.n0.iroh.link./"
     private val use1 = "https://use1-1.relay.n0.iroh.link./"
+    private val usw1 = "https://usw1-1.relay.n0.iroh.link./"
     private val custom = "https://relay.example.com/"
 
     @Test
@@ -53,6 +54,102 @@ class RelayPolicyTest {
         assertEquals(
             emptyList<String>(),
             RelayPolicy.fallbacksWhenOffline(listOf(euc1, use1), online = false),
+        )
+    }
+
+    @Test
+    fun relayKeysIgnoreTrailingSlashDotAndCase() {
+        assertEquals(
+            RelayPolicy.key("https://aps1-1.relay.n0.iroh.link"),
+            RelayPolicy.key("  https://APS1-1.RELAY.N0.IROH.LINK./ "),
+        )
+        assertEquals("", RelayPolicy.key(" / "))
+    }
+
+    @Test
+    fun onlyLocalSelectedRelaysSurviveTicketFiltering() {
+        val selected = listOf(
+            "https://aps1-1.relay.n0.iroh.link",
+            "https://euc1-1.relay.n0.iroh.link",
+        )
+        val peerTicketRelays = listOf(
+            "https://usw1-1.relay.n0.iroh.link./",
+            "https://aps1-1.relay.n0.iroh.link./",
+            "https://aps1-1.relay.n0.iroh.link",
+            "https://euc1-1.relay.n0.iroh.link.",
+        )
+        assertEquals(
+            listOf(
+                "https://aps1-1.relay.n0.iroh.link./",
+                "https://euc1-1.relay.n0.iroh.link.",
+            ),
+            RelayPolicy.filterSelected(peerTicketRelays, selected),
+        )
+        assertFalse(
+            RelayPolicy.isSelected("https://usw1-1.relay.n0.iroh.link./", selected),
+        )
+        assertTrue(
+            RelayPolicy.isSelected("https://aps1-1.relay.n0.iroh.link./", selected),
+        )
+    }
+
+    @Test
+    fun noSelectedRelaysMeansNoRelayIsEverUsed() {
+        val peerTicketRelays = listOf(
+            "https://aps1-1.relay.n0.iroh.link./",
+            "https://usw1-1.relay.n0.iroh.link./",
+        )
+        assertEquals(emptyList<String>(), RelayPolicy.filterSelected(peerTicketRelays, emptyList()))
+        assertFalse(
+            RelayPolicy.isSelected("https://usw1-1.relay.n0.iroh.link./", emptyList()),
+        )
+    }
+
+    @Test
+    fun customRelayDisabledBySelectionIsFilteredOut() {
+        val selected = listOf("https://relay.example.com")
+        assertEquals(
+            listOf("https://relay.example.com/"),
+            RelayPolicy.filterSelected(listOf(custom), selected),
+        )
+        assertEquals(
+            emptyList<String>(),
+            RelayPolicy.filterSelected(listOf("https://other.example.com/"), selected),
+        )
+    }
+
+    @Test
+    fun pathsOverUnselectedRelaysAreRejected() {
+        val selected = listOf(aps1, euc1)
+        assertTrue(RelayPolicy.pathAllowed(aps1, isRelay = true, selected))
+        assertTrue(RelayPolicy.pathAllowed(euc1, isRelay = true, selected))
+        assertFalse(RelayPolicy.pathAllowed(usw1, isRelay = true, selected))
+        assertFalse(RelayPolicy.pathAllowed(usw1, isRelay = true, emptyList()))
+        assertTrue(RelayPolicy.pathAllowed("203.0.113.5:47822", isRelay = false, emptyList()))
+    }
+
+    @Test
+    fun bootstrapAndFallbacksCollapseNormalizedDuplicates() {
+        val duplicates = listOf(
+            "https://euc1-1.relay.n0.iroh.link./",
+            "https://euc1-1.relay.n0.iroh.link",
+            aps1,
+            "https://APS1-1.relay.n0.iroh.link",
+        )
+        assertEquals(listOf(aps1), RelayPolicy.bootstrap(duplicates))
+        assertEquals(
+            listOf("https://euc1-1.relay.n0.iroh.link./"),
+            RelayPolicy.fallbacks(duplicates),
+        )
+    }
+
+    @Test
+    fun distinctByKeyCollapsesNormalizedDuplicates() {
+        assertEquals(
+            listOf(aps1, euc1),
+            RelayPolicy.distinctByKey(
+                listOf(aps1, "https://APS1-1.relay.n0.iroh.link", euc1, euc1, "  "),
+            ),
         )
     }
 }

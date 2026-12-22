@@ -94,6 +94,16 @@ object IdentityBackup {
                 "rotationChain",
                 JSONArray().apply { identity.rotationChain.forEach { put(it.toJson()) } },
             )
+            if (identity.previousPrivateKeys.isNotEmpty()) {
+                payload.put(
+                    "previousPrivateKeys",
+                    JSONArray().apply {
+                        identity.previousPrivateKeys.forEach {
+                            put(b64(it))
+                        }
+                    },
+                )
+            }
         }
         bundle.contacts?.let { payload.put("contacts", it) }
         bundle.settings?.let { payload.put("settings", it) }
@@ -165,6 +175,14 @@ object IdentityBackup {
             val publicKey = unb64(json.getString("pk"))
             val signingPrivate = unb64(json.getString("ssk"))
             val signingPublic = unb64(json.getString("spk"))
+            val retiredJson = JSONArray()
+            json.optJSONArray("previousPrivateKeys")?.let { array ->
+                for (index in 0 until array.length()) {
+                    retiredJson.put(
+                        Base64.encodeToString(unb64(array.getString(index)), Base64.NO_WRAP),
+                    )
+                }
+            }
             // Identity JSON stores keys with standard Base64; the backup
             // envelope uses URL-safe unpadded Base64, so re-encode here.
             val restored = Identity.fromJson(
@@ -184,7 +202,8 @@ object IdentityBackup {
                     .put(
                         "rotationChain",
                         json.optJSONArray("rotationChain") ?: JSONArray(),
-                    ),
+                    )
+                    .put("previousPrivateKeys", retiredJson),
             )
             if (!restored.publicKey.contentEquals(publicKey)) {
                 throw IllegalArgumentException("The backup's key pair is inconsistent")

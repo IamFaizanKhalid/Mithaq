@@ -112,32 +112,62 @@ object Noise {
         acceptRemote: (ByteArray, ByteArray) -> Boolean,
         admitsFirstMessage: ((ByteArray) -> String?)? = null,
         payload: () -> ByteArray = { ByteArray(0) },
+        /**
+         * A restored responder may be dialled using either its current id or
+         * the previous id its peer still has saved. The prologue is part of the
+         * Noise transcript, so try the alternate only when the first does not
+         * authenticate the first message.
+         */
+        fallbackResponderContactId: String? = null,
     ): Result {
-        val state = HandshakeState(PROTOCOL, HandshakeState.RESPONDER)
+        var state: HandshakeState? = null
         try {
-            state.localKeyPair.setPrivateKey(local.privateKey, 0)
-            val prologue = prologue(initiatorContactId, responderContactId)
-            state.setPrologue(prologue, 0, prologue.size)
-            state.start()
-
             val message = readHandshakeMessage(input, MAX_HANDSHAKE_MESSAGE)
             admitsFirstMessage?.invoke(message)?.let { reason ->
                 throw HandshakeRejected(reason)
             }
-            val firstPayloadBuffer = ByteArray(MAX_HANDSHAKE_MESSAGE)
-            val firstLength = state.readMessage(message, 0, message.size, firstPayloadBuffer, 0)
-            val firstPayload = firstPayloadBuffer.copyOf(firstLength)
+            var firstPayload: ByteArray? = null
+            var lastFailure: Exception? = null
+            val candidates = listOfNotNull(
+                responderContactId,
+                fallbackResponderContactId?.takeIf { it != responderContactId },
+            )
+            for (candidate in candidates) {
+                val attempt = HandshakeState(PROTOCOL, HandshakeState.RESPONDER)
+                try {
+                    attempt.localKeyPair.setPrivateKey(local.privateKey, 0)
+                    val prologue = prologue(initiatorContactId, candidate)
+                    attempt.setPrologue(prologue, 0, prologue.size)
+                    attempt.start()
+                    val firstPayloadBuffer = ByteArray(MAX_HANDSHAKE_MESSAGE)
+                    val firstLength = attempt.readMessage(
+                        message,
+                        0,
+                        message.size,
+                        firstPayloadBuffer,
+                        0,
+                    )
+                    state = attempt
+                    firstPayload = firstPayloadBuffer.copyOf(firstLength)
+                    break
+                } catch (error: Exception) {
+                    attempt.destroy()
+                    lastFailure = error
+                    state = null
+                }
+            }
+            val active = state ?: throw (lastFailure ?: IllegalStateException("handshake failed"))
 
             val remote = ByteArray(32)
-            state.remotePublicKey.getPublicKey(remote, 0)
-            check(acceptRemote(remote, firstPayload)) { "unknown or unauthenticated initiator" }
+            active.remotePublicKey.getPublicKey(remote, 0)
+            check(acceptRemote(remote, firstPayload!!)) { "unknown or unauthenticated initiator" }
 
             val outgoingPayload = payload()
             require(outgoingPayload.size <= MAX_HANDSHAKE_MESSAGE - 256) {
                 "handshake payload too large"
             }
             val response = ByteArray(MAX_HANDSHAKE_MESSAGE)
-            val responseLength = state.writeMessage(
+            val responseLength = active.writeMessage(
                 response,
                 0,
                 outgoingPayload,
@@ -146,8 +176,8 @@ object Noise {
             )
             writeHandshakeMessage(output, response, responseLength)
 
-            val handshakeHash = state.handshakeHash
-            val pair = state.split()
+            val handshakeHash = active.handshakeHash
+            val pair = active.split()
             return Result(
                 handshakeHash = handshakeHash,
                 remoteStatic = remote,
@@ -155,7 +185,7 @@ object Noise {
                 remotePayload = firstPayload,
             )
         } finally {
-            state.destroy()
+            state?.destroy()
         }
     }
 

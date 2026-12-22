@@ -318,4 +318,19 @@ class PersonStore(context: Context, private val onChange: () -> Unit = {}) {
         }
         if (changed) onChange()
     }
+
+    /** Removes every person, for a full-state restore. */
+    fun clearAll() {
+        var changed = false
+        synchronized(lock) {
+            if (persons.isNotEmpty()) {
+                persons.clear()
+                persist()
+                changed = true
+            } else if (file.exists()) {
+                persist()
+            }
+        }
+        if (changed) onChange()
+    }
 }

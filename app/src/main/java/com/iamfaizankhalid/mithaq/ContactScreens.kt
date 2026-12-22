@@ -184,6 +184,11 @@ import kotlin.math.roundToInt
 
 // Contacts, requests and nearby rows.
 
+// Amber tones reserved for identity-change warnings and pills.
+internal val WarningContainer = Color(0xFFFFF3C4)
+internal val WarningContent = Color(0xFF5A4300)
+internal val WarningOutline = Color(0xFFE0B54A)
+
 @Composable
 internal fun ContactsScreen(
     state: EngineSnapshot,
@@ -193,6 +198,7 @@ internal fun ContactsScreen(
     onOpenPerson: (String) -> Unit,
     onApprove: (String) -> Unit,
     onDeny: (String) -> Unit,
+    onDismissRotation: (String) -> Unit,
 ) {
     val listed = state.contactGroups.filter { it.isInContactBook() }
     val pending = state.contactGroups.filter { it.pendingIncoming }
@@ -222,12 +228,21 @@ internal fun ContactsScreen(
             needle.isEmpty() || group.displayName.contains(needle, ignoreCase = true)
         val groups = listed.filter(::matches)
         val requests = pending.filter(::matches)
+        val deviceResets = listed.mapNotNull { group ->
+            group.devices.firstOrNull { it.rotationNotice != null }?.let { group to it }
+        }
         var expandedGroupId by remember { mutableStateOf<String?>(null) }
         LazyColumn(
             modifier = modifier,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            items(deviceResets, key = { "reset-${it.first.groupId}" }) { (group, device) ->
+                DeviceResetBanner(
+                    name = group.displayName,
+                    onDismiss = { onDismissRotation(device.contactId) },
+                )
+            }
             item {
                 SearchField(
                     value = query,
@@ -294,6 +309,46 @@ internal fun ContactsScreen(
                 )
             }
             item { Spacer(Modifier.height(72.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun DeviceResetBanner(name: String, onDismiss: () -> Unit) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, WarningOutline),
+        colors = CardDefaults.cardColors(
+            containerColor = WarningContainer,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Filled.Warning,
+                contentDescription = null,
+                tint = WarningContent,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "$name has changed their device",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = WarningContent,
+                )
+                Text(
+                    "Their identity was reset. Make sure it's really them.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = WarningContent,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = onDismiss) { Text("Dismiss", color = WarningContent) }
         }
     }
 }
@@ -392,6 +447,8 @@ internal fun ContactGroupRow(
                         group.displayName,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.height(2.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -406,6 +463,16 @@ internal fun ContactGroupRow(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+                if (group.showsIdChangedPill || group.showsNotSyncedPill) {
+                    Spacer(Modifier.width(8.dp))
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (group.showsIdChangedPill) IdChangedPill()
+                        if (group.showsNotSyncedPill) NotSyncedPill()
                     }
                 }
                 Box(
@@ -494,11 +561,57 @@ internal fun DeviceRow(device: ContactView, onClick: () -> Unit) {
                 )
             }
         }
+        if (device.showsIdChangedPill || device.showsNotSyncedPill) {
+            Spacer(Modifier.width(8.dp))
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (device.showsIdChangedPill) IdChangedPill()
+                if (device.showsNotSyncedPill) NotSyncedPill()
+            }
+        }
         Icon(
             Icons.AutoMirrored.Filled.KeyboardArrowRight,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.outline,
             modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+internal fun IdChangedPill() {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = WarningContainer,
+        border = BorderStroke(1.dp, WarningOutline),
+    ) {
+        Text(
+            "ID changed",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = WarningContent,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        )
+    }
+}
+
+@Composable
+internal fun NotSyncedPill() {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Text(
+            "Not synced",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onTertiaryContainer,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
         )
     }
 }

@@ -50,4 +50,28 @@ internal object IrohTicket {
         previous.forEach { array.put(it) }
         return json.put("relays", array).toString()
     }
+
+    /**
+     * Keeps only relays in [selected] on a stored ticket. A peer's ticket or
+     * an older saved ticket may name relays this device has since unchecked;
+     * those must not stay in the contact book where a fallback could pick
+     * them up.
+     */
+    fun retainRelays(ticket: String, selected: List<String>): String {
+        val json = runCatching { JSONObject(ticket.trim()) }.getOrNull() ?: return ticket
+        val current = relays(json)
+        val allowed = RelayPolicy.filterSelected(current, selected)
+        if (allowed == current) return ticket
+        json.remove("relay")
+        json.remove("relays")
+        if (allowed.isNotEmpty()) {
+            json.put("relay", allowed.first())
+            if (allowed.size > 1) {
+                val array = JSONArray()
+                allowed.drop(1).forEach { array.put(it) }
+                json.put("relays", array)
+            }
+        }
+        return json.toString()
+    }
 }
