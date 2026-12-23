@@ -600,8 +600,12 @@ responder one DH. Mithaq therefore rejects it cheaply:
   permission allows a background launch), otherwise falls back to an ongoing
   high-priority notification. While the APK remains uninstalled, a persisted
   30-minute reminder job retries the background install and re-alerts the
-  notification, and opening Mithaq shows an install dialog plus the
-  installer/permission flow. There is no "never ask again" state.
+  notification. There is no "never ask again" state and no in-app install
+  dialog or "Later" option: whenever Mithaq resumes with an uninstalled APK it
+  directly opens Android's system updater (or the install-permission screen
+  first). A single-flight install mutex plus a per-version attempt marker keep
+  concurrent hourly and reminder jobs from starting duplicate installer
+  sessions.
 - Update checks and installer actions are appended to the same seven-day app
   log shared by `Share app logs`.
 

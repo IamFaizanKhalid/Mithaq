@@ -336,7 +336,6 @@ internal fun MithaqApp(
     var qrBaseline by remember { mutableStateOf(emptySet<String>()) }
     var contactNav by remember { mutableStateOf<List<ContactDestination>>(emptyList()) }
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
-    var updatePromptDismissed by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showInternet by remember { mutableStateOf(false) }
     var showBluetoothSettings by remember { mutableStateOf(false) }
@@ -348,10 +347,6 @@ internal fun MithaqApp(
     var pendingImport by remember { mutableStateOf(false) }
     fun notify(text: String) {
         scope.launch { snackbar.showSnackbar(text) }
-    }
-
-    LaunchedEffect(updateState.availableVersion) {
-        updatePromptDismissed = false
     }
 
     LaunchedEffect(openContactId, state.contacts) {
@@ -456,10 +451,7 @@ internal fun MithaqApp(
                         }
                     }
                 }
-                Lifecycle.Event.ON_STOP -> {
-                    promptedThisForeground = false
-                    updatePromptDismissed = false
-                }
+                Lifecycle.Event.ON_STOP -> promptedThisForeground = false
                 else -> Unit
             }
         }
@@ -1516,37 +1508,6 @@ internal fun MithaqApp(
                         notify("$pendingLabel blocked")
                     }) { Text("Block") }
                 }
-            },
-        )
-    }
-
-    if (updateState.phase == UpdateManager.UpdatePhase.READY &&
-        !updatePromptDismissed && !showRestore && !state.identityLocked
-    ) {
-        val version = updateState.availableVersion.orEmpty()
-        AlertDialog(
-            onDismissRequest = { updatePromptDismissed = true },
-            title = {
-                Text(
-                    if (version.isBlank()) {
-                        "Update ready to install"
-                    } else {
-                        "Mithaq $version is ready to install"
-                    },
-                )
-            },
-            text = {
-                Text(
-                    "The update has been downloaded. Install it now to keep Mithaq up to date.",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    activity?.let { UpdateManager.promptInstallNow(it) }
-                }) { Text("Install") }
-            },
-            dismissButton = {
-                TextButton(onClick = { updatePromptDismissed = true }) { Text("Later") }
             },
         )
     }

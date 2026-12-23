@@ -94,6 +94,7 @@ internal object UpdateManager {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val checkMutex = Mutex()
+    private val installMutex = Mutex()
     private val _state = MutableStateFlow(UpdateUiState())
     val state: StateFlow<UpdateUiState> = _state.asStateFlow()
 
@@ -102,9 +103,6 @@ internal object UpdateManager {
 
     @Volatile
     private var foregroundActivity: WeakReference<Activity>? = null
-
-    @Volatile
-    private var pendingInstallRequest = false
 
     @Volatile
     private var awaitingUnknownSources = false
@@ -203,7 +201,6 @@ internal object UpdateManager {
             if (readyVersion != null && !connectionsSuspended(app)) {
                 val foreground = foregroundActivity?.get()
                 if (foreground == null &&
-                    !hasAttemptedBackgroundInstall(app, readyVersion) &&
                     attemptBackgroundInstall(app, launchUiIfAllowed = true)
                 ) {
                     // The installer session result will prompt the user if
@@ -229,8 +226,7 @@ internal object UpdateManager {
             cancelReminder(app)
             return
         }
-        val started = !hasAttemptedBackgroundInstall(app, version) &&
-            attemptBackgroundInstall(app, launchUiIfAllowed = false)
+        val started = attemptBackgroundInstall(app, launchUiIfAllowed = false)
         MithaqNotifier.notifyUpdateReady(app, version)
         log(
             app,
@@ -270,7 +266,6 @@ internal object UpdateManager {
                 val readyVersion = applyOutcome(app, outcome)?.version ?: readyDownloadedVersion(app)
                 if (readyVersion != null && !connectionsSuspended(app)) {
                     val started = foregroundActivity?.get() == null &&
-                        !hasAttemptedBackgroundInstall(app, readyVersion) &&
                         attemptBackgroundInstall(app, launchUiIfAllowed = true)
                     if (!started) {
                         withContext(Dispatchers.Main) {
@@ -282,17 +277,9 @@ internal object UpdateManager {
         }
     }
 
-    /** User tapped Install on the in-app update prompt or notification. */
-    fun promptInstallNow(activity: Activity) {
-        val app = requireApp(activity)
-        val version = downloadedVersion(app) ?: return
-        promptInstall(app, version, activity)
-    }
-
     fun handleIntent(activity: Activity, intent: Intent) {
         if (!intent.getBooleanExtra(MithaqNotifier.EXTRA_INSTALL_UPDATE, false)) return
         intent.removeExtra(MithaqNotifier.EXTRA_INSTALL_UPDATE)
-        pendingInstallRequest = true
         if (foregroundActivity?.get() === activity) {
             consumePendingInstall(activity)
         }
@@ -300,16 +287,25 @@ internal object UpdateManager {
 
     fun onActivityResumed(activity: Activity) {
         foregroundActivity = WeakReference(activity)
+        val app = activity.applicationContext
         if (awaitingUnknownSources) {
             awaitingUnknownSources = false
             if (activity.packageManager.canRequestPackageInstalls()) {
                 consumePendingInstall(activity)
             } else {
-                pendingInstallRequest = false
-                log(activity.applicationContext, "update: install permission was not granted")
+                log(app, "update: install permission was not granted")
             }
-        } else if (pendingInstallRequest) {
+            return
+        }
+        // Never show an in-app install dialog: whenever Mithaq comes to the
+        // foreground with a downloaded APK, open Android's system updater
+        // directly (or the install-permission screen first).
+        if (hasReadyUpdate(app)) {
             consumePendingInstall(activity)
+        } else {
+            // Clear a stale install notification once there is nothing left
+            // to install (for example right after the update was applied).
+            MithaqNotifier.cancelUpdateReady(app)
         }
     }
 
@@ -629,9 +625,11 @@ internal object UpdateManager {
     }
 
     private fun consumePendingInstall(activity: Activity) {
-        pendingInstallRequest = false
         val app = activity.applicationContext
-        if (!hasReadyUpdate(app)) return
+        if (!hasReadyUpdate(app)) {
+            MithaqNotifier.cancelUpdateReady(app)
+            return
+        }
         if (!canInstallPackages(activity)) {
             awaitingUnknownSources = true
             log(app, "update: waiting for install permission")
@@ -667,17 +665,24 @@ internal object UpdateManager {
      * [PackageInstaller.STATUS_PENDING_USER_ACTION] and we fall back to
      * prompting the user instead.
      */
-    private fun attemptBackgroundInstall(app: Context, launchUiIfAllowed: Boolean): Boolean {
-        val version = downloadedVersion(app) ?: return false
+    private suspend fun attemptBackgroundInstall(
+        app: Context,
+        launchUiIfAllowed: Boolean,
+    ): Boolean = installMutex.withLock {
+        val version = downloadedVersion(app) ?: return@withLock false
+        if (hasAttemptedBackgroundInstall(app, version)) {
+            log(app, "update: background install for $version was already attempted")
+            return@withLock false
+        }
         if (!canInstallPackages(app)) {
             log(app, "update: install permission is off; cannot install $version in background")
-            return false
+            return@withLock false
         }
         val file = updateFile(app)
         val installer = app.packageManager.packageInstaller
         var sessionId: Int? = null
         var committed = false
-        return try {
+        try {
             val params = PackageInstaller.SessionParams(
                 PackageInstaller.SessionParams.MODE_FULL_INSTALL,
             ).apply {
