@@ -899,24 +899,6 @@ internal fun MithaqApp(
                     if (!state.identityLocked) {
                         IconButton(onClick = {
                             if (state.connectionsSuspended) {
-                                notify("Connections are suspended")
-                            } else {
-                                qrBaseline = state.sessions.toSet()
-                                showQr = true
-                            }
-                        }) {
-                            Icon(
-                                painterResource(R.drawable.ic_qr_code),
-                                contentDescription = "Share",
-                                tint = if (state.connectionsSuspended) {
-                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                            )
-                        }
-                        IconButton(onClick = {
-                            if (state.connectionsSuspended) {
                                 engine.setConnectionsSuspended(false)
                                 notify("Connections resumed")
                             } else {
@@ -932,6 +914,24 @@ internal fun MithaqApp(
                                 },
                                 tint = if (state.connectionsSuspended) {
                                     WarningContent
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                        IconButton(onClick = {
+                            if (state.connectionsSuspended) {
+                                notify("Connections are suspended")
+                            } else {
+                                qrBaseline = state.sessions.toSet()
+                                showQr = true
+                            }
+                        }) {
+                            Icon(
+                                painterResource(R.drawable.ic_qr_code),
+                                contentDescription = "Share",
+                                tint = if (state.connectionsSuspended) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 },
