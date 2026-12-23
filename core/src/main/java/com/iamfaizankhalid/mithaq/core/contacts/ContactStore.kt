@@ -125,6 +125,12 @@ data class Contact(
     /** True after the peer removed this device from its own contact book. */
     val removedByPeer: Boolean = false,
     /**
+     * The peer explicitly refused our handshake with a key mismatch or
+     * "not a contact" reason. The record stays visible as Not a contact so the
+     * user can remove it or pair again, but it is never dialled or shared.
+     */
+    val keyMismatch: Boolean = false,
+    /**
      * Restored from a contacts-only backup. The entry is an address-book
      * record, not a trusted contact: it is never dialled, never shown as
      * reachable and must be paired fresh before it can connect.
@@ -184,6 +190,7 @@ data class Contact(
         .put("rejected", rejected)
         .put("requestQueued", requestQueued)
         .put("removedByPeer", removedByPeer)
+        .put("keyMismatch", keyMismatch)
         .put("unpaired", unpaired)
         .put("requestedAt", requestedAtEpochMs)
         .put("requestAttempt", requestAttempt)
@@ -273,6 +280,7 @@ data class Contact(
                 rejected = json.optBoolean("rejected", false),
                 requestQueued = json.optBoolean("requestQueued", false),
                 removedByPeer = json.optBoolean("removedByPeer", false),
+                keyMismatch = json.optBoolean("keyMismatch", false),
                 unpaired = json.optBoolean("unpaired", false),
                 requestEndpoint = if (requestHost != null && requestPort > 0) {
                     Endpoint(requestHost, requestPort)
@@ -681,7 +689,7 @@ class ContactStore private constructor(
     fun queueRequest(contactId: String) {
         synchronized(lock) {
             val existing = contacts[contactId] ?: return
-            if (existing.approved || existing.blocked) return
+            if (existing.approved || existing.blocked || existing.keyMismatch) return
             contacts[contactId] = existing.copy(
                 pendingOutgoing = true,
                 pendingIncoming = false,
@@ -743,6 +751,60 @@ class ContactStore private constructor(
     }
 
     /**
+     * The peer explicitly refused our handshake with a permanent key reason.
+     * Keep the record as "not a contact" so the UI stops showing it as merely
+     * unavailable, drop all connection/share state, and stop dialling it.
+     */
+    fun markKeyMismatch(contactId: String): Contact? {
+        val result = synchronized(lock) {
+            val existing = contacts[contactId] ?: return null
+            if (existing.keyMismatch) return null
+            val updated = existing.copy(
+                approved = false,
+                pendingIncoming = false,
+                pendingOutgoing = false,
+                rejected = false,
+                requestQueued = false,
+                removedByPeer = false,
+                keyMismatch = true,
+                awaitingMyRotation = false,
+                myRotationAttempts = 0,
+                myRotationNextAttemptAtEpochMs = 0L,
+                knownLocalKeyId = null,
+                previousKeys = emptyList(),
+                rotationNotice = null,
+                rotationAlerted = false,
+                rotationPill = false,
+                lastEndpoint = null,
+                irohTicket = null,
+                requestEndpoint = null,
+                requestTransport = null,
+                requestedAtEpochMs = 0L,
+                remoteApps = emptyList(),
+            )
+            contacts[contactId] = updated
+            persist()
+            updated
+        }
+        onChange()
+        return result
+    }
+
+    /** Clears a previous "Not a contact" mismatch after a fresh pairing succeeds. */
+    fun clearKeyMismatch(contactId: String): Contact? {
+        val result = synchronized(lock) {
+            val existing = contacts[contactId] ?: return null
+            if (!existing.keyMismatch) return existing
+            val updated = existing.copy(keyMismatch = false)
+            contacts[contactId] = updated
+            persist()
+            updated
+        }
+        onChange()
+        return result
+    }
+
+    /**
      * Stores an authenticated inbound request. The contact stays blocked and
      * unapproved until the user explicitly allows it.
      */
@@ -776,6 +838,7 @@ class ContactStore private constructor(
                     requestQueued = false,
                     blocked = true,
                     removedByPeer = false,
+                    keyMismatch = false,
                     unpaired = false,
                     requestEndpoint = endpoint,
                     requestTransport = transport,
@@ -834,6 +897,7 @@ class ContactStore private constructor(
                 rejected = false,
                 requestQueued = false,
                 removedByPeer = false,
+                keyMismatch = false,
                 unpaired = false,
             )
             persist()
@@ -968,6 +1032,7 @@ class ContactStore private constructor(
                     contacts[parsed.contactId] = normalizePerson(
                         parsed.copy(
                             unpaired = false,
+                            keyMismatch = false,
                             approved = true,
                             previousKeys = emptyList(),
                             rotationNotice = null,
@@ -991,6 +1056,7 @@ class ContactStore private constructor(
                         rejected = false,
                         requestQueued = false,
                         removedByPeer = false,
+                        keyMismatch = false,
                         signingKey = null,
                         previousKeys = emptyList(),
                         rotationNotice = null,
@@ -1012,6 +1078,7 @@ class ContactStore private constructor(
                 } else {
                     parsed.copy(
                         unpaired = false,
+                        keyMismatch = false,
                         approved = true,
                         previousKeys = emptyList(),
                         rotationNotice = null,
@@ -1038,14 +1105,16 @@ class ContactStore private constructor(
     /** Finds the contact whose old key matches [publicKey], if any. */
     fun findRetiredKey(publicKey: ByteArray): Contact? = synchronized(lock) {
         contacts.values.firstOrNull { contact ->
-            !contact.unpaired && contact.previousKeys.any { it.publicKey.contentEquals(publicKey) }
+            !contact.unpaired && !contact.keyMismatch &&
+                contact.previousKeys.any { it.publicKey.contentEquals(publicKey) }
         }
     }
 
     /** Finds a contact that still stores [contactId] as an old, retired key. */
     fun findRetiredContactId(contactId: String): Contact? = synchronized(lock) {
         contacts.values.firstOrNull { contact ->
-            !contact.unpaired && contact.previousKeys.any { it.contactId == contactId }
+            !contact.unpaired && !contact.keyMismatch &&
+                contact.previousKeys.any { it.contactId == contactId }
         }
     }
 
@@ -1185,7 +1254,7 @@ class ContactStore private constructor(
             val needed = HashSet<String>()
             var needsLegacyFallback = false
             for (contact in contacts.values) {
-                if (contact.unpaired) continue
+                if (contact.unpaired || contact.keyMismatch) continue
                 val known = contact.knownLocalKeyId
                 if (!known.isNullOrBlank()) {
                     needed += known
@@ -1213,7 +1282,7 @@ class ContactStore private constructor(
         var changed = false
         synchronized(lock) {
             for ((id, contact) in contacts.entries.toList()) {
-                if (contact.unpaired || !contact.approved) continue
+                if (contact.unpaired || contact.keyMismatch || !contact.approved) continue
                 val known = contact.knownLocalKeyId ?: if (contact.awaitingMyRotation) {
                     legacyAwaitingLocalKeyId ?: defaultKnownLocalKeyId
                 } else {
@@ -1361,6 +1430,7 @@ class ContactStore private constructor(
                             existing.requestAttempt
                         },
                         removedByPeer = false,
+                        keyMismatch = false,
                         unpaired = false,
                         deviceKind = deviceKind.ifBlank { existing.deviceKind },
                     )

@@ -373,8 +373,17 @@ internal fun PersonDialog(
                                     color = MaterialTheme.colorScheme.error,
                                 )
                             }
+                            if (person.keyMismatch) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "Key mismatch — remove this contact and pair again.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             if (!person.approved && !person.pendingIncoming &&
-                                !person.pendingOutgoing && !person.blocked
+                                !person.pendingOutgoing && !person.blocked &&
+                                !person.keyMismatch
                             ) {
                                 Spacer(Modifier.height(14.dp))
                                 Button(onClick = onRequest) {
@@ -950,10 +959,18 @@ internal fun ContactDialog(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
+                            if (contact.keyMismatch) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "Key mismatch — remove this contact and pair again.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             if (!contact.pendingIncoming && !contact.pendingOutgoing &&
                                 !contact.blocked
                             ) {
-                                if (!contact.approved) {
+                                if (!contact.approved && !contact.keyMismatch) {
                                     Spacer(Modifier.height(14.dp))
                                     Button(onClick = onRequest) {
                                         Text(
@@ -964,6 +981,8 @@ internal fun ContactDialog(
                                             },
                                         )
                                     }
+                                } else if (!contact.approved) {
+                                    Unit
                                 } else if (contact.paths.isEmpty()) {
                                     Spacer(Modifier.height(14.dp))
                                     Button(

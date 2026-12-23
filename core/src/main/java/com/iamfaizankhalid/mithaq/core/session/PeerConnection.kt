@@ -125,6 +125,12 @@ interface PeerConnectionHost {
     /** The peer removed this device from its own contact book. */
     fun onContactRemoved(contactId: String) = Unit
 
+    /**
+     * The peer explicitly refused our handshake with a key mismatch or
+     * "not a contact" reason, so the contact must stop being dialled.
+     */
+    fun onContactNotAContact(contactId: String, reason: String) = Unit
+
     /** The peer challenged us to prove work before accepting the request. */
     fun onContactChallenge(connection: PeerConnection, payload: ByteArray) = Unit
 

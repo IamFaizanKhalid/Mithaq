@@ -358,4 +358,64 @@ class ContactStoreRotationTest {
         assertNull(restored.rotationNotice)
         assertTrue(restored.previousKeys.isEmpty())
     }
+
+    @Test
+    fun keyMismatchPersistsAndClearsOnFreshPairing() {
+        val dir = Files.createTempDirectory("mithaq-contacts-mismatch").toFile()
+        val peer = Identity.generate()
+        val localOld = Identity.generate()
+        val store = ContactStore(dir)
+        val result = store.add(
+            peer.contactId,
+            "Peer",
+            peer.publicKey,
+            null,
+            approved = true,
+            signingKey = peer.signingPublicKey,
+        )
+        assertTrue(result is AddContactResult.Added)
+        store.markAllAwaitingMyRotation(defaultKnownLocalKeyId = localOld.contactId)
+        assertTrue(localOld.contactId in store.neededLocalKeyIds())
+
+        val marked = store.markKeyMismatch(peer.contactId)
+        assertNotNull(marked)
+        assertTrue(marked!!.keyMismatch)
+        assertFalse(marked.approved)
+        assertFalse(marked.awaitingMyRotation)
+        assertFalse(marked.removedByPeer)
+        assertTrue(store.neededLocalKeyIds().isEmpty())
+
+        // Reload from disk to verify the state is persisted.
+        val reloaded = ContactStore(dir)
+        assertTrue(reloaded.get(peer.contactId)!!.keyMismatch)
+        assertFalse(reloaded.get(peer.contactId)!!.approved)
+
+        // Re-adding the same key (nearby Add / invite) clears the mismatch so
+        // the fresh request can be sent.
+        val readded = reloaded.add(
+            peer.contactId,
+            "Peer",
+            peer.publicKey,
+            null,
+            approved = false,
+            pendingOutgoing = true,
+        )
+        assertTrue(readded is AddContactResult.AlreadyExists)
+        assertFalse(reloaded.get(peer.contactId)!!.keyMismatch)
+        assertTrue(reloaded.get(peer.contactId)!!.requestQueued)
+    }
+
+    @Test
+    fun backupRestoreDoesNotCarryKeyMismatchState() {
+        val source = store()
+        val peer = Identity.generate()
+        addPeer(source, peer)
+        source.markKeyMismatch(peer.contactId)
+        val backup = JSONArray().put(source.get(peer.contactId)!!.toBackupJson())
+        val target = store()
+        assertEquals(1, target.restoreFromBackup(backup, unpaired = false))
+        val restored = target.get(peer.contactId)!!
+        assertFalse(restored.keyMismatch)
+        assertTrue(restored.approved)
+    }
 }

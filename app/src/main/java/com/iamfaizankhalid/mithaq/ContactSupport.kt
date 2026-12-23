@@ -516,7 +516,7 @@ internal fun nearbyStatus(contact: ContactView?): String? = when {
     contact.pendingOutgoing && contact.requestQueued -> "Sending request…"
     contact.pendingOutgoing -> "Waiting for approval"
     contact.rejected -> "Request rejected"
-    contact.removedByPeer -> "Not a contact"
+    contact.removedByPeer || contact.keyMismatch -> "Not a contact"
     contact.blocked -> "Blocked"
     else -> "Already a contact"
 }
@@ -551,7 +551,9 @@ internal fun NearbySection(
                     detail = "LAN - ${peer.endpoint.host}",
                     kind = DeviceKind.from(peer.deviceKind, peer.displayName),
                     status = nearbyStatus(existing),
-                    onAdd = if (existing == null || existing.removedByPeer || existing.rejected) {
+                    onAdd = if (existing == null || existing.removedByPeer ||
+                        existing.keyMismatch || existing.rejected
+                    ) {
                         {
                             when (engine.addNearby(peer.contactId)) {
                                 "ADDED" -> onAdded(peer.contactId, peer.displayName)
@@ -582,7 +584,9 @@ internal fun NearbySection(
                     detail = "Bluetooth - ${peer.mac}",
                     kind = peer.kind,
                     status = nearbyStatus(known),
-                    onAdd = if (known == null || known.removedByPeer || known.rejected) {
+                    onAdd = if (known == null || known.removedByPeer ||
+                        known.keyMismatch || known.rejected
+                    ) {
                         {
                             scope.launch {
                                 val result = engine.addBluetoothPeer(peer.tag)
@@ -734,7 +738,7 @@ internal fun contactGroupStatus(group: ContactGroupView): String {
         group.pendingOutgoing && group.requestQueued -> "Sending request…"
         group.pendingOutgoing -> "Waiting for approval"
         group.rejected -> "Request rejected"
-        group.removedByPeer -> "Not a contact"
+        group.removedByPeer || group.keyMismatch -> "Not a contact"
         group.blocked -> "Blocked"
         group.nearby && group.reachability == Reachability.UNKNOWN -> "Nearby"
         else -> statusLabel(group.reachability)
@@ -747,7 +751,7 @@ internal fun contactGroupStatusColor(group: ContactGroupView): Color = when {
     group.pendingIncoming -> MaterialTheme.colorScheme.error
     group.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
     group.rejected -> MaterialTheme.colorScheme.error
-    group.removedByPeer -> MaterialTheme.colorScheme.outline
+    group.removedByPeer || group.keyMismatch -> MaterialTheme.colorScheme.outline
     group.blocked -> MaterialTheme.colorScheme.outline
     else -> statusColor(group.reachability)
 }
@@ -758,7 +762,7 @@ internal fun contactStatus(contact: ContactView): String = when {
     contact.pendingOutgoing && contact.requestQueued -> "Sending request…"
     contact.pendingOutgoing -> "Waiting for approval"
     contact.rejected -> "Request rejected"
-    contact.removedByPeer -> "Not a contact"
+    contact.removedByPeer || contact.keyMismatch -> "Not a contact"
     contact.blocked -> "Blocked"
     contact.nearby && contact.reachability == Reachability.UNKNOWN -> "Nearby"
     else -> statusLabel(contact.reachability)
@@ -770,11 +774,11 @@ internal fun contactStatus(contact: ContactView): String = when {
  * requests stay in the request queue instead of masquerading as contacts.
  */
 internal fun ContactView.isInContactBook(): Boolean =
-    unpaired || approved || pendingOutgoing || rejected || removedByPeer ||
+    unpaired || approved || pendingOutgoing || rejected || removedByPeer || keyMismatch ||
         (blocked && !pendingIncoming)
 
 internal fun ContactGroupView.isInContactBook(): Boolean =
-    unpaired || approved || pendingOutgoing || rejected || removedByPeer ||
+    unpaired || approved || pendingOutgoing || rejected || removedByPeer || keyMismatch ||
         (blocked && !pendingIncoming) ||
         devices.any { it.isInContactBook() }
 
@@ -788,6 +792,7 @@ internal fun approvalLabel(contact: ContactView): String = when {
     contact.pendingOutgoing -> "Waiting for them"
     contact.rejected -> "Request rejected"
     contact.removedByPeer -> "Removed by them"
+    contact.keyMismatch -> "Key mismatch — remove and pair again"
     contact.blocked -> "Blocked"
     contact.approved -> "Allowed"
     else -> "Not approved"
@@ -799,7 +804,7 @@ internal fun contactStatusColor(contact: ContactView): Color = when {
     contact.pendingIncoming -> MaterialTheme.colorScheme.error
     contact.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
     contact.rejected -> MaterialTheme.colorScheme.error
-    contact.removedByPeer -> MaterialTheme.colorScheme.outline
+    contact.removedByPeer || contact.keyMismatch -> MaterialTheme.colorScheme.outline
     contact.blocked -> MaterialTheme.colorScheme.outline
     else -> statusColor(contact.reachability)
 }

@@ -17,8 +17,9 @@ import com.iamfaizankhalid.mithaq.core.net.PathHealth
 import com.iamfaizankhalid.mithaq.core.net.TcpFallback
 import com.iamfaizankhalid.mithaq.core.net.isGlobalIpv6Host
 import com.iamfaizankhalid.mithaq.core.net.isPublicHost
-import com.iamfaizankhalid.mithaq.core.noise.Noise
+import com.iamfaizankhalid.mithaq.core.noise.HandshakeRejection
 import com.iamfaizankhalid.mithaq.core.noise.HandshakeRejected
+import com.iamfaizankhalid.mithaq.core.noise.Noise
 import com.iamfaizankhalid.mithaq.core.noise.ReplayGuard
 import com.iamfaizankhalid.mithaq.core.protocol.EncryptedFrameCodec
 import com.iamfaizankhalid.mithaq.core.security.ProofOfWork
@@ -191,7 +192,7 @@ class ConnectionManager(
         if (options().iroh) iroh.start { channel -> handleInbound(channel) }
         // A queued request outlives the process: keep trying after a restart.
         contacts.all()
-            .filter { it.requestQueued && !it.approved && !it.blocked }
+            .filter { it.requestQueued && !it.approved && !it.blocked && !it.keyMismatch }
             .forEach { requestAgain(it.contactId) }
     }
 
@@ -296,7 +297,8 @@ class ConnectionManager(
         force: Boolean = false,
         announce: Boolean = false,
     ) {
-        if (contacts.get(contactId) == null) return
+        val contact = contacts.get(contactId) ?: return
+        if (contact.keyMismatch) return
         if (sessions[contactId]?.isAlive() == true) {
             setReachability(contactId, Reachability.REACHABLE)
             return
@@ -404,7 +406,7 @@ class ConnectionManager(
     fun requestAgain(contactId: String, drop: Boolean = false) {
         if (drop) setDropOffer(contactId)
         val contact = contacts.get(contactId) ?: return
-        if (contact.approved || contact.blocked) return
+        if (contact.approved || contact.blocked || contact.keyMismatch) return
         contacts.queueRequest(contactId)
         if (requestRetryJobs[contactId]?.isActive == true) return
         val job = scope.launch(Dispatchers.IO) {
@@ -412,8 +414,12 @@ class ConnectionManager(
             try {
                 while (!stopped) {
                     val current = contacts.get(contactId) ?: return@launch
-                    if (current.approved || current.blocked || !current.requestQueued) {
-                        if (current.approved || current.blocked) dropOffers.remove(contactId)
+                    if (current.approved || current.blocked || current.keyMismatch ||
+                        !current.requestQueued
+                    ) {
+                        if (current.approved || current.blocked || current.keyMismatch) {
+                            dropOffers.remove(contactId)
+                        }
                         return@launch
                     }
                     val live = sessions[contactId]?.takeIf { it.isAlive() }
@@ -470,6 +476,7 @@ class ConnectionManager(
         val contact = contacts.get(contactId)
             ?: throw IOException("unknown contact")
         if (contact.blocked && !ignoreBlocked) throw IOException("contact is blocked")
+        if (contact.keyMismatch) throw IOException("contact is no longer a contact")
         if (!contact.approved && !allowUnapproved) {
             throw IOException("contact has not approved the connection")
         }
@@ -483,35 +490,67 @@ class ConnectionManager(
         }
         val deferred = synchronized(sessionsLock) {
             connecting[contactId] ?: scope.async {
-                try {
-                    // A dial has many independent paths (LAN, Bluetooth, iroh,
-                    // Wi-Fi Direct) and each may wait for its own timeout. Cap
-                    // the whole attempt so a silent background probe can never
-                    // leave the contact pinned in a transient state.
-                    withTimeout(CONNECT_ATTEMPT_TIMEOUT_MS) {
-                        connect(contact, announce = announce)
+                var retriedRejection = false
+                while (true) {
+                    val current = contacts.get(contactId)
+                        ?: throw IOException("unknown contact")
+                    if (current.blocked && !ignoreBlocked) throw IOException("contact is blocked")
+                    if (current.keyMismatch) throw IOException("contact is no longer a contact")
+                    if (!current.approved && !allowUnapproved) {
+                        throw IOException("contact has not approved the connection")
                     }
-                } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
-                    host.onLog("connect: ${contact.displayName} attempt timed out")
-                    if (sessions[contactId]?.isAlive() != true) {
-                        noteReachabilityFailure(contactId)
-                        setReachability(contactId, Reachability.UNREACHABLE)
+                    try {
+                        // A dial has many independent paths (LAN, Bluetooth,
+                        // iroh, Wi-Fi Direct) and each may wait for its own
+                        // timeout. Cap the whole attempt so a silent background
+                        // probe can never leave the contact pinned in a
+                        // transient state.
+                        return@async withTimeout(CONNECT_ATTEMPT_TIMEOUT_MS) {
+                            connect(current, announce = announce)
+                        }
+                    } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+                        host.onLog("connect: ${current.displayName} attempt timed out")
+                        if (sessions[contactId]?.isAlive() != true) {
+                            noteReachabilityFailure(contactId)
+                            setReachability(contactId, Reachability.UNREACHABLE)
+                        }
+                        throw IOException("connect attempt timed out", timeout)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        host.onLog("connect: ${current.displayName} cancelled")
+                        if (sessions[contactId]?.isAlive() != true) {
+                            setReachability(contactId, Reachability.UNREACHABLE)
+                        }
+                        throw cancelled
+                    } catch (rejected: HandshakeRejected) {
+                        when (handleHandshakeRejection(current, rejected)) {
+                            RejectionHandling.RETRY -> {
+                                if (!retriedRejection) {
+                                    retriedRejection = true
+                                    continue
+                                }
+                            }
+                            RejectionHandling.IGNORED -> {
+                                sessions[contactId]?.takeIf { it.isAlive() }?.let {
+                                    return@async it
+                                }
+                            }
+                            RejectionHandling.HANDLED -> Unit
+                        }
+                        if (sessions[contactId]?.isAlive() != true) {
+                            setReachability(contactId, Reachability.UNREACHABLE)
+                        }
+                        throw IOException("connect rejected: ${rejected.reason}", rejected)
+                    } catch (error: Exception) {
+                        // connect() sets the state itself on a normal failure;
+                        // this is the safety net for anything that escapes it.
+                        if (sessions[contactId]?.isAlive() != true) {
+                            setReachability(contactId, Reachability.UNREACHABLE)
+                        }
+                        throw error
                     }
-                    throw IOException("connect attempt timed out", timeout)
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    host.onLog("connect: ${contact.displayName} cancelled")
-                    if (sessions[contactId]?.isAlive() != true) {
-                        setReachability(contactId, Reachability.UNREACHABLE)
-                    }
-                    throw cancelled
-                } catch (error: Exception) {
-                    // connect() sets the state itself on a normal failure; this
-                    // is the safety net for anything that escapes it.
-                    if (sessions[contactId]?.isAlive() != true) {
-                        setReachability(contactId, Reachability.UNREACHABLE)
-                    }
-                    throw error
                 }
+                @Suppress("UNREACHABLE_CODE")
+                throw IOException("connect loop ended")
             }.also { created ->
                 connecting[contactId] = created
                 // Keep the slot until the dial itself finishes, not until the
@@ -525,6 +564,76 @@ class ConnectionManager(
             }
         }
         return deferred.await()
+    }
+
+    private enum class RejectionHandling { HANDLED, RETRY, IGNORED }
+
+    /**
+     * Applies a peer's explicit handshake rejection. Only KEY_MISMATCH and
+     * NOT_A_CONTACT retire a contact as "Not a contact"; RETIRED_KEY means we
+     * dialled with an old local identity the peer already replaced, so switch
+     * to the current key and retry instead of blaming the peer. Timeouts and
+     * network errors never reach here.
+     */
+    private fun handleHandshakeRejection(
+        contact: Contact,
+        rejected: HandshakeRejected,
+    ): RejectionHandling {
+        val contactId = contact.contactId
+        val current = contacts.get(contactId) ?: return RejectionHandling.IGNORED
+        val usingCurrentLocalKey = localIdentityFor(current).contactId == identity.contactId
+        host.onLog(
+            "connect: ${current.displayName} rejected handshake (${rejected.rejection.label})",
+        )
+        when (rejected.rejection) {
+            HandshakeRejection.RETIRED_KEY -> {
+                if (!usingCurrentLocalKey || current.awaitingMyRotation) {
+                    contacts.markMyRotationDelivered(contactId, identity.contactId)
+                    host.onLog(
+                        "identity: ${current.displayName} already replaced our old key; " +
+                            "retrying with the current key",
+                    )
+                    return RejectionHandling.RETRY
+                }
+                return RejectionHandling.IGNORED
+            }
+            HandshakeRejection.KEY_MISMATCH,
+            HandshakeRejection.NOT_A_CONTACT,
+            -> {
+                // A concurrent path or an earlier attempt may have adopted our
+                // current key; never retire the peer based on an old-key dial.
+                if (!usingCurrentLocalKey) {
+                    contacts.markMyRotationDelivered(contactId, identity.contactId)
+                    host.onLog(
+                        "identity: ${current.displayName} rejected our old key; " +
+                            "retrying with the current key",
+                    )
+                    return RejectionHandling.RETRY
+                }
+                if (sessions[contactId]?.isAlive() == true) return RejectionHandling.IGNORED
+                if (!current.publicKey.contentEquals(contact.publicKey)) {
+                    return RejectionHandling.IGNORED
+                }
+                host.onContactNotAContact(contactId, rejected.rejection.label)
+                return RejectionHandling.HANDLED
+            }
+            else -> return RejectionHandling.IGNORED
+        }
+    }
+
+    /**
+     * Stops every background attempt for a contact that was just refused so a
+     * "Not a contact" record stays quiet until the user removes or re-pairs it.
+     */
+    fun cancelContactRetries(contactId: String) {
+        requestRetryJobs.remove(contactId)?.cancel()
+        reconnectJobs.remove(contactId)?.cancel()
+        synchronized(maintenanceLock) { maintenanceJobs.remove(contactId)?.cancel() }
+        synchronized(reachabilityLock) { reachabilityJobs.remove(contactId)?.cancel() }
+        p2pCooldownUntil.remove(contactId)
+        if (sessions[contactId]?.isAlive() != true) {
+            setReachability(contactId, Reachability.UNREACHABLE)
+        }
     }
 
     fun find(contactId: String): PeerConnection? =
@@ -624,6 +733,8 @@ class ConnectionManager(
                 if (overBluetooth) {
                     try {
                         return@async dialBluetooth(contact, endpoint)
+                    } catch (error: HandshakeRejected) {
+                        throw error
                     } catch (error: Exception) {
                         host.onLog(
                             "connect: ${contact.displayName} at ${endpoint.label()} failed: " +
@@ -648,6 +759,8 @@ class ConnectionManager(
                             endpoint,
                             socketFactory = factory,
                         )
+                    } catch (error: HandshakeRejected) {
+                        throw error
                     } catch (error: Exception) {
                         lastError = error
                         host.onLog(
@@ -663,7 +776,13 @@ class ConnectionManager(
         val localAttempts = mutableListOf<Deferred<PeerConnection?>>(lan)
         if (options().bluetooth) {
             localAttempts += scope.async {
-                runCatching { dialBluetoothFallback(contact) }.getOrNull()
+                try {
+                    dialBluetoothFallback(contact)
+                } catch (rejected: HandshakeRejected) {
+                    throw rejected
+                } catch (_: Exception) {
+                    null
+                }
             }
         }
         // On-demand signed endpoint lookup. It waits a moment so a local or
@@ -737,7 +856,13 @@ class ConnectionManager(
             if (winner == null && options().wifi && options().wifiAware) {
                 // Wi-Fi Aware is silent: no system invitation, no shared AP.
                 // It is tried before Wi-Fi Direct for that reason.
-                winner = runCatching { dialWifiAware(contact) }.getOrNull()
+                winner = try {
+                    dialWifiAware(contact)
+                } catch (rejected: HandshakeRejected) {
+                    throw rejected
+                } catch (_: Exception) {
+                    null
+                }
             }
             if (winner == null && options().wifi && options().wifiDirect &&
                 (announce || System.currentTimeMillis() >=
@@ -747,7 +872,13 @@ class ConnectionManager(
                 // peer, so only try it when no shared network, Bluetooth or
                 // internet path already worked. A recent failure waits out a
                 // cooldown so automatic retries do not keep prompting.
-                winner = runCatching { dialWifiDirect(contact) }.getOrNull()
+                winner = try {
+                    dialWifiDirect(contact)
+                } catch (rejected: HandshakeRejected) {
+                    throw rejected
+                } catch (_: Exception) {
+                    null
+                }
                 if (winner != null) {
                     p2pCooldownUntil.remove(contact.contactId)
                 } else {
@@ -789,6 +920,8 @@ class ConnectionManager(
                         throw cancelled
                     }
                     null
+                } catch (rejected: HandshakeRejected) {
+                    throw rejected
                 } catch (error: Exception) {
                     null
                 }
@@ -837,6 +970,8 @@ class ConnectionManager(
             if (peer != null && tried.add(peer.mac)) {
                 try {
                     return dialBluetooth(contact, Endpoint(peer.mac, peer.psm))
+                } catch (rejected: HandshakeRejected) {
+                    throw rejected
                 } catch (error: Exception) {
                     lastError = error
                     host.onLog("connect: ${contact.displayName} over Bluetooth failed: ${error.message}")
@@ -918,6 +1053,8 @@ class ConnectionManager(
                 if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw cancelled
                 last = cancelled
                 null
+            } catch (rejected: HandshakeRejected) {
+                throw rejected
             } catch (error: Exception) {
                 last = error
                 null
@@ -969,6 +1106,8 @@ class ConnectionManager(
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw cancelled
             last = cancelled
+        } catch (rejected: HandshakeRejected) {
+            throw rejected
         } catch (error: Exception) {
             last = error
             host.onLog(
@@ -989,6 +1128,8 @@ class ConnectionManager(
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw cancelled
                 last = cancelled
+            } catch (rejected: HandshakeRejected) {
+                throw rejected
             } catch (error: Exception) {
                 last = error
                 host.onLog(
@@ -1017,6 +1158,8 @@ class ConnectionManager(
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw cancelled
                 savedError = cancelled
+            } catch (rejected: HandshakeRejected) {
+                throw rejected
             } catch (error: Exception) {
                 savedError = error
             }
@@ -1117,6 +1260,8 @@ class ConnectionManager(
                         transportKind = PeerTransport.TCP,
                         socketFactory = factory,
                     )
+                } catch (rejected: HandshakeRejected) {
+                    throw rejected
                 } catch (error: Exception) {
                     if (!explained) {
                         explained = true
@@ -1356,6 +1501,8 @@ class ConnectionManager(
                                 PeerTransport.WIFI_DIRECT,
                             )
                             if (sessions[contact.contactId] === dialed) return dialed
+                        } catch (rejected: HandshakeRejected) {
+                            throw rejected
                         } catch (error: Exception) {
                             host.onLog(
                                 "connect: ${contact.displayName} over Wi-Fi Direct failed: " +
@@ -1446,6 +1593,7 @@ class ConnectionManager(
                         signingKey = signingKey,
                     )
                 } else {
+                    if (existing.keyMismatch) contacts.clearKeyMismatch(card.contactId)
                     if (signingKey != null) contacts.setSigningKey(card.contactId, signingKey)
                     if (peer.kind != DeviceKind.UNKNOWN) {
                         // The advertisement knows the device class even when
@@ -1577,11 +1725,19 @@ class ConnectionManager(
                     ?: contacts.resolve(card.contactId)
                 if (contact?.unpaired == true) {
                     host.onLog("bluetooth: unpaired backup contact $initiatorId")
+                    rejectInbound(channel, HandshakeRejection.NOT_A_CONTACT)
+                    channel.close()
+                    return@launch
+                }
+                if (contact?.keyMismatch == true) {
+                    host.onLog("bluetooth: rejected key-mismatched contact $initiatorId")
+                    rejectInbound(channel, HandshakeRejection.NOT_A_CONTACT)
                     channel.close()
                     return@launch
                 }
                 if (contact?.blocked == true && !contact.pendingIncoming) {
                     host.onLog("bluetooth: blocked initiator $initiatorId")
+                    rejectInbound(channel, HandshakeRejection.BLOCKED)
                     channel.close()
                     return@launch
                 }
@@ -1599,37 +1755,46 @@ class ConnectionManager(
                         val offeredSigningKey = handshake?.signingKey
                         when {
                             contact == null -> {
-                                if (
+                                val discoverableNow =
+                                    discoverable() || (dropOffer && dropEnabled())
+                                if (!discoverableNow) {
+                                    HandshakeRejection.NOT_A_CONTACT
+                                } else if (
                                     card.publicKey.contentEquals(remoteKey) &&
                                     (handshake?.publicKey == null ||
                                         handshake.publicKey.contentEquals(remoteKey)) &&
-                                    ContactId.fromPublicKey(remoteKey) == initiatorId &&
-                                    (discoverable() || (dropOffer && dropEnabled()))
+                                    ContactId.fromPublicKey(remoteKey) == initiatorId
                                 ) {
                                     remoteSigningKey = offeredSigningKey
-                                    true
+                                    null
                                 } else {
-                                    false
+                                    HandshakeRejection.PROTOCOL_ERROR
                                 }
                             }
                             else -> {
                                 val cardConsistent = card.publicKey.contentEquals(remoteKey) ||
                                     (handshake?.publicKey != null &&
                                         handshake.publicKey.contentEquals(card.publicKey))
-                                val decision = InboundIdentity.acceptKnownContact(
-                                    contacts = contacts,
-                                    contact = contact,
-                                    initiatorId = initiatorId,
-                                    remoteKey = remoteKey,
-                                    handshake = handshake,
-                                    log = host::onLog,
-                                )
-                                if (cardConsistent && decision.accepted) {
-                                    resolvedContactId = decision.contactId
-                                    remoteSigningKey = decision.signingKey
-                                    true
+                                if (!cardConsistent) {
+                                    HandshakeRejection.PROTOCOL_ERROR
                                 } else {
-                                    false
+                                    val decision = InboundIdentity.acceptKnownContact(
+                                        contacts = contacts,
+                                        contact = contact,
+                                        initiatorId = initiatorId,
+                                        remoteKey = remoteKey,
+                                        handshake = handshake,
+                                        log = host::onLog,
+                                    )
+                                    if (decision.accepted) {
+                                        resolvedContactId = decision.contactId
+                                        remoteSigningKey = decision.signingKey
+                                        null
+                                    } else if (decision.retiredKey) {
+                                        HandshakeRejection.RETIRED_KEY
+                                    } else {
+                                        HandshakeRejection.KEY_MISMATCH
+                                    }
                                 }
                             }
                         }
@@ -1662,6 +1827,10 @@ class ConnectionManager(
                     }
                 }
                 completed = true
+            } catch (error: HandshakeRejected) {
+                completed = true
+                host.onLog("bluetooth: handshake rejected: ${error.reason}")
+                runCatching { channel.close() }
             } catch (error: Exception) {
                 completed = true
                 host.onLog("bluetooth: inbound failed: ${error.message}")
@@ -1789,6 +1958,20 @@ class ConnectionManager(
         }
     }
 
+    /**
+     * Refuses an inbound handshake before Noise starts. The first handshake
+     * message is drained first so closing the socket does not reset the
+     * connection before the dialer can read the reason frame.
+     */
+    private fun rejectInbound(channel: DuplexChannel, rejection: HandshakeRejection) {
+        runCatching {
+            channel.setReadTimeout(1_500)
+            Noise.drainFirstMessage(channel.input)
+        }
+        runCatching { Noise.writeRejection(channel.output, rejection) }
+        host.onLog("inbound: rejected handshake (${rejection.label})")
+    }
+
     private fun handleInbound(channel: DuplexChannel) {
         val irohChannel = channel as? IrohChannel
         if (irohChannel != null) {
@@ -1850,17 +2033,26 @@ class ConnectionManager(
                     ?: contacts.findRetiredContactId(initiatorId)
                 if (contact?.unpaired == true) {
                     host.onLog("inbound: unpaired backup contact $initiatorId")
+                    rejectInbound(channel, HandshakeRejection.NOT_A_CONTACT)
+                    channel.close()
+                    return@launch
+                }
+                if (contact?.keyMismatch == true) {
+                    host.onLog("inbound: rejected key-mismatched contact $initiatorId")
+                    rejectInbound(channel, HandshakeRejection.NOT_A_CONTACT)
                     channel.close()
                     return@launch
                 }
                 if (contact?.blocked == true && !contact.pendingIncoming) {
                     host.onLog("inbound: blocked initiator $initiatorId")
+                    rejectInbound(channel, HandshakeRejection.BLOCKED)
                     channel.close()
                     return@launch
                 }
                 when (replayGuard.admit(initiatorId)) {
                     ReplayGuard.Decision.RATE_LIMITED -> {
                         host.onLog("inbound: rate limited $initiatorId")
+                        rejectInbound(channel, HandshakeRejection.RATE_LIMITED)
                         channel.close()
                         return@launch
                     }
@@ -1880,16 +2072,18 @@ class ConnectionManager(
                         val offeredSigningKey = handshake?.signingKey
                         when {
                             contact == null -> {
-                                if (
+                                val open = discoverable() || pairingOpen() || dropEnabled()
+                                if (!open) {
+                                    HandshakeRejection.NOT_A_CONTACT
+                                } else if (
                                     (handshake?.publicKey == null ||
                                         handshake.publicKey.contentEquals(remoteKey)) &&
-                                    ContactId.fromPublicKey(remoteKey) == initiatorId &&
-                                    (discoverable() || pairingOpen() || dropEnabled())
+                                    ContactId.fromPublicKey(remoteKey) == initiatorId
                                 ) {
                                     remoteSigningKey = offeredSigningKey
-                                    true
+                                    null
                                 } else {
-                                    false
+                                    HandshakeRejection.PROTOCOL_ERROR
                                 }
                             }
                             else -> {
@@ -1904,19 +2098,21 @@ class ConnectionManager(
                                 if (decision.accepted) {
                                     resolvedContactId = decision.contactId
                                     remoteSigningKey = decision.signingKey
-                                    true
+                                    null
+                                } else if (decision.retiredKey) {
+                                    HandshakeRejection.RETIRED_KEY
                                 } else {
-                                    false
+                                    HandshakeRejection.KEY_MISMATCH
                                 }
                             }
                         }
                     },
                     admitsFirstMessage = { msg1 ->
-                        when (val decision = replayGuard.record(msg1)) {
+                        when (replayGuard.record(msg1)) {
                             ReplayGuard.Decision.ACCEPT -> null
-                            ReplayGuard.Decision.REPLAY -> "replayed handshake"
-                            ReplayGuard.Decision.CACHE_FULL -> "REPLAY_CACHE_FULL"
-                            ReplayGuard.Decision.RATE_LIMITED -> "rate limited"
+                            ReplayGuard.Decision.REPLAY -> HandshakeRejection.REPLAY
+                            ReplayGuard.Decision.CACHE_FULL -> HandshakeRejection.RATE_LIMITED
+                            ReplayGuard.Decision.RATE_LIMITED -> HandshakeRejection.RATE_LIMITED
                         }
                     },
                     payload = { announceOwnIdentity() },
@@ -2211,6 +2407,7 @@ class ConnectionManager(
                     while (true) {
                         val active = sessions[contactId]?.takeIf { it.isAlive() } ?: break
                         val contact = contacts.get(contactId) ?: break
+                        if (contact.keyMismatch) break
                         val interactive = isInteractive()
                         // A warm relay standby is only worth its radio time
                         // while the phone is in use. When it sleeps, an
@@ -2494,6 +2691,9 @@ class ConnectionManager(
                         )
                         return
                     }
+                } catch (rejected: HandshakeRejected) {
+                    handleHandshakeRejection(contact, rejected)
+                    return
                 } catch (error: Exception) {
                     host.onLog(
                         "upgrade: ${contact.displayName} ${foundKind.label} attempt failed: " +
@@ -2532,7 +2732,14 @@ class ConnectionManager(
                 ensureWifiDirectStarted(contact.displayName)
                 if (now >= (p2pCooldownUntil[contactId] ?: 0L)) {
                     host.onLog("upgrade: ${contact.displayName} trying Wi-Fi Direct")
-                    val direct = runCatching { dialWifiDirect(contact) }.getOrNull()
+                    val direct = try {
+                        dialWifiDirect(contact)
+                    } catch (rejected: HandshakeRejected) {
+                        handleHandshakeRejection(contact, rejected)
+                        return
+                    } catch (_: Exception) {
+                        null
+                    }
                     if (direct != null) {
                         p2pCooldownUntil.remove(contactId)
                         if (direct.isAlive() && sessions[contactId] === direct &&
@@ -2591,7 +2798,14 @@ class ConnectionManager(
                 continue
             }
             val contact = contacts.get(contactId) ?: return
-            val aware = runCatching { dialWifiAware(contact) }.getOrNull()
+            val aware = try {
+                dialWifiAware(contact)
+            } catch (rejected: HandshakeRejected) {
+                handleHandshakeRejection(contact, rejected)
+                return
+            } catch (_: Exception) {
+                null
+            }
             if (aware != null) {
                 host.onLog("upgrade: ${contact.displayName} found on Wi-Fi Aware")
                 return
@@ -3093,7 +3307,9 @@ class ConnectionManager(
                 // background so the contact recovers over mobile data/relay
                 // without an app having to ask again.
                 val contact = contacts.get(connection.contactId)
-                if (contact != null && contact.approved && !contact.blocked) {
+                if (contact != null && contact.approved && !contact.blocked &&
+                    !contact.keyMismatch
+                ) {
                     scheduleReconnect(connection.contactId)
                 } else if (contact != null && !contact.approved) {
                     // A request link closes right after the handshake; it does
@@ -3120,7 +3336,9 @@ class ConnectionManager(
                 repeat(7) {
                     if (stopped) return@launch
                     val contact = contacts.get(contactId) ?: return@launch
-                    if (!contact.approved || contact.blocked) return@launch
+                    if (!contact.approved || contact.blocked || contact.keyMismatch) {
+                        return@launch
+                    }
                     if (sessions[contactId]?.isAlive() == true) return@launch
                     val connected = runCatching {
                         ensureConnection(contactId, force = true)

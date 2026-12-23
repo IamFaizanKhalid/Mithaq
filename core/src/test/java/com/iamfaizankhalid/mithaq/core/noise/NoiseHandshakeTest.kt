@@ -43,9 +43,14 @@ class NoiseHandshakeTest {
                     output = duplex.s2cOut,
                     acceptRemote = { remoteKey, payload ->
                         val handshake = IdentityHandshake.decode(payload)
-                        remoteKey.contentEquals(initiator.publicKey) &&
+                        if (remoteKey.contentEquals(initiator.publicKey) &&
                             handshake?.publicKey?.contentEquals(initiator.publicKey) == true &&
                             handshake.signingKey?.contentEquals(initiator.signingPublicKey) == true
+                        ) {
+                            null
+                        } else {
+                            HandshakeRejection.KEY_MISMATCH
+                        }
                     },
                     payload = { payloadFor(responder) },
                 )
@@ -99,7 +104,8 @@ class NoiseHandshakeTest {
                     input = duplex.c2sIn,
                     output = duplex.s2cOut,
                     acceptRemote = { remoteKey, _ ->
-                        remoteKey.contentEquals(friend.publicKey)
+                        if (remoteKey.contentEquals(friend.publicKey)) null
+                        else HandshakeRejection.KEY_MISMATCH
                     },
                     payload = { payloadFor(restored) },
                 )
@@ -162,21 +168,30 @@ class NoiseHandshakeTest {
                             val contact = store.resolve(localIdentity.contactId)
                                 ?: store.findRetiredContactId(localIdentity.contactId)
                             when {
-                                contact == null -> false
-                                !remoteKey.contentEquals(contact.publicKey) -> false
+                                contact == null -> HandshakeRejection.NOT_A_CONTACT
+                                !remoteKey.contentEquals(contact.publicKey) ->
+                                    HandshakeRejection.KEY_MISMATCH
                                 handshake?.publicKey != null &&
                                     !handshake.publicKey.contentEquals(contact.publicKey) -> {
-                                    handshake.signingKey != null &&
+                                    if (handshake.signingKey != null &&
                                         store.applyKeyChange(
                                             contact.contactId,
                                             handshake.publicKey,
                                             handshake.signingKey,
                                         ) != null
+                                    ) {
+                                        null
+                                    } else {
+                                        HandshakeRejection.KEY_MISMATCH
+                                    }
                                 }
                                 else -> {
-                                    handshake?.signingKey?.let {
-                                        store.setSigningKey(contact.contactId, it)
-                                    } ?: true
+                                    if (handshake?.signingKey != null) {
+                                        store.setSigningKey(contact.contactId, handshake.signingKey)
+                                        null
+                                    } else {
+                                        null
+                                    }
                                 }
                             }
                         },
@@ -216,5 +231,176 @@ class NoiseHandshakeTest {
         // Once accepted, the next connection uses the new key directly.
         assertEquals(restored.contactId, connect(restored, restored))
         assertEquals(1, store.all().size)
+    }
+
+    @Test
+    fun responderReportsAuthenticatedRejectionReason() {
+        val initiator = Identity.generate()
+        val responder = Identity.generate()
+        val duplex = Duplex()
+        val serverError = AtomicReference<Throwable>()
+        val worker = Thread {
+            runCatching {
+                Noise.respond(
+                    local = responder,
+                    initiatorContactId = initiator.contactId,
+                    responderContactId = responder.contactId,
+                    input = duplex.c2sIn,
+                    output = duplex.s2cOut,
+                    acceptRemote = { _, _ -> HandshakeRejection.NOT_A_CONTACT },
+                    payload = { payloadFor(responder) },
+                )
+            }.onFailure { serverError.set(it) }
+        }
+        worker.start()
+        val failure = runCatching {
+            Noise.initiate(
+                local = initiator,
+                remotePublicKey = responder.publicKey,
+                initiatorContactId = initiator.contactId,
+                responderContactId = responder.contactId,
+                input = duplex.s2cIn,
+                output = duplex.c2sOut,
+                payload = payloadFor(initiator),
+            )
+        }.exceptionOrNull()
+        worker.join(10_000)
+        assertTrue(failure is HandshakeRejected)
+        assertEquals(HandshakeRejection.NOT_A_CONTACT, (failure as HandshakeRejected).rejection)
+        assertTrue(serverError.get() is HandshakeRejected)
+    }
+
+    @Test
+    fun staleResponderKeyGetsPlaintextKeyMismatchHint() {
+        val initiator = Identity.generate()
+        val responder = Identity.generate()
+        val staleKey = Identity.generate().publicKey
+        val duplex = Duplex()
+        val serverError = AtomicReference<Throwable>()
+        val worker = Thread {
+            runCatching {
+                Noise.respond(
+                    local = responder,
+                    initiatorContactId = initiator.contactId,
+                    responderContactId = responder.contactId,
+                    input = duplex.c2sIn,
+                    output = duplex.s2cOut,
+                    acceptRemote = { _, _ -> null },
+                    payload = { payloadFor(responder) },
+                )
+            }.onFailure { serverError.set(it) }
+        }
+        worker.start()
+        val failure = runCatching {
+            Noise.initiate(
+                local = initiator,
+                remotePublicKey = staleKey,
+                initiatorContactId = initiator.contactId,
+                responderContactId = responder.contactId,
+                input = duplex.s2cIn,
+                output = duplex.c2sOut,
+                payload = payloadFor(initiator),
+            )
+        }.exceptionOrNull()
+        worker.join(10_000)
+        assertTrue(failure is HandshakeRejected)
+        assertEquals(HandshakeRejection.KEY_MISMATCH, (failure as HandshakeRejected).rejection)
+        assertTrue(serverError.get() is HandshakeRejected)
+    }
+
+    @Test
+    fun rejectionFrameRoundTripsAndRejectsCorruptInput() {
+        for (rejection in HandshakeRejection.values()) {
+            val encoded = Noise.encodeRejection(rejection)
+            assertEquals(6, encoded.size)
+            assertEquals(rejection, Noise.decodeRejection(encoded))
+        }
+        assertNull(Noise.decodeRejection(ByteArray(0)))
+        assertNull(Noise.decodeRejection("MTHR".toByteArray() + byteArrayOf(1)))
+        assertNull(
+            Noise.decodeRejection(
+                "MTHR".toByteArray() + byteArrayOf(2, HandshakeRejection.KEY_MISMATCH.code.toByte()),
+            ),
+        )
+        assertNull(
+            Noise.decodeRejection(
+                "MTHR".toByteArray() + byteArrayOf(1, 99.toByte()),
+            ),
+        )
+    }
+
+    @Test
+    fun responderReportsRetiredKeyOverAuthenticatedMessage() {
+        val initiator = Identity.generate()
+        val responder = Identity.generate()
+        val duplex = Duplex()
+        val serverError = AtomicReference<Throwable>()
+        val worker = Thread {
+            runCatching {
+                Noise.respond(
+                    local = responder,
+                    initiatorContactId = initiator.contactId,
+                    responderContactId = responder.contactId,
+                    input = duplex.c2sIn,
+                    output = duplex.s2cOut,
+                    acceptRemote = { _, _ -> HandshakeRejection.RETIRED_KEY },
+                    payload = { payloadFor(responder) },
+                )
+            }.onFailure { serverError.set(it) }
+        }
+        worker.start()
+        val failure = runCatching {
+            Noise.initiate(
+                local = initiator,
+                remotePublicKey = responder.publicKey,
+                initiatorContactId = initiator.contactId,
+                responderContactId = responder.contactId,
+                input = duplex.s2cIn,
+                output = duplex.c2sOut,
+                payload = payloadFor(initiator),
+            )
+        }.exceptionOrNull()
+        worker.join(10_000)
+        assertTrue(failure is HandshakeRejected)
+        assertEquals(HandshakeRejection.RETIRED_KEY, (failure as HandshakeRejected).rejection)
+        assertTrue(serverError.get() is HandshakeRejected)
+    }
+
+    @Test
+    fun responderAdmissionRejectionSendsPlaintextReason() {
+        val initiator = Identity.generate()
+        val responder = Identity.generate()
+        val duplex = Duplex()
+        val serverError = AtomicReference<Throwable>()
+        val worker = Thread {
+            runCatching {
+                Noise.respond(
+                    local = responder,
+                    initiatorContactId = initiator.contactId,
+                    responderContactId = responder.contactId,
+                    input = duplex.c2sIn,
+                    output = duplex.s2cOut,
+                    acceptRemote = { _, _ -> null },
+                    admitsFirstMessage = { HandshakeRejection.REPLAY },
+                    payload = { payloadFor(responder) },
+                )
+            }.onFailure { serverError.set(it) }
+        }
+        worker.start()
+        val failure = runCatching {
+            Noise.initiate(
+                local = initiator,
+                remotePublicKey = responder.publicKey,
+                initiatorContactId = initiator.contactId,
+                responderContactId = responder.contactId,
+                input = duplex.s2cIn,
+                output = duplex.c2sOut,
+                payload = payloadFor(initiator),
+            )
+        }.exceptionOrNull()
+        worker.join(10_000)
+        assertTrue(failure is HandshakeRejected)
+        assertEquals(HandshakeRejection.REPLAY, (failure as HandshakeRejected).rejection)
+        assertTrue(serverError.get() is HandshakeRejected)
     }
 }

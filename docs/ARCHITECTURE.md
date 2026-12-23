@@ -120,6 +120,15 @@ no root/device split.
   stored key. A key already in `previousKeys` is rejected as retired.
 - LAN/BLE/Wi-Fi Direct/Wi-Fi Aware paths all converge on the same Noise
   handshake and identity checks.
+- A responder that refuses a handshake names the reason: `KEY_MISMATCH`,
+  `NOT_A_CONTACT`, `RETIRED_KEY`, `BLOCKED`, `RATE_LIMITED`, `REPLAY`, or
+  `PROTOCOL_ERROR`. Rejections after msg1 decrypts (including identity checks)
+  are carried inside Noise msg2 and authenticated by the responder's pinned
+  key; only an undecryptable msg1 gets a plaintext length-prefixed hint frame.
+  The dialer stops retrying and marks the contact "Not a contact" only for an
+  explicit `KEY_MISMATCH` or `NOT_A_CONTACT`; `RETIRED_KEY` switches to the
+  current local identity and retries instead, and timeouts or network errors
+  remain ordinary retryable failures.
 - After a key change, stale endpoints/tickets for the old device are cleared
   and live sessions exchange fresh endpoint tickets to repopulate them.
 - A contact that is still marked `awaitingMyRotation` retries on the persisted

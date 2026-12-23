@@ -168,6 +168,7 @@ class RotationSyncTest {
         assertFalse(RotationSync.isPending(waiting.copy(unpaired = true)))
         assertFalse(RotationSync.isPending(waiting.copy(approved = false)))
         assertFalse(RotationSync.isPending(waiting.copy(removedByPeer = true)))
+        assertFalse(RotationSync.isPending(waiting.copy(keyMismatch = true)))
 
         store.setBlocked(peer.contactId, true)
         assertFalse(RotationSync.isPending(store.get(peer.contactId)!!))

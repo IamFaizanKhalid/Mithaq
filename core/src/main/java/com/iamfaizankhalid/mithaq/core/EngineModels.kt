@@ -107,6 +107,8 @@ data class ContactView(
     val rejected: Boolean = false,
     /** The peer removed this device; it stays visible but is not a contact. */
     val removedByPeer: Boolean = false,
+    /** The peer refused the handshake with a key mismatch; not a contact. */
+    val keyMismatch: Boolean = false,
     /** Restored from a contacts-only backup; must be paired fresh. */
     val unpaired: Boolean = false,
     /** The contact announced a new identity key; dismissible notice. */
@@ -163,6 +165,7 @@ data class ContactGroupView(
     val requestQueued: Boolean = false,
     val rejected: Boolean = false,
     val removedByPeer: Boolean = false,
+    val keyMismatch: Boolean = false,
     val unpaired: Boolean = false,
     /** At least one device in this group still needs our new identity. */
     val awaitingMyRotation: Boolean = false,

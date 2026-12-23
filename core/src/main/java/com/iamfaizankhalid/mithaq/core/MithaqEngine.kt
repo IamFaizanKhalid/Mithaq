@@ -3345,6 +3345,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     .put("personName", personName)
                     .put("deviceKind", contact.deviceKind)
                     .put("removedByPeer", contact.removedByPeer)
+                    .put("keyMismatch", contact.keyMismatch)
                     .put("reachability", connections.currentReachability(contact.contactId))
                     .put("connectionType", connectionType(contact.contactId))
                     .put("endpoint", (activeEndpoint ?: contact.lastEndpoint)?.label() ?: JSONObject.NULL)
@@ -3574,7 +3575,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      */
     fun requestConnection(contactId: String, drop: Boolean = false) {
         val contact = contacts.get(contactId) ?: return
-        if (contact.blocked) return
+        if (contact.blocked || contact.keyMismatch) return
         if (contact.approved) {
             connections.requestReachability(contactId, force = true, announce = true)
             return
@@ -4152,6 +4153,19 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
+    override fun onContactNotAContact(contactId: String, reason: String) {
+        val current = contacts.get(contactId) ?: return
+        if (current.keyMismatch) return
+        log("contact: ${current.displayName} rejected connection: $reason")
+        val contact = contacts.markKeyMismatch(contactId) ?: return
+        notifier.cancel(contactId)
+        forgetPeerLinks(contactId)
+        connections.cancelContactRetries(contactId)
+        connections.disconnect(contactId, "not a contact: $reason")
+        log("contact: ${contact.displayName} is not a contact anymore ($reason)")
+        refresh()
+    }
+
     /**
      * Stops everything a former contact was using: its advertised apps, the
      * app links shown to the user, and every open stream.
@@ -4542,6 +4556,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 requestQueued = contact.requestQueued,
                 rejected = contact.rejected,
                 removedByPeer = contact.removedByPeer,
+                keyMismatch = contact.keyMismatch,
                 unpaired = contact.unpaired,
                 rotationNotice = contact.rotationNotice,
                 rotationAlerted = contact.rotationAlerted,
@@ -4592,6 +4607,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     requestQueued = devices.any { it.requestQueued },
                     rejected = devices.all { it.rejected },
                     removedByPeer = devices.all { it.removedByPeer },
+                    keyMismatch = devices.all { it.keyMismatch },
                     unpaired = devices.all { it.unpaired },
                     awaitingMyRotation = devices.any { it.awaitingMyRotation },
                     nearby = devices.any { it.nearby },

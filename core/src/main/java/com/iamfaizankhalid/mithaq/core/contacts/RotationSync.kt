@@ -44,7 +44,8 @@ object RotationSync {
             contact.approved &&
             !contact.blocked &&
             !contact.unpaired &&
-            !contact.removedByPeer
+            !contact.removedByPeer &&
+            !contact.keyMismatch
 
     /** Whether a pending contact's next scheduled attempt is due. */
     fun isDue(contact: Contact, nowEpochMs: Long): Boolean =

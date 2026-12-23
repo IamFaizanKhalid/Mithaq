@@ -24,6 +24,8 @@ object Noise {
     const val PROLOGUE_MAGIC = "MTHQ"
     const val VERSION: Byte = 1
     private const val MAX_HANDSHAKE_MESSAGE = 4096
+    private const val REJECTION_MAGIC = "MTHR"
+    private const val REJECTION_VERSION: Byte = 1
 
     fun prologue(initiatorContactId: String, responderContactId: String): ByteArray {
         val initiator = Base32.decode(initiatorContactId)
@@ -67,6 +69,9 @@ object Noise {
             writeHandshakeMessage(output, message, messageLength)
 
             val response = readHandshakeMessage(input, MAX_HANDSHAKE_MESSAGE)
+            // The responder could not decrypt msg1 (our saved key for it is
+            // stale), so it sent a plaintext rejection hint instead of msg2.
+            decodeRejection(response)?.let { throw HandshakeRejected(it) }
             val remotePayloadBuffer = ByteArray(MAX_HANDSHAKE_MESSAGE)
             val remoteLength = state.readMessage(
                 response,
@@ -75,6 +80,10 @@ object Noise {
                 remotePayloadBuffer,
                 0,
             )
+            val remotePayload = remotePayloadBuffer.copyOf(remoteLength)
+            // A rejection inside msg2 is authenticated by the pinned static
+            // key, so the dialer can trust the responder really sent it.
+            decodeRejection(remotePayload)?.let { throw HandshakeRejected(it) }
 
             val remote = ByteArray(32)
             state.remotePublicKey.getPublicKey(remote, 0)
@@ -86,7 +95,7 @@ object Noise {
                 handshakeHash = handshakeHash,
                 remoteStatic = remote,
                 channel = NoiseChannel(pair.sender, pair.receiver),
-                remotePayload = remotePayloadBuffer.copyOf(remoteLength),
+                remotePayload = remotePayload,
             )
         } finally {
             state.destroy()
@@ -97,11 +106,13 @@ object Noise {
      * Reads msg1, derives the initiator static key from it, then writes msg2.
      * [acceptRemote] receives the revealed static key and the msg1 payload;
      * it must verify that the key belongs to the claimed contact before the
-     * caller trusts or routes the connection.
+     * caller trusts or routes the connection. It returns null to accept or a
+     * [HandshakeRejection] to refuse; the reason is written inside msg2,
+     * authenticated by this responder's static key, before the handshake ends.
      *
      * [admitsFirstMessage] is invoked with the raw msg1 before any DH work. It
-     * returns null to proceed or a short rejection reason (replay, cache full,
-     * rate limited) to abort the handshake.
+     * returns null to proceed or a [HandshakeRejection] (replay, cache full,
+     * rate limited) to abort the handshake with a plaintext rejection frame.
      *
      * [alternativeLocals] are older identity key pairs whose ContactIDs a
      * peer may still have saved after a restore. The prologue and static key
@@ -114,16 +125,17 @@ object Noise {
         responderContactId: String,
         input: InputStream,
         output: OutputStream,
-        acceptRemote: (ByteArray, ByteArray) -> Boolean,
-        admitsFirstMessage: ((ByteArray) -> String?)? = null,
+        acceptRemote: (ByteArray, ByteArray) -> HandshakeRejection?,
+        admitsFirstMessage: ((ByteArray) -> HandshakeRejection?)? = null,
         payload: () -> ByteArray = { ByteArray(0) },
         alternativeLocals: List<Identity> = emptyList(),
     ): Result {
         var state: HandshakeState? = null
         try {
             val message = readHandshakeMessage(input, MAX_HANDSHAKE_MESSAGE)
-            admitsFirstMessage?.invoke(message)?.let { reason ->
-                throw HandshakeRejected(reason)
+            admitsFirstMessage?.invoke(message)?.let { rejection ->
+                writeRejection(output, rejection)
+                throw HandshakeRejected(rejection)
             }
             var firstPayload: ByteArray? = null
             var lastFailure: Exception? = null
@@ -157,11 +169,27 @@ object Noise {
                     state = null
                 }
             }
-            val active = state ?: throw (lastFailure ?: IllegalStateException("handshake failed"))
+            val active = state
+            if (active == null) {
+                // None of our current or previous keys could decrypt msg1.
+                // The dialer's saved key for us is stale; the hint lets it
+                // stop redialling and re-pair.
+                writeRejection(output, HandshakeRejection.KEY_MISMATCH)
+                throw HandshakeRejected(HandshakeRejection.KEY_MISMATCH)
+            }
 
             val remote = ByteArray(32)
             active.remotePublicKey.getPublicKey(remote, 0)
-            check(acceptRemote(remote, firstPayload!!)) { "unknown or unauthenticated initiator" }
+            val rejection = acceptRemote(remote, firstPayload!!)
+            if (rejection != null) {
+                // Send the reason inside msg2 so the dialer knows it came from
+                // the pinned key it actually dialed, then abort.
+                val encoded = encodeRejection(rejection)
+                val response = ByteArray(MAX_HANDSHAKE_MESSAGE)
+                val responseLength = active.writeMessage(response, 0, encoded, 0, encoded.size)
+                writeHandshakeMessage(output, response, responseLength)
+                throw HandshakeRejected(rejection)
+            }
 
             val outgoingPayload = payload()
             require(outgoingPayload.size <= MAX_HANDSHAKE_MESSAGE - 256) {
@@ -188,6 +216,30 @@ object Noise {
         } finally {
             state?.destroy()
         }
+    }
+
+    fun encodeRejection(rejection: HandshakeRejection): ByteArray =
+        REJECTION_MAGIC.toByteArray(Charsets.US_ASCII) +
+            byteArrayOf(REJECTION_VERSION, rejection.code.toByte())
+
+    fun decodeRejection(bytes: ByteArray): HandshakeRejection? {
+        if (bytes.size != 6) return null
+        if (!bytes.copyOfRange(0, 4).contentEquals(REJECTION_MAGIC.toByteArray(Charsets.US_ASCII))) {
+            return null
+        }
+        if (bytes[4] != REJECTION_VERSION) return null
+        return HandshakeRejection.fromCode(bytes[5].toInt() and 0xff)
+    }
+
+    /** Writes a plaintext length-prefixed rejection frame and flushes it. */
+    fun writeRejection(output: OutputStream, rejection: HandshakeRejection) {
+        val encoded = encodeRejection(rejection)
+        writeHandshakeMessage(output, encoded, encoded.size)
+    }
+
+    /** Reads and discards one framed handshake message (used before rejecting). */
+    fun drainFirstMessage(input: InputStream) {
+        readHandshakeMessage(input, MAX_HANDSHAKE_MESSAGE)
     }
 
     private fun writeHandshakeMessage(output: OutputStream, message: ByteArray, length: Int) {
@@ -223,8 +275,11 @@ object Noise {
     }
 }
 
-/** Thrown when admission control rejects an inbound handshake before DH work. */
-class HandshakeRejected(val reason: String) : Exception(reason)
+/** Thrown when a peer refuses a handshake and names the reason. */
+class HandshakeRejected(
+    val rejection: HandshakeRejection,
+    val reason: String = rejection.label,
+) : Exception(reason)
 
 /** Authenticated, ordered, encrypted record channel after a Noise handshake. */
 class NoiseChannel(
