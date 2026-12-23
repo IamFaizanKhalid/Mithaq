@@ -11,6 +11,7 @@ import computer.iroh.Connection
 import computer.iroh.EndpointAddr
 import computer.iroh.EndpointId
 import computer.iroh.EndpointOptions
+import computer.iroh.HomeRelayCallback
 import computer.iroh.Incoming
 import computer.iroh.PathChangeCallback
 import computer.iroh.PathSnapshot
@@ -77,6 +78,13 @@ class IrohTransport(
     @Volatile private var relayUrls: List<String> = emptyList()
     @Volatile private var relayFallbackActive = false
     private var relayFallbackJob: Job? = null
+    /** True once a fallback relay is present in the current endpoint's relay map. */
+    @Volatile private var fallbackRelayReady = false
+    /** Relays the current endpoint reports as actually connected. */
+    @Volatile private var connectedRelayUrls: List<String> = emptyList()
+    /** Completes once a selected relay is attached to the current endpoint. */
+    @Volatile private var relayReadySignal = CompletableDeferred<Unit>()
+    private var homeRelayWatch: WatchHandle? = null
     @Volatile private var discoveryEnabled = false
     @Volatile private var incomingCallback: ((IrohChannel) -> Unit)? = null
     @Volatile private var externalAddrs: Set<String> = emptySet()
@@ -130,18 +138,25 @@ class IrohTransport(
                 val oldStop: CompletableDeferred<Unit>?
                 val oldAccept: Job?
                 val oldFallback: Job?
+                val oldWatch: WatchHandle?
                 synchronized(stateLock) {
                     old = endpoint
                     oldStop = endpointStop
                     oldAccept = acceptJob
                     oldFallback = relayFallbackJob
+                    oldWatch = homeRelayWatch
                     endpoint = null
                     endpointStop = null
                     endpointRevision = -1L
                     acceptJob = null
                     relayFallbackJob = null
                     relayFallbackActive = false
+                    fallbackRelayReady = false
+                    homeRelayWatch = null
+                    connectedRelayUrls = emptyList()
+                    relayReadySignal = CompletableDeferred()
                 }
+                disposeHomeRelayWatch(oldWatch)
                 oldFallback?.cancel()
                 oldAccept?.cancel()
                 oldStop?.complete(Unit)
@@ -239,8 +254,12 @@ class IrohTransport(
                     endpointStop = stop
                     endpointRevision = revision
                     relayFallbackActive = fallbackNow && RelayPolicy.preferred(selectedRelays) != null
+                    fallbackRelayReady = relayFallbackActive
                     relayFallbackJob?.cancel()
                     relayFallbackJob = null
+                    connectedRelayUrls = emptyList()
+                    relayReadySignal = CompletableDeferred()
+                    homeRelayWatch = null
                     val callback = incomingCallback
                     acceptJob?.cancel()
                     acceptJob = if (callback != null) {
@@ -256,6 +275,41 @@ class IrohTransport(
                 pending.complete(false)
                 return false
             }
+            val relayReady = synchronized(stateLock) { relayReadySignal }
+            val watch = runCatching {
+                bound.watchHomeRelay(object : HomeRelayCallback {
+                    override suspend fun onChange(relayUrls: List<String>) {
+                        val attached = relayUrls
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                        var usable = emptyList<String>()
+                        var changed = false
+                        synchronized(stateLock) {
+                            if (endpoint !== bound) return@synchronized
+                            val selected = if (relayEnabled) this@IrohTransport.relayUrls else emptyList()
+                            usable = RelayPolicy.filterSelected(attached, selected)
+                            changed = connectedRelayUrls != attached
+                            connectedRelayUrls = attached
+                            if (usable.isNotEmpty()) relayReady.complete(Unit)
+                        }
+                        if (changed && usable.isNotEmpty()) {
+                            log("iroh: connected relays ${usable.joinToString()}")
+                        }
+                    }
+                })
+            }.onFailure {
+                log("iroh: home relay watch failed: ${it.message}")
+            }.getOrNull()
+            val keepWatch = synchronized(stateLock) {
+                if (endpoint === bound) {
+                    homeRelayWatch = watch
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!keepWatch) disposeHomeRelayWatch(watch)
             pending.complete(true)
             log("iroh: endpoint ${bound.id()}" + if (reason == "start") "" else " ($reason)")
             log("iroh: bound sockets ${bound.boundSockets()}")
@@ -333,7 +387,20 @@ class IrohTransport(
                 if (stop.isCompleted || endpoint !== bound) return@launch
                 log("iroh: adding fallback relay $url")
                 runCatching { bound.insertRelay(RelayConfig(url = url, quicPort = RELAY_QUIC_PORT)) }
-                    .onSuccess { log("iroh: added fallback relay $url") }
+                    .onSuccess {
+                        log("iroh: added fallback relay $url")
+                        // A live-inserted fallback can carry relayed traffic
+                        // even though online() and the home-relay watcher keep
+                        // reporting nothing on some networks. Treat the
+                        // endpoint as publish-ready once the fallback relay is
+                        // in its live relay map.
+                        synchronized(stateLock) {
+                            if (endpoint === bound) {
+                                fallbackRelayReady = true
+                                relayReadySignal.complete(Unit)
+                            }
+                        }
+                    }
                     .onFailure { log("iroh: fallback relay add failed for $url: ${it.message}") }
             }
         }
@@ -345,6 +412,11 @@ class IrohTransport(
                 job.cancel()
             }
         }
+    }
+
+    private fun disposeHomeRelayWatch(watch: WatchHandle?) {
+        if (watch == null) return
+        runCatching { watch.close() }
     }
 
     private suspend fun closeEndpoint(bound: computer.iroh.Endpoint) {
@@ -385,7 +457,7 @@ class IrohTransport(
 
     /**
      * Waits until the endpoint matches the latest bind-time configuration and,
-     * when relays are enabled, has attached to a home relay. A freshly bound
+     * when relays are enabled, has attached to a usable relay. A freshly bound
      * endpoint can report no relay for the first few seconds; publishing its
      * signed record in that window makes peers discard relay reachability.
      * This is a bounded local state check inside the publish job, not a
@@ -396,6 +468,7 @@ class IrohTransport(
         while (true) {
             val bound: computer.iroh.Endpoint?
             val stop: CompletableDeferred<Unit>?
+            val relayReady: CompletableDeferred<Unit>?
             val current: Boolean
             val relaysExpected: Boolean
             synchronized(stateLock) {
@@ -403,17 +476,21 @@ class IrohTransport(
                 stop = endpointStop
                 current = bound != null && stop != null && endpointRevision == configRevision
                 relaysExpected = relayEnabled
+                relayReady = if (current) relayReadySignal else null
             }
-            if (current && bound != null && stop != null) {
+            if (current && bound != null && stop != null && relayReady != null) {
                 if (!relaysExpected) return true
+                if (relayReady.isCompleted) return true
                 val remaining = deadline - System.currentTimeMillis()
                 if (remaining <= 0) return false
                 // addr().relayUrl() can name a configured relay before the
-                // connection to it succeeds. online() resolves only once a
-                // usable home relay is actually attached.
-                val online = withTimeoutOrNull(remaining) {
+                // connection to it succeeds. online() resolves once a usable
+                // home relay is attached, but a live-inserted fallback relay
+                // can carry traffic without making online() resolve. The
+                // endpoint's connected-relay watcher covers that case.
+                val ready = withTimeoutOrNull(remaining) {
                     coroutineScope {
-                        val readyJob = async {
+                        val onlineJob = async {
                             try {
                                 bound.online()
                                 true
@@ -423,22 +500,28 @@ class IrohTransport(
                                 false
                             }
                         }
+                        val relayJob = async {
+                            relayReady.await()
+                            true
+                        }
                         val retiredJob = async {
                             stop.await()
                             false
                         }
                         try {
                             select<Boolean> {
-                                readyJob.onAwait { it }
+                                onlineJob.onAwait { it }
+                                relayJob.onAwait { it }
                                 retiredJob.onAwait { false }
                             }
                         } finally {
-                            readyJob.cancel()
+                            onlineJob.cancel()
+                            relayJob.cancel()
                             retiredJob.cancel()
                         }
                     }
                 } ?: false
-                if (online && endpoint === bound && endpointRevision == configRevision) return true
+                if (ready && endpoint === bound && endpointRevision == configRevision) return true
             }
             val remaining = deadline - System.currentTimeMillis()
             if (remaining <= 0) return false
@@ -465,11 +548,22 @@ class IrohTransport(
                 externalAddrs.mapTo(HashSet()) { addressHost(it) },
             )
             val selected = selectedRelayUrls()
-            val relay = addr.relayUrl()?.takeIf { RelayPolicy.isSelected(it, selected) }
-            // Never advertise a relay this device does not have selected.
-            val candidates = RelayPolicy.filterSelected(
-                listOfNotNull(relay) + selected,
-                selected,
+            val connected: List<String>
+            val fallbackReady: Boolean
+            synchronized(stateLock) {
+                connected = connectedRelayUrls
+                fallbackReady = fallbackRelayReady
+            }
+            // Prefer a relay the endpoint is actually attached to (or the
+            // fallback it inserted once the preferred relay failed) over the
+            // bind-time preferred relay.
+            val usable = connected.ifEmpty {
+                if (fallbackReady) RelayPolicy.fallbacks(selected) else emptyList()
+            }
+            val candidates = RelayPolicy.ticketRelays(
+                configured = addr.relayUrl(),
+                selected = selected,
+                connected = usable,
             )
             val ticket = JSONObject()
                 .put("id", addr.id().toString())
@@ -639,6 +733,14 @@ class IrohTransport(
                     return@forEach
                 }
                 runCatching { bound.insertRelay(RelayConfig(url = url, quicPort = RELAY_QUIC_PORT)) }
+                    .onSuccess {
+                        synchronized(stateLock) {
+                            if (endpoint === bound) {
+                                fallbackRelayReady = true
+                                relayReadySignal.complete(Unit)
+                            }
+                        }
+                    }
                     .onFailure { log("iroh: relay add failed for $url: ${it.message}") }
             }
             toRemove.forEach { url ->
@@ -787,19 +889,26 @@ class IrohTransport(
         val oldStop: CompletableDeferred<Unit>?
         val oldAccept: Job?
         val oldFallback: Job?
+        val oldWatch: WatchHandle?
         synchronized(stateLock) {
             running = false
             old = endpoint
             oldStop = endpointStop
             oldAccept = acceptJob
             oldFallback = relayFallbackJob
+            oldWatch = homeRelayWatch
             endpoint = null
             endpointStop = null
             endpointRevision = -1L
             acceptJob = null
             relayFallbackJob = null
             relayFallbackActive = false
+            fallbackRelayReady = false
+            homeRelayWatch = null
+            connectedRelayUrls = emptyList()
+            relayReadySignal = CompletableDeferred()
         }
+        disposeHomeRelayWatch(oldWatch)
         oldFallback?.cancel()
         oldAccept?.cancel()
         oldStop?.complete(Unit)

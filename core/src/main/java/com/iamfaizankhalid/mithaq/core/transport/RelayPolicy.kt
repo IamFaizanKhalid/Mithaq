@@ -96,6 +96,24 @@ internal object RelayPolicy {
     }
 
     /**
+     * Relays to put in a local ticket, primary first. A relay the endpoint is
+     * actually connected to wins over the configured relay reported by
+     * `addr().relayUrl()` when the preferred relay is unreachable and a
+     * fallback is carrying traffic.
+     */
+    fun ticketRelays(
+        configured: String?,
+        selected: List<String>,
+        connected: List<String> = emptyList(),
+    ): List<String> =
+        filterSelected(
+            filterSelected(connected, selected) +
+                listOfNotNull(configured?.trim()?.takeIf { it.isNotEmpty() }) +
+                selected,
+            selected,
+        )
+
+    /**
      * Fallback relays to add after the preferred relay's grace period.
      * `online` is the endpoint's actual home-relay state, not a configured
      * URL: iroh can report the preferred relay in its address before it has

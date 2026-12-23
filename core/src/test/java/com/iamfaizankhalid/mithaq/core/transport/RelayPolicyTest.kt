@@ -38,6 +38,35 @@ class RelayPolicyTest {
     }
 
     @Test
+    fun ticketRelaysPreferConnectedFallbackOverUnreachableConfiguredRelay() {
+        val selected = listOf(aps1, euc1)
+        assertEquals(
+            listOf(euc1, aps1),
+            RelayPolicy.ticketRelays(
+                configured = aps1,
+                selected = selected,
+                connected = listOf(euc1),
+            ),
+        )
+        assertEquals(
+            listOf(aps1, euc1),
+            RelayPolicy.ticketRelays(
+                configured = aps1,
+                selected = selected,
+                connected = emptyList(),
+            ),
+        )
+        assertEquals(
+            listOf(aps1, euc1),
+            RelayPolicy.ticketRelays(
+                configured = aps1,
+                selected = selected,
+                connected = listOf(usw1),
+            ),
+        )
+    }
+
+    @Test
     fun aps1AbsentMeansNoPreferredRelay() {
         assertNull(RelayPolicy.preferred(listOf(euc1, use1, custom)))
         assertNull(RelayPolicy.preferred(emptyList()))
