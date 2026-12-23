@@ -197,14 +197,17 @@ internal fun BackupIdentityScreen(
 ) {
     val context = LocalContext.current
     var password by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var pendingBackup by remember { mutableStateOf<String?>(null) }
+    var savingBackup by remember { mutableStateOf(false) }
 
     val saveFile = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
         val payload = pendingBackup
         pendingBackup = null
+        savingBackup = false
         if (uri == null || payload == null) return@rememberLauncherForActivityResult
         val saved = runCatching {
             context.contentResolver.openOutputStream(uri)?.use {
@@ -220,14 +223,21 @@ internal fun BackupIdentityScreen(
     }
 
     fun saveBackup() {
+        if (savingBackup) return
         if (password.isBlank()) {
             error = "Enter a password."
             return
         }
+        if (confirmPassword != password) {
+            error = "Passwords do not match."
+            return
+        }
         error = null
+        savingBackup = true
         val code = runCatching {
             engine.exportBackup(password)
         }.getOrElse {
+            savingBackup = false
             error = it.message ?: "Could not create the backup."
             return
         }
@@ -338,6 +348,19 @@ internal fun BackupIdentityScreen(
                             visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = confirmPassword,
+                            onValueChange = {
+                                confirmPassword = it
+                                error = null
+                            },
+                            singleLine = true,
+                            label = { Text("Confirm password") },
+                            isError = error != null,
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                         error?.let {
                             Spacer(Modifier.height(6.dp))
                             Text(
@@ -349,6 +372,7 @@ internal fun BackupIdentityScreen(
                         Spacer(Modifier.height(14.dp))
                         Button(
                             onClick = { saveBackup() },
+                            enabled = !savingBackup,
                             modifier = Modifier.fillMaxWidth(),
                         ) { Text("Save backup") }
                     }
