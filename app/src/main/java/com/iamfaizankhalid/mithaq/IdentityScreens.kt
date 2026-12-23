@@ -430,6 +430,8 @@ internal fun RestoreIdentityScreen(
     var restoreError by remember { mutableStateOf<String?>(null) }
     var pickedUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var markNotice by remember { mutableStateOf<String?>(null) }
+    var busyMessage by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
     val inspected = bundle
 
     fun writeBackupFile(uri: android.net.Uri, text: String): Boolean {
@@ -450,74 +452,96 @@ internal fun RestoreIdentityScreen(
     }
 
     fun inspect(pass: String) {
+        if (busyMessage != null) return
         val text = code
-        IdentityBackup.decode(text, pass)
-            .onSuccess {
-                if (it.hasIdentity || it.hasContacts || it.hasSettings || it.hasAppSettings) {
-                    password = pass
-                    bundle = it
-                    error = null
-                    showPassword = false
-                    showAttention = true
-                } else {
+        busyMessage = "Checking backup…"
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { IdentityBackup.decode(text, pass) }
+            busyMessage = null
+            result
+                .onSuccess {
+                    if (it.hasIdentity || it.hasContacts || it.hasSettings || it.hasAppSettings) {
+                        password = pass
+                        bundle = it
+                        error = null
+                        showPassword = false
+                        showAttention = true
+                    } else {
+                        bundle = null
+                        error = "This backup has nothing to restore."
+                    }
+                }
+                .onFailure {
                     bundle = null
-                    error = "This backup has nothing to restore."
+                    error = when {
+                        it is IdentityBackup.AlreadyRestoredException ->
+                            "This backup has already been restored and can't be used again. " +
+                                "Pick another backup file."
+                        it is IdentityBackup.WrongPasswordException ->
+                            "Wrong password. Check it and try again."
+                        IdentityBackup.isEncrypted(text) ->
+                            "Could not decrypt this backup. Check the password and try again."
+                        else -> it.message ?: "This backup is damaged or incomplete."
+                    }
                 }
-            }
-            .onFailure {
-                bundle = null
-                error = when {
-                    it is IdentityBackup.AlreadyRestoredException ->
-                        "This backup has already been restored and can't be used again. " +
-                            "Pick another backup file."
-                    it is IdentityBackup.WrongPasswordException ->
-                        "Wrong password. Check it and try again."
-                    IdentityBackup.isEncrypted(text) ->
-                        "Could not decrypt this backup. Check the password and try again."
-                    else -> it.message ?: "This backup is damaged or incomplete."
-                }
-            }
+        }
     }
 
     fun restore() {
+        if (busyMessage != null) return
         val b = bundle ?: return
+        val text = code
+        val pass = password
+        val uri = pickedUri
         val selection = IdentityBackup.Selection(
             identity = b.hasIdentity,
             contacts = b.hasContacts,
             settings = b.hasSettings,
             appSettings = b.hasAppSettings,
         )
-        engine.restoreBackup(code, password, selection)
-            .onSuccess {
-                // Mark the picked file as already used so it can never be
-                // restored a second time. The marker lives inside the
-                // encrypted payload sealed with the same password.
-                val uri = pickedUri
-                val marked = if (uri != null) {
-                    runCatching {
-                        writeBackupFile(uri, IdentityBackup.markRestored(code, password))
-                    }.getOrDefault(false)
-                } else {
-                    false
-                }
-                markNotice = if (marked) {
-                    null
-                } else {
-                    "The backup file could not be marked as used. Delete or move it so " +
-                        "it can't be restored again."
-                }
-                summary = it
-                onNotify("Restore complete")
+        busyMessage = "Restoring backup…"
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                engine.restoreBackup(text, pass, selection)
             }
-            .onFailure {
-                restoreError = when {
-                    it is IdentityBackup.AlreadyRestoredException ->
-                        "This backup has already been restored and can't be used again."
-                    it is IdentityBackup.WrongPasswordException ->
-                        "Wrong password. Check it and try again."
-                    else -> it.message ?: "This backup is damaged or incomplete."
+            result
+                .onSuccess {
+                    // Mark the picked file as already used so it can never be
+                    // restored a second time. The marker lives inside the
+                    // encrypted payload sealed with the same password.
+                    val marked = if (uri != null) {
+                        busyMessage = "Finishing restore…"
+                        withContext(Dispatchers.IO) {
+                            runCatching {
+                                writeBackupFile(
+                                    uri,
+                                    IdentityBackup.markRestored(text, pass),
+                                )
+                            }.getOrDefault(false)
+                        }
+                    } else {
+                        false
+                    }
+                    markNotice = if (marked) {
+                        null
+                    } else {
+                        "The backup file could not be marked as used. Delete or move it so " +
+                            "it can't be restored again."
+                    }
+                    summary = it
+                    onNotify("Restore complete")
                 }
-            }
+                .onFailure {
+                    restoreError = when {
+                        it is IdentityBackup.AlreadyRestoredException ->
+                            "This backup has already been restored and can't be used again."
+                        it is IdentityBackup.WrongPasswordException ->
+                            "Wrong password. Check it and try again."
+                        else -> it.message ?: "This backup is damaged or incomplete."
+                    }
+                }
+            busyMessage = null
+        }
     }
 
     fun readName(uri: android.net.Uri): String {
@@ -541,27 +565,36 @@ internal fun RestoreIdentityScreen(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val text = runCatching {
-            context.contentResolver.openInputStream(uri)?.use {
-                it.readBytes().toString(Charsets.UTF_8)
+        if (busyMessage != null) return@rememberLauncherForActivityResult
+        val name = readName(uri)
+        pickedUri = uri
+        fileName = name
+        code = ""
+        password = ""
+        bundle = null
+        error = null
+        markNotice = null
+        busyMessage = "Reading backup…"
+        scope.launch {
+            val text = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.use {
+                        it.readBytes().toString(Charsets.UTF_8)
+                    }
+                }.getOrNull()?.trim()
             }
-        }.getOrNull()?.trim()
-        if (text.isNullOrBlank()) {
-            error = "Could not read that file."
-        } else if (!IdentityBackup.looksLikeBackup(text)) {
-            error = "That file isn't a Mithaq backup."
-        } else {
-            code = text
-            fileName = readName(uri)
-            pickedUri = uri
-            password = ""
-            bundle = null
-            error = null
-            markNotice = null
-            if (IdentityBackup.isEncrypted(text)) {
-                showPassword = true
+            busyMessage = null
+            if (text.isNullOrBlank()) {
+                error = "Could not read that file."
+            } else if (!IdentityBackup.looksLikeBackup(text)) {
+                error = "That file isn't a Mithaq backup."
             } else {
-                inspect("")
+                code = text
+                if (IdentityBackup.isEncrypted(text)) {
+                    showPassword = true
+                } else {
+                    inspect("")
+                }
             }
         }
     }
@@ -570,7 +603,7 @@ internal fun RestoreIdentityScreen(
         pickFile.launch(arrayOf("text/plain", "application/octet-stream", "*/*"))
     }
 
-    ScreenDialog(onDismiss = onDismiss) {
+    ScreenDialog(onDismiss = { if (busyMessage == null) onDismiss() }) {
         ScreenHeader("Restore", onDismiss)
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -914,6 +947,46 @@ internal fun RestoreIdentityScreen(
                 }) { Text(if (done.identityRestored) "Restart Mithaq" else "Done") }
             },
         )
+    }
+
+    busyMessage?.let { RestoreProgressDialog(it) }
+}
+
+@Composable
+private fun RestoreProgressDialog(message: String) {
+    Dialog(
+        onDismissRequest = {},
+        properties = androidx.compose.ui.window.DialogProperties(
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false,
+        ),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(36.dp))
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    message,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Please keep Mithaq open.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
     }
 }
 

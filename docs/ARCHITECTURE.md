@@ -48,21 +48,30 @@ no root/device split.
   pair (signing key). `ContactID = base32(SHA-256(x25519PublicKey)[0..16])`,
   26 upper-case characters; the signing key is carried alongside it.
 - `identity.json` is format version 1: the current X25519 private/public and
-  Ed25519 private/public pairs plus `previousKeys`, a list of complete old key
-  pairs (X25519 and Ed25519 private/public), oldest first. Legacy identity
-  files that only have `previousPrivateKeys` (Noise private keys from older
-  versions) still load; their old signing pair is not recoverable and the
-  current signing pair is used as a fallback until the next restore.
-- Backup stores the current identity pair, every `previousKeys` pair, and
-  each contact's public key plus, for contacts not synced yet, the
-  `knownLocalKeyId` of the local identity key pair last used to connect with
-  that contact. Connections, endpoints, tickets and history are not backed up.
+  Ed25519 private/public pairs plus `previousKeys`, complete old key pairs
+  (X25519 and Ed25519 private/public), oldest first. An old pair is kept only
+  while at least one unsynced contact still knows it as the local key to
+  connect with; as soon as the last such contact syncs (or is removed), the
+  old pair is deleted from memory and `identity.json` is rewritten without it.
+  Legacy identity files that only have `previousPrivateKeys` (Noise private
+  keys from older versions) still load; their old signing pair is not
+  recoverable and the current signing pair is used as a fallback until the
+  next restore.
+- Backup stores the current identity pair, only the `previousKeys` pairs still
+  needed by contacts not synced yet, and each contact's public key plus, for
+  contacts not synced yet, the `knownLocalKeyId` of the local identity key
+  pair last used to connect with that contact. Connections, endpoints,
+  tickets and history are not backed up. Exporting prunes any old pair no
+  contact still needs before sealing the file.
 - Restoring an identity never makes the backed-up key active again.
-  `Identity.successorOf(...)` generates a fresh X25519+Ed25519 pair and keeps
-  the backed-up identity and the live identity it replaces in `previousKeys`.
-  Each restored or existing contact records which local key pair it already
-  knows. A fresh backup can be restored to recover contacts and keys once;
-  the backup file itself is marked restored (see below).
+  `Identity.successorOf(...)` generates a fresh X25519+Ed25519 pair and
+  provisionally carries the backed-up identity and the live identity it
+  replaces into `previousKeys`. Each restored or existing contact records
+  which local key pair it already knows, and old pairs no contact needs are
+  then pruned immediately. Each remaining old pair is deleted once the last
+  contact that knew it has synced. A fresh backup can be restored to recover
+  contacts and keys once; the backup file itself is marked restored (see
+  below).
 - Contacts are informed, not asked to confirm. The next handshake with a
   contact marked `awaitingMyRotation` uses the exact old local key pair that
   contact knows in the routing prefix, Noise prologue and Noise static key.
@@ -124,11 +133,12 @@ no root/device split.
 
 - Backup bundles keep the v1 prefixes: `mithaq-key:v1:` (plain) and
   `mithaq-key:v1e:` (AES-GCM encrypted). A bundle is a manifest of four
-  optional sections: Identity (current X25519 + Ed25519 keys, all previous
-  full key pairs, display name), Contacts (public keys, signing keys and
-  labels, `knownLocalKeyId`/`awaitingMyRotation` for unsynced contacts, never
-  runtime endpoints/tickets), Settings (Mithaq preferences, relays, servers,
-  STUN choices) and Dependent app settings (opaque namespaced blobs).
+  optional sections: Identity (current X25519 + Ed25519 keys, old full key
+  pairs still needed by unsynced contacts, display name), Contacts (public
+  keys, signing keys and labels, `knownLocalKeyId`/`awaitingMyRotation` for
+  unsynced contacts, never runtime endpoints/tickets), Settings (Mithaq
+  preferences, relays, servers, STUN choices) and Dependent app settings
+  (opaque namespaced blobs).
 - A password is mandatory when Identity is included and optional for
   contacts/settings-only bundles. Identity entries require all four keys
   (`sk`, `pk`, `ssk`, `spk`) and each previous pair requires all four keys;
@@ -148,7 +158,10 @@ no root/device split.
   an "already restored" error before any data is applied. If the file cannot
   be written back, the completion dialog tells the user to delete or move it.
   The marker is implemented by `IdentityBackup.markRestored` and enforced by
-  `IdentityBackup.decode` (`AlreadyRestoredException`).
+  `IdentityBackup.decode` (`AlreadyRestoredException`). Reading, decrypting,
+  restoring and the marker write-back run off the UI thread while a
+  non-dismissible progress dialog shows the current step ("Reading backup…",
+  "Checking backup…", "Restoring backup…", "Finishing restore…").
 - `exportAppSettings`/`importAppSettings` remain reserved no-op hooks; the v1
   backup/restore UI does not expose dependent-app settings until real blobs
   exist.
@@ -570,8 +583,9 @@ threads and must not block.
 ## v1 status
 
 Mithaq v1 is scoped in [`V1.md`](V1.md). The working stack is: identity with
-Ed25519 signing, selective backup/restore of full key-pair history with
-unpaired contacts and unsynced-contact key tracking, invite codes, contact
+Ed25519 signing, selective backup/restore with old keys kept only for unsynced
+contacts, unpaired contacts and unsynced-contact key tracking, invite codes,
+contact
 exchange, on-demand LAN discovery over broadcast, IPv6 multicast and mDNS,
 authenticated Noise sessions with post-restore key announcement payloads,
 reachability, app registration, availability broadcast, virtual streams,

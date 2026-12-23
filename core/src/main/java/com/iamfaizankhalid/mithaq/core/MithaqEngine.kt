@@ -91,9 +91,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     val profile = ProfileStore(appContext)
     val localDeviceKind: DeviceKind by lazy { DeviceKind.detect(appContext) }
     private val rotationSyncWake = Channel<Unit>(Channel.CONFLATED)
+    @Volatile
+    private var restoringBackup = false
+    private val identityPruneLock = Any()
     val contacts = ContactStore(appContext) {
         refresh()
         rotationSyncWake.trySend(Unit)
+        pruneRetiredLocalKeys()
     }
     private val persons = PersonStore(appContext) { refresh() }
     private val notifier = RequestNotifier(appContext)
@@ -476,6 +480,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             refresh()
             return
         }
+        pruneRetiredLocalKeys()
         contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         ensureRelaySelection()
         // A mapped UDP port turns a relayed iroh session into a direct one.
@@ -817,6 +822,25 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             log("reachability: internet unavailable")
             connections.onInternetLost()
         }
+    }
+
+    /**
+     * Deletes old local identity key pairs that no unsynced contact needs
+     * anymore. Runs after every contact change so the key is removed as soon
+     * as the last contact that knew it has synced or was removed.
+     */
+    private fun pruneRetiredLocalKeys() {
+        if (restoringBackup) return
+        synchronized(identityPruneLock) { pruneRetiredLocalKeysLocked(identity) }
+    }
+
+    private fun pruneRetiredLocalKeysLocked(target: Identity) {
+        val lastRetired = target.previousKeys.lastOrNull()?.contactId
+        val needed = contacts.neededLocalKeyIds(legacyAwaitingKeyId = lastRetired)
+        val removed = target.retainPreviousKeys(needed)
+        if (removed <= 0) return
+        Identity.persist(appContext, target)
+        log("identity: deleted $removed old key pair(s) no longer needed")
     }
 
     /**
@@ -1495,8 +1519,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return contacts.resolve(contactId) != null
     }
 
-    fun exportIdentity(password: String): String =
-        IdentityBackup.encode(identity, displayName(), password)
+    fun exportIdentity(password: String): String {
+        pruneRetiredLocalKeys()
+        return IdentityBackup.encode(identity, displayName(), password)
+    }
 
     /** Full backup: identity, contacts, settings and app settings together. */
     fun exportBackup(password: String): String = exportBackup(password, IdentityBackup.Selection())
@@ -1510,6 +1536,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (password.isBlank()) {
             throw IllegalArgumentException("A backup needs a password")
         }
+        pruneRetiredLocalKeys()
         val contactsJson = JSONArray().apply { contacts.all().forEach { put(it.toBackupJson()) } }
         return IdentityBackup.encode(
             IdentityBackup.Bundle(
@@ -1557,98 +1584,115 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             throw IllegalArgumentException("This backup has no app settings")
         }
 
-        val wasLocked = identityLocked
-        val liveIdentity = identity
-        val backupIdentity = bundle.identity
-        if (selection.contacts) {
-            connections.disconnectAll("restored from backup")
-            streams.values.toList().forEach { closeStreamHandle(it, "restored from backup") }
-            remoteApps.clear()
-            appLinkContacts.clear()
-            appConnectionTypes.clear()
-            contactBytesSent.clear()
-            contactBytesReceived.clear()
-            contacts.clearAll()
-            persons.clearAll()
-            clearAvatarFiles()
-        }
-        if (selection.settings) clearSettingsState()
+        restoringBackup = true
+        try {
+            val wasLocked = identityLocked
+            val liveIdentity = identity
+            val backupIdentity = bundle.identity
+            if (selection.contacts) {
+                connections.disconnectAll("restored from backup")
+                streams.values.toList().forEach { closeStreamHandle(it, "restored from backup") }
+                remoteApps.clear()
+                appLinkContacts.clear()
+                appConnectionTypes.clear()
+                contactBytesSent.clear()
+                contactBytesReceived.clear()
+                contacts.clearAll()
+                persons.clearAll()
+                clearAvatarFiles()
+            }
+            if (selection.settings) clearSettingsState()
 
-        var identityRestored = false
-        if (selection.identity) {
-            // Restoring never makes the backed-up key active again: a fresh
-            // key pair becomes current and every backed-up pair is kept so
-            // contacts can be reached once with the key they already know.
-            val successor = Identity.successorOf(
-                backupIdentity!!,
-                alsoRetired = listOf(liveIdentity),
+            var identityRestored = false
+            var restoredIdentity: Identity? = null
+            if (selection.identity) {
+                // Restoring never makes the backed-up key active again: a
+                // fresh key pair becomes current. Old key pairs are kept only
+                // for contacts that still know them and pruned below.
+                val successor = Identity.successorOf(
+                    backupIdentity!!,
+                    alsoRetired = listOf(liveIdentity),
+                )
+                Identity.persist(appContext, successor)
+                restoredIdentity = successor
+                // Restoring identity also clears a moved-identity lock from an
+                // older installation, since the user supplied a newer backup.
+                identityLocked = false
+                prefs.edit().remove(KEY_IDENTITY_LOCKED).apply()
+                identityRestored = true
+                // The running engine still holds the old identity in memory. Stop
+                // all transports and background reconnects now so it cannot
+                // connect with the old key or write runtime endpoint state before
+                // the user restarts Mithaq.
+                stop()
+                log(
+                    "identity: restored as new device key ${successor.contactId}; " +
+                        "restart required",
+                )
+            }
+            val legacyAwaitingKnownKeyId = backupIdentity?.previousKeys?.lastOrNull()?.contactId
+            val contactsRestored = if (selection.contacts) {
+                contacts.restoreFromBackup(
+                    bundle.contacts!!,
+                    unpaired = !identityRestored,
+                    awaitingMyRotation = identityRestored,
+                    defaultKnownLocalKeyId = backupIdentity?.contactId,
+                    legacyAwaitingKnownLocalKeyId = legacyAwaitingKnownKeyId,
+                )
+            } else {
+                0
+            }
+            if (selection.contacts) {
+                phonebookPrefs.edit()
+                    .putBoolean(KEY_PHONEBOOK_RESTORE_ONLY, true)
+                    .apply()
+            }
+            if (identityRestored) {
+                // Any contact that was already on this device also still knows an
+                // old key and must learn the new one on its next handshake, even
+                // when the contacts section was not selected.
+                contacts.markAllAwaitingMyRotation(
+                    defaultKnownLocalKeyId = liveIdentity.contactId,
+                    legacyAwaitingLocalKeyId =
+                        liveIdentity.previousKeys.lastOrNull()?.contactId,
+                )
+            }
+            var settingsRestored = false
+            if (selection.settings) {
+                importSettings(bundle.settings!!)
+                settingsRestored = true
+            }
+            // The old identity lock only survives a restore that kept settings and
+            // did not replace the identity.
+            if (!identityRestored && wasLocked && selection.settings) {
+                identityLocked = true
+                prefs.edit().putBoolean(KEY_IDENTITY_LOCKED, true).apply()
+            }
+            if (selection.identity || selection.settings) {
+                profile.displayName = bundle.displayName
+            }
+            val appSettingsRestored = if (selection.appSettings) {
+                importAppSettings(bundle.appSettings!!)
+            } else {
+                0
+            }
+            // Delete every old local key pair that no restored contact still
+            // needs. This both trims what was persisted above and removes
+            // leftovers when only contacts were replaced.
+            synchronized(identityPruneLock) {
+                pruneRetiredLocalKeysLocked(restoredIdentity ?: identity)
+            }
+            refresh()
+            RestoreSummary(
+                identityRestored = identityRestored,
+                contactsRestored = contactsRestored,
+                contactsUnpaired = selection.contacts && !identityRestored,
+                settingsRestored = settingsRestored,
+                appSettingsRestored = appSettingsRestored,
             )
-            Identity.persist(appContext, successor)
-            // Restoring identity also clears a moved-identity lock from an
-            // older installation, since the user supplied a newer backup.
-            identityLocked = false
-            prefs.edit().remove(KEY_IDENTITY_LOCKED).apply()
-            identityRestored = true
-            // The running engine still holds the old identity in memory. Stop
-            // all transports and background reconnects now so it cannot
-            // connect with the old key or write runtime endpoint state before
-            // the user restarts Mithaq.
-            stop()
-            log("identity: restored as new device key ${successor.contactId}; restart required")
+        } finally {
+            restoringBackup = false
         }
-        val legacyAwaitingKnownKeyId = backupIdentity?.previousKeys?.lastOrNull()?.contactId
-        val contactsRestored = if (selection.contacts) {
-            contacts.restoreFromBackup(
-                bundle.contacts!!,
-                unpaired = !identityRestored,
-                awaitingMyRotation = identityRestored,
-                defaultKnownLocalKeyId = backupIdentity?.contactId,
-                legacyAwaitingKnownLocalKeyId = legacyAwaitingKnownKeyId,
-            )
-        } else {
-            0
-        }
-        if (selection.contacts) {
-            phonebookPrefs.edit()
-                .putBoolean(KEY_PHONEBOOK_RESTORE_ONLY, true)
-                .apply()
-        }
-        if (identityRestored) {
-            // Any contact that was already on this device also still knows an
-            // old key and must learn the new one on its next handshake, even
-            // when the contacts section was not selected.
-            contacts.markAllAwaitingMyRotation(
-                defaultKnownLocalKeyId = liveIdentity.contactId,
-                legacyAwaitingLocalKeyId = liveIdentity.previousKeys.lastOrNull()?.contactId,
-            )
-        }
-        var settingsRestored = false
-        if (selection.settings) {
-            importSettings(bundle.settings!!)
-            settingsRestored = true
-        }
-        // The old identity lock only survives a restore that kept settings and
-        // did not replace the identity.
-        if (!identityRestored && wasLocked && selection.settings) {
-            identityLocked = true
-            prefs.edit().putBoolean(KEY_IDENTITY_LOCKED, true).apply()
-        }
-        if (selection.identity || selection.settings) {
-            profile.displayName = bundle.displayName
-        }
-        val appSettingsRestored = if (selection.appSettings) {
-            importAppSettings(bundle.appSettings!!)
-        } else {
-            0
-        }
-        refresh()
-        RestoreSummary(
-            identityRestored = identityRestored,
-            contactsRestored = contactsRestored,
-            contactsUnpaired = selection.contacts && !identityRestored,
-            settingsRestored = settingsRestored,
-            appSettingsRestored = appSettingsRestored,
-        )
     }
 
     private fun clearAvatarFiles() {

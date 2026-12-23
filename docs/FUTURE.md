@@ -232,9 +232,11 @@ Summary of the finalized decisions:
 
 - Identity = X25519 (Noise) + Ed25519 (signing); `ContactID` derives from the
   X25519 public key.
-- The identity keeps full old key pairs in `previousKeys`, oldest first.
-  Backups store the current pair and all previous pairs, and for contacts not
-  synced yet, which local key pair was last used to connect with them.
+- The identity keeps an old key pair only while at least one unsynced
+  contact still knows it as the local key to connect with; it is deleted once
+  the last such contact syncs or is removed. Backups store the current pair,
+  only the old pairs still needed by unsynced contacts, and which local key
+  pair each unsynced contact last connected with.
 - Restoring identity creates a fresh active X25519+Ed25519 pair. Contacts are
   marked `awaitingMyRotation` with the old local key pair they know; the next
   handshake uses that old pair and announces the new X25519 and Ed25519 public
@@ -260,7 +262,9 @@ Summary of the finalized decisions:
   a fallback.
 - After a successful restore the picked backup file is rewritten with an
   encrypted `restored` marker using the same password, so selecting it again
-  is blocked with an "already restored" error.
+  is blocked with an "already restored" error. Decrypting, restoring and the
+  marker write-back happen off the UI thread with a progress dialog showing
+  the current step.
 - The old device cannot be revoked remotely; once a contact has adopted the
   new key it rejects the old key, and after dismissing the notice it no longer
   stores it.

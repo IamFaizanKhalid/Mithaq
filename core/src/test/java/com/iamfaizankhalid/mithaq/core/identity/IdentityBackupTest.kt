@@ -96,6 +96,26 @@ class IdentityBackupTest {
     }
 
     @Test
+    fun backupOmitsPrunedOldKeyPairs() {
+        val original = Identity.generate()
+        val restored = Identity.successorOf(original)
+        assertEquals(1, restored.previousKeys.size)
+        // The old pair is kept only while a contact still needs it.
+        assertEquals(0, restored.retainPreviousKeys(setOf(original.contactId)))
+        assertEquals(1, restored.previousKeys.size)
+        assertEquals(1, restored.retainPreviousKeys(setOf(restored.contactId)))
+        assertTrue(restored.previousKeys.isEmpty())
+
+        val code = IdentityBackup.encode(
+            IdentityBackup.Bundle(identity = restored, displayName = "A"),
+            "secret",
+        )
+        val decoded = IdentityBackup.decode(code, "secret").getOrThrow().identity!!
+        assertEquals(restored.contactId, decoded.contactId)
+        assertTrue(decoded.previousKeys.isEmpty())
+    }
+
+    @Test
     fun alreadyRestoredBackupIsRejectedWithSamePasswordOnly() {
         val identity = Identity.generate()
         val original = IdentityBackup.encode(identity, "A", "right")

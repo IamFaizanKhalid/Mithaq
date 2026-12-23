@@ -1175,6 +1175,32 @@ class ContactStore private constructor(
     }
 
     /**
+     * Local identity key pairs still needed to connect with a contact.
+     * A key is needed while any contact not yet synced records it as the
+     * local key it knows. Legacy awaiting contacts without a recorded key
+     * fall back to [legacyAwaitingKeyId].
+     */
+    fun neededLocalKeyIds(legacyAwaitingKeyId: String? = null): Set<String> {
+        synchronized(lock) {
+            val needed = HashSet<String>()
+            var needsLegacyFallback = false
+            for (contact in contacts.values) {
+                if (contact.unpaired) continue
+                val known = contact.knownLocalKeyId
+                if (!known.isNullOrBlank()) {
+                    needed += known
+                } else if (contact.awaitingMyRotation) {
+                    needsLegacyFallback = true
+                }
+            }
+            if (needsLegacyFallback && !legacyAwaitingKeyId.isNullOrBlank()) {
+                needed += legacyAwaitingKeyId
+            }
+            return needed
+        }
+    }
+
+    /**
      * Marks every known contact as still knowing an older local identity key
      * after a restore. Contacts that already have a recorded key keep it;
      * the rest last knew [defaultKnownLocalKeyId] (the identity before the

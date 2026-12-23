@@ -201,6 +201,78 @@ class ContactStoreRotationTest {
         assertEquals(oldLocal.contactId, target.get(peer.contactId)!!.knownLocalKeyId)
     }
 
+
+    @Test
+    fun oldLocalKeyIsNeededOnlyUntilItsLastUnsyncedContactSyncs() {
+        val local0 = Identity.generate()
+        val local1 = Identity.successorOf(local0)
+        val local2 = Identity.successorOf(local1)
+        assertEquals(
+            listOf(local0.contactId, local1.contactId),
+            local2.previousKeys.map { it.contactId },
+        )
+
+        val source = store()
+        val a = Identity.generate()
+        val b = Identity.generate()
+        val contactA = addPeer(source, a, "A")
+        val contactB = addPeer(source, b, "B")
+
+        val restored = store()
+        restored.restoreFromBackup(
+            JSONArray().put(contactA.toBackupJson()),
+            unpaired = false,
+            awaitingMyRotation = true,
+            defaultKnownLocalKeyId = local0.contactId,
+        )
+        restored.restoreFromBackup(
+            JSONArray().put(contactB.toBackupJson()),
+            unpaired = false,
+            awaitingMyRotation = true,
+            defaultKnownLocalKeyId = local1.contactId,
+        )
+        assertEquals(
+            setOf(local0.contactId, local1.contactId),
+            restored.neededLocalKeyIds(local2.previousKeys.lastOrNull()?.contactId),
+        )
+        assertEquals(
+            0,
+            local2.retainPreviousKeys(
+                restored.neededLocalKeyIds(local2.previousKeys.lastOrNull()?.contactId),
+            ),
+        )
+        assertEquals(2, local2.previousKeys.size)
+
+        restored.markMyRotationDelivered(a.contactId, local2.contactId)
+        assertEquals(
+            setOf(local1.contactId, local2.contactId),
+            restored.neededLocalKeyIds(local2.previousKeys.lastOrNull()?.contactId),
+        )
+        assertEquals(
+            1,
+            local2.retainPreviousKeys(
+                restored.neededLocalKeyIds(local2.previousKeys.lastOrNull()?.contactId),
+            ),
+        )
+        assertEquals(listOf(local1.contactId), local2.previousKeys.map { it.contactId })
+        assertNull(local2.identityForKey(local0.contactId))
+        assertNotNull(local2.identityForKey(local1.contactId))
+
+        restored.markMyRotationDelivered(b.contactId, local2.contactId)
+        assertEquals(
+            setOf(local2.contactId),
+            restored.neededLocalKeyIds(local2.previousKeys.lastOrNull()?.contactId),
+        )
+        assertEquals(
+            1,
+            local2.retainPreviousKeys(
+                restored.neededLocalKeyIds(local2.previousKeys.lastOrNull()?.contactId),
+            ),
+        )
+        assertTrue(local2.previousKeys.isEmpty())
+        assertNull(local2.identityForKey(local1.contactId))
+    }
+
     @Test
     fun signingKeyIsPinnedOnceLearned() {
         val store = store()

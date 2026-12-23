@@ -75,9 +75,9 @@ data class IdentityKeyPair(
 /**
  * Stable Mithaq identity: one X25519 key pair for Noise and one Ed25519 key
  * pair for signing. Only one device is active per identity at a time;
- * restoring a backup creates a fresh key pair and keeps the backed-up key
- * pairs so contacts that have not learned the new key yet can still be
- * reached with the key they already know.
+ * restoring a backup creates a fresh key pair and keeps only the backed-up
+ * key pairs that an unsynced contact still needs to reconnect, deleting each
+ * old pair as soon as no contact needs it.
  */
 class Identity private constructor(
     val privateKey: ByteArray,
@@ -86,13 +86,20 @@ class Identity private constructor(
     val signingPublicKey: ByteArray,
     /**
      * Full identity key pairs this identity retired through restores, oldest
-     * first. Each entry is used to connect with the contact that last knew
-     * that key and to sign endpoint records under that key until the contact
-     * has been told about the current key.
+     * first. Each entry is kept only while at least one unsynced contact last
+     * knew it, so that contact can be reached once with the old key pair and
+     * told about the current key. It is deleted afterwards.
      */
-    val previousKeys: List<IdentityKeyPair> = emptyList(),
+    previousKeys: List<IdentityKeyPair> = emptyList(),
 ) {
     val contactId: String = ContactId.fromPublicKey(publicKey)
+
+    private val previousLock = Any()
+    private val retiredKeys = ArrayList(previousKeys)
+
+    /** Snapshot of the old key pairs still retained for unsynced contacts. */
+    val previousKeys: List<IdentityKeyPair>
+        get() = synchronized(previousLock) { retiredKeys.map { it.copyOf() } }
 
     private fun identityFor(pair: IdentityKeyPair): Identity = Identity(
         privateKey = pair.privateKey.copyOf(),
@@ -102,14 +109,17 @@ class Identity private constructor(
     )
 
     /** A Noise identity using the key from before the most recent restore. */
-    fun previousHandshakeIdentity(): Identity? =
-        previousKeys.lastOrNull()?.let(::identityFor)
+    fun previousHandshakeIdentity(): Identity? = synchronized(previousLock) {
+        retiredKeys.lastOrNull()?.let(::identityFor)
+    }
 
     /** Returns the key pair whose ContactID is [keyId], or null if unknown. */
     fun identityForKey(keyId: String?): Identity? {
         if (keyId.isNullOrBlank()) return null
         if (keyId == contactId) return this
-        return previousKeys.firstOrNull { it.contactId == keyId }?.let(::identityFor)
+        return synchronized(previousLock) {
+            retiredKeys.firstOrNull { it.contactId == keyId }?.let(::identityFor)
+        }
     }
 
     /**
@@ -127,30 +137,58 @@ class Identity private constructor(
      * Current identity first, then every retired identity. Used when a peer
      * may still dial any earlier key.
      */
-    fun handshakeIdentities(): List<Identity> =
-        listOf(this) + previousKeys.asReversed().map(::identityFor)
+    fun handshakeIdentities(): List<Identity> = synchronized(previousLock) {
+        listOf(this) + retiredKeys.asReversed().map(::identityFor)
+    }
+
+    /**
+     * Deletes every retired key pair whose ContactID is not in [needed].
+     * Returns how many old key pairs were deleted. The caller persists the
+     * identity after this returns a positive count.
+     */
+    fun retainPreviousKeys(needed: Set<String>): Int {
+        val removed = ArrayList<IdentityKeyPair>()
+        synchronized(previousLock) {
+            val iterator = retiredKeys.iterator()
+            while (iterator.hasNext()) {
+                val pair = iterator.next()
+                if (pair.contactId in needed) continue
+                iterator.remove()
+                removed += pair
+            }
+        }
+        removed.forEach { it.destroy() }
+        return removed.size
+    }
 
     fun identityKeyBase64(): String = Base64.encodeToString(publicKey, Base64.NO_WRAP)
 
     fun signingKeyBase64(): String = Base64.encodeToString(signingPublicKey, Base64.NO_WRAP)
 
-    fun toJson(): JSONObject = JSONObject()
-        .put("version", FORMAT_VERSION)
-        .put("privateKey", Base64.encodeToString(privateKey, Base64.NO_WRAP))
-        .put("publicKey", Base64.encodeToString(publicKey, Base64.NO_WRAP))
-        .put("signingPrivateKey", Base64.encodeToString(signingPrivateKey, Base64.NO_WRAP))
-        .put("signingPublicKey", Base64.encodeToString(signingPublicKey, Base64.NO_WRAP))
-        .put(
-            "previousKeys",
+    fun toJson(): JSONObject {
+        val retiredJson = synchronized(previousLock) {
             JSONArray().apply {
-                previousKeys.forEach { put(it.toJson()) }
-            },
-        )
+                retiredKeys.forEach { put(it.toJson()) }
+            }
+        }
+        return JSONObject()
+            .put("version", FORMAT_VERSION)
+            .put("privateKey", Base64.encodeToString(privateKey, Base64.NO_WRAP))
+            .put("publicKey", Base64.encodeToString(publicKey, Base64.NO_WRAP))
+            .put("signingPrivateKey", Base64.encodeToString(signingPrivateKey, Base64.NO_WRAP))
+            .put("signingPublicKey", Base64.encodeToString(signingPublicKey, Base64.NO_WRAP))
+            .put("previousKeys", retiredJson)
+    }
 
     fun destroy() {
         privateKey.fill(0)
         signingPrivateKey.fill(0)
-        previousKeys.forEach { it.destroy() }
+        val removed = synchronized(previousLock) {
+            val all = retiredKeys.toList()
+            retiredKeys.clear()
+            all
+        }
+        removed.forEach { it.destroy() }
     }
 
     companion object {
@@ -190,9 +228,10 @@ class Identity private constructor(
 
         /**
          * Creates the new active identity after restoring [old]'s backup.
-         * The new key pair is fresh; every backed-up key pair is kept so
-         * contacts that last connected with any of them can be reached once
-         * using that old key pair and told the new public key.
+         * The new key pair is fresh; backed-up key pairs are carried over
+         * provisionally so contacts that last connected with any of them can
+         * be reached once and told the new public key. The caller prunes the
+         * ones no unsynced contact needs after contacts are restored.
          */
         fun successorOf(old: Identity, alsoRetired: List<Identity> = emptyList()): Identity {
             val fresh = generate()
