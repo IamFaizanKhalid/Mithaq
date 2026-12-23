@@ -316,7 +316,7 @@ internal fun BackupIdentityScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     BackupIncludedRow(
                         title = "App settings",
-                        subtitle = "Approved apps and their permissions.",
+                        subtitle = "Approved and blocked apps and their permissions.",
                     )
                 }
             }

@@ -137,7 +137,8 @@ no root/device split.
   pairs still needed by unsynced contacts, display name), Contacts (public
   keys, signing keys and labels, `knownLocalKeyId`/`awaitingMyRotation` for
   unsynced contacts, never runtime endpoints/tickets), Settings (Mithaq
-  preferences, relays, servers, STUN choices) and Dependent app settings
+  preferences, relays, servers, STUN choices and the per-app access policy:
+  approved/revoked apps with approval timestamps) and Dependent app settings
   (opaque namespaced blobs).
 - A password is mandatory when Identity is included and optional for
   contacts/settings-only bundles. Identity entries require all four keys
@@ -162,7 +163,13 @@ no root/device split.
   restoring and the marker write-back run off the UI thread while a
   non-dismissible progress dialog shows the current step ("Reading backup…",
   "Checking backup…", "Restoring backup…", "Finishing restore…").
-- `exportAppSettings`/`importAppSettings` remain reserved no-op hooks; the v1
+- Restoring Settings replaces the app-access policy too, so approved apps
+  (for example Najwa) stay approved without asking again, revoked apps stay
+  blocked, and running app callbacks are told the restored state. Backups
+  made before this field existed have no app-access section and clear
+  approvals as before.
+- `exportAppSettings`/`importAppSettings` remain reserved no-op hooks for
+  dependent-app blobs; app access policy is part of Settings, while the v1
   backup/restore UI does not expose dependent-app settings until real blobs
   exist.
 - "My devices" is deferred; if added later it will be a local grouping of

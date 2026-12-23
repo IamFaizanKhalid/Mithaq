@@ -255,8 +255,9 @@ Summary of the finalized decisions:
   yet. Restoring contacts with identity marks them to receive the new key on
   first contact; restoring contacts without identity adds address-book entries
   marked "not a contact" that must pair again.
-- Backup sections: Identity, Contacts, Settings, Dependent app settings. A
-  password is required only when Identity is included. Wire prefixes are
+- Backup sections: Identity, Contacts, Settings (including approved/revoked
+  apps and approval times), Dependent app settings. A password is required
+  only when Identity is included. Wire prefixes are
   `mithaq-key:v1:` / `mithaq-key:v1e:`. Legacy identity files/backups with
   only retired Noise private keys still load with the current signing pair as
   a fallback.
@@ -265,6 +266,9 @@ Summary of the finalized decisions:
   is blocked with an "already restored" error. Decrypting, restoring and the
   marker write-back happen off the UI thread with a progress dialog showing
   the current step.
+- Restoring Settings also restores per-app access: approved apps stay
+  approved without asking again, revoked apps stay blocked, and running app
+  callbacks are notified of the restored state.
 - The old device cannot be revoked remotely; once a contact has adopted the
   new key it rejects the old key, and after dismissing the notice it no longer
   stores it.
@@ -273,8 +277,9 @@ Remaining follow-ups from this work (not blockers for the model above):
 
 - "My devices" is intentionally deferred. If built later it will be a local
   group of separate identities, not one shared identity across devices.
-- `exportAppSettings` / `importAppSettings` remain reserved no-op hooks; v1
-  does not expose dependent-app settings in the backup UI.
+- `exportAppSettings` / `importAppSettings` remain reserved no-op hooks for
+  dependent-app blobs; v1 does not expose dependent-app settings in the
+  backup UI. Per-app access policy is backed up and restored with Settings.
 - Contacts paired before signing keys existed learn the signing key on their
   next authenticated handshake; contacts that already lost that handshake
   opportunity may need to pair again.

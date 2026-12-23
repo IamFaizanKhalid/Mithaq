@@ -1768,7 +1768,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .put("relays", relayStore.exportState())
             .put("servers", servers.exportState())
             .put("stun", stunStore.exportState())
+            .put("appAccess", exportAppAccess())
     }
+
+    private fun exportAppAccess(): JSONObject = AppAccessPolicy(
+        approved = synchronized(approvedApps) { approvedApps.toSet() },
+        revoked = synchronized(revokedApps) { revokedApps.toSet() },
+        approvedAt = HashMap(appApprovedAt),
+    ).toJson()
 
     private fun importSettings(settings: JSONObject) {
         settings.optJSONObject("relays")?.let { relayStore.importState(it) }
@@ -1816,10 +1823,64 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             val drop = values.optBoolean(KEY_MITHAQ_DROP, mithaqDrop)
             setMithaqDrop(drop)
         }
+        val appAccess = settings.optJSONObject("appAccess")
+            ?.let(AppAccessPolicy::fromJson)
+            ?: AppAccessPolicy()
+        applyRestoredAppAccess(appAccess)
         ensureRelaySelection()
         syncRelays()
         refresh()
         log("settings: restored from backup")
+    }
+
+    /**
+     * Applies the per-app access policy from a settings restore, persists it
+     * and tells any running dependent apps how their access changed.
+     */
+    private fun applyRestoredAppAccess(policy: AppAccessPolicy) {
+        synchronized(approvedApps) {
+            approvedApps.clear()
+            approvedApps.addAll(policy.approved)
+        }
+        synchronized(revokedApps) {
+            revokedApps.clear()
+            revokedApps.addAll(policy.revoked)
+        }
+        appApprovedAt.clear()
+        appApprovedAt.putAll(policy.approvedAt)
+        val edit = prefs.edit()
+            .putStringSet(KEY_APPROVED_APPS, policy.approved)
+            .putStringSet(KEY_REVOKED_APPS, policy.revoked)
+        prefs.all.keys
+            .filter { it.startsWith(KEY_APP_APPROVED_AT_PREFIX) }
+            .forEach { edit.remove(it) }
+        policy.approvedAt.forEach { (appId, approvedAt) ->
+            edit.putLong(KEY_APP_APPROVED_AT_PREFIX + appId, approvedAt)
+        }
+        edit.apply()
+
+        for ((appId, app) in callbacks) {
+            val state = applicationState(appId)
+            if (state != STATE_REGISTERED) {
+                closeStreamsFor(appId, "access restored")
+            }
+            runCatching { app.callback.onServiceState(state) }
+            if (state == STATE_REGISTERED) {
+                connections.allSessions().forEach { session ->
+                    runCatching {
+                        app.callback.onConnectionTypeChanged(
+                            session.contactId,
+                            connectionType(session.contactId),
+                        )
+                    }
+                }
+            }
+        }
+        connections.broadcastAvailability()
+        log(
+            "app: restored access (${policy.approved.size} approved, " +
+                "${policy.revoked.size} revoked)",
+        )
     }
 
     /**

@@ -17,7 +17,8 @@ import javax.crypto.spec.SecretKeySpec
  *    pair still needed by an unsynced contact) and display name,
  *  - contacts (portable address-book entries with their public keys and, for
  *    contacts not synced yet, the local identity key they last connected with),
- *  - settings (Mithaq-owned settings and per-app policy),
+ *  - settings (Mithaq-owned settings plus the per-app access policy: approved
+ *    and revoked apps with approval times),
  *  - dependent app settings (opaque, namespaced blobs owned by the app).
  *
  * The format is `v1`. A password is required when identity keys are included
