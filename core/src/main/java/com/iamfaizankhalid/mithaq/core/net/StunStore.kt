@@ -72,7 +72,7 @@ class StunStore(context: Context) {
         } else {
             edit.remove(KEY_SELECTED)
         }
-        edit.apply()
+        edit.commit()
     }
 
     private fun strings(array: JSONArray?): List<String> {

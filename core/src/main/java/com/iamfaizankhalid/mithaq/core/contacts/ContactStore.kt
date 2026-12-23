@@ -1592,6 +1592,6 @@ class ProfileStore(context: Context) {
     var displayName: String
         get() = prefs.getString("displayName", "") ?: ""
         set(value) {
-            prefs.edit().putString("displayName", value.trim().take(40)).apply()
+            prefs.edit().putString("displayName", value.trim().take(40)).commit()
         }
 }

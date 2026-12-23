@@ -104,7 +104,7 @@ class RelayStore(context: Context) {
             val keys = strings(defaults).map(::normalize).filter(String::isNotEmpty).toSet()
             edit.putString(KEY_ENABLED_DEFAULTS, JSONArray(keys.toList()).toString())
         }
-        edit.apply()
+        edit.commit()
     }
 
     private fun strings(array: JSONArray?): List<String> {

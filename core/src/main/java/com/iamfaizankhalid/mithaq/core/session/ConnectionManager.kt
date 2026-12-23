@@ -46,6 +46,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -69,6 +70,21 @@ object Reachability {
     const val CONNECTING = 2
     const val REACHABLE = 3
 }
+
+/**
+ * Waits up to [waitMs] for a maintenance wake-up. Returns false when the
+ * channel was closed by [ConnectionManager.stop], which is the loop's shutdown
+ * signal rather than an error to propagate out of the coroutine.
+ */
+internal suspend fun awaitMaintenanceSignal(signal: Channel<Unit>, waitMs: Long): Boolean =
+    withTimeoutOrNull(waitMs) {
+        try {
+            signal.receive()
+            true
+        } catch (_: ClosedReceiveChannelException) {
+            false
+        }
+    } != false
 
 /**
  * Owns transport selection, connection establishment, one authenticated
@@ -2280,7 +2296,7 @@ class ConnectionManager(
                             nextBluetoothAt = now + 60_000L
                             runCatching { dialBluetoothFallback(contact) }
                         }
-                        withTimeoutOrNull(waitMs) { signal.receive() }
+                        if (!awaitMaintenanceSignal(signal, waitMs)) break
                     }
                 } finally {
                     synchronized(maintenanceLock) { maintenanceJobs.remove(contactId) }

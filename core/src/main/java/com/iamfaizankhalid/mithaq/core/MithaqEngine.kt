@@ -1711,7 +1711,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         prefs.edit()
             .clear()
             .putInt(KEY_APP_ACCESS_SCHEMA, 2)
-            .apply()
+            .commit()
         synchronized(approvedApps) { approvedApps.clear() }
         synchronized(revokedApps) { revokedApps.clear() }
         appApprovedAt.clear()
@@ -1857,7 +1857,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         policy.approvedAt.forEach { (appId, approvedAt) ->
             edit.putLong(KEY_APP_APPROVED_AT_PREFIX + appId, approvedAt)
         }
-        edit.apply()
+        // A restore that replaces the identity kills the process to restart
+        // with the new key. Commit synchronously so approved apps survive the
+        // restart instead of racing the pending async write.
+        if (!edit.commit()) {
+            log("app: could not persist restored access")
+        }
 
         for ((appId, app) in callbacks) {
             val state = applicationState(appId)
