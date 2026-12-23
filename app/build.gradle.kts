@@ -15,7 +15,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 1
-        versionName = "0.16.12"
+        versionName = "0.16.13"
     }
 
     buildTypes {
@@ -65,4 +65,5 @@ dependencies {
     implementation(libs.zxing.core)
 
     debugImplementation(libs.compose.ui.tooling)
+    testImplementation(libs.junit)
 }

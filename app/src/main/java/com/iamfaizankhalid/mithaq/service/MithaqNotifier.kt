@@ -19,10 +19,12 @@ import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
 object MithaqNotifier {
     const val CHANNEL_ACCESS = "app_access"
     const val CHANNEL_DEVICE_CHANGES = "device_changes"
+    const val CHANNEL_UPDATES = "app_updates"
     const val CHANNEL_SERVICE = "service_min"
     private const val CHANNEL_SERVICE_LEGACY = "service"
 
     const val SERVICE_NOTIFICATION_ID = 1001
+    const val UPDATE_NOTIFICATION_ID = 5001
 
     const val ACTION_ALLOW = "com.iamfaizankhalid.mithaq.APP_ACCESS_ALLOW"
     const val ACTION_DENY = "com.iamfaizankhalid.mithaq.APP_ACCESS_DENY"
@@ -30,6 +32,8 @@ object MithaqNotifier {
         "com.iamfaizankhalid.mithaq.DEVICE_CHANGE_DISMISS"
     const val EXTRA_APP_ID = "com.iamfaizankhalid.mithaq.extra.APP_ID"
     const val EXTRA_CONTACT_ID = "contactId"
+    const val EXTRA_INSTALL_UPDATE =
+        "com.iamfaizankhalid.mithaq.extra.INSTALL_UPDATE"
 
     fun appLabel(context: Context, appId: String): String =
         runCatching {
@@ -77,6 +81,16 @@ object MithaqNotifier {
             ).apply {
                 description = "A contact reported that they changed their device"
                 enableVibration(true)
+            },
+        )
+        manager.createNotificationChannel(
+            NotificationChannel(
+                CHANNEL_UPDATES,
+                "App updates",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "Mithaq updates that are ready to install"
+                enableVibration(false)
             },
         )
     }
@@ -211,6 +225,50 @@ object MithaqNotifier {
     fun cancelDeviceChanged(context: Context, contactId: String) {
         context.getSystemService(NotificationManager::class.java)
             ?.cancel(deviceChangedNotificationId(contactId))
+    }
+
+    /** Prompts the user to run Android's package installer for a downloaded update. */
+    fun notifyUpdateReady(context: Context, version: String) {
+        ensureChannels(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val open = Intent(context, MainActivity::class.java)
+            .putExtra(EXTRA_INSTALL_UPDATE, true)
+            .addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+            )
+        val pending = PendingIntent.getActivity(
+            context,
+            UPDATE_NOTIFICATION_ID,
+            open,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val text = "Version $version is downloaded. Tap to install."
+        val notification = NotificationCompat.Builder(context, CHANNEL_UPDATES)
+            .setSmallIcon(R.drawable.ic_mithaq_notification)
+            .setContentTitle("Mithaq update ready")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_SYSTEM)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .addAction(0, "Install", pending)
+            .build()
+        runCatching { manager.notify(UPDATE_NOTIFICATION_ID, notification) }
+    }
+
+    fun cancelUpdateReady(context: Context) {
+        context.getSystemService(NotificationManager::class.java)
+            ?.cancel(UPDATE_NOTIFICATION_ID)
     }
 
     private fun deviceChangedNotificationId(contactId: String): Int =

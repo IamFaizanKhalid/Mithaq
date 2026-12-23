@@ -573,6 +573,29 @@ responder one DH. Mithaq therefore rejects it cheaply:
   reported as `suspended` (`APP_STATE_SUSPENDED = 3`) and stream opens are
   refused.
 
+### Updates
+
+- Settings has an Updates section after Backup and Restore: `Auto update`
+  (on by default and not user-changeable yet), `Check for updates now`, and
+  `Share app logs` as its last row.
+- Auto update is scheduled as a persisted hourly `JobScheduler` job with a
+  network constraint from `MithaqApplication`. It reads GitHub's latest
+  release for `IamFaizanKhalid/Mithaq`, compares the release tag with
+  `BuildConfig.VERSION_NAME` using numeric version comparison, and stays
+  quiet when the repository has no published release (HTTP 404).
+- A newer release downloads `app-release.apk` first, falling back to
+  `app-debug.apk`. The APK is downloaded to `filesDir/updates/` over HTTPS,
+  validated for package name and version, then handed to Android's package
+  installer through a FileProvider URI. Android does not permit silent
+  installs for a normal sideloaded app, so the system installer confirmation
+  remains required. If Mithaq is in the foreground it opens the installer (or
+  the "install unknown apps" settings screen first); in the background it
+  posts a high-priority install notification and asks again when the app is
+  opened. There is no update network check while the universal shutdown
+  switch is on.
+- Update checks and installer actions are appended to the same seven-day app
+  log shared by `Share app logs`.
+
 ### Universal shutdown switch
 
 - The power icon beside the QR action is a persistent, process-wide switch

@@ -193,16 +193,19 @@ class MainActivity : ComponentActivity() {
             MithaqNotifier.cancelDeviceChanged(applicationContext, contactId)
             openContactRequests.value = contactId
         }
+        runCatching { UpdateManager.handleIntent(this, intent) }
     }
 
     override fun onResume() {
         super.onResume()
+        runCatching { UpdateManager.onActivityResumed(this) }
         // Somebody opening Mithaq is usually about to exchange a contact, so
         // make peers visible now rather than on the next background burst.
         runCatching { MithaqEngine.get(applicationContext).setUiVisible(true) }
     }
 
     override fun onPause() {
+        runCatching { UpdateManager.onActivityPaused(this) }
         runCatching { MithaqEngine.get(applicationContext).setUiVisible(false) }
         super.onPause()
     }
@@ -210,6 +213,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        runCatching { UpdateManager.handleIntent(this, intent) }
         val engine = MithaqEngine.get(applicationContext)
         runCatching {
             startForegroundService(Intent(this, MithaqService::class.java))
@@ -224,6 +228,7 @@ class MainActivity : ComponentActivity() {
             MithaqNotifier.cancelDeviceChanged(applicationContext, initialContactId)
         }
         openContactRequests.value = initialContactId
+        UpdateManager.initialize(applicationContext)
         AppLock.refresh(applicationContext)
         setContent {
             MithaqTheme {

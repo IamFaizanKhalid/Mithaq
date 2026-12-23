@@ -203,6 +203,8 @@ internal fun SettingsScreen(
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val pinSet = AppLock.pinSet
+    val updateState by UpdateManager.state.collectAsStateWithLifecycle()
+    val autoUpdateOn = UpdateManager.isAutoUpdateEnabled(context)
     var showAppLock by remember { mutableStateOf(false) }
     var showMithaqDrop by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -457,6 +459,42 @@ internal fun SettingsScreen(
                     title = "Restore",
                     onClick = onOpenRestore,
                 )
+            }
+        }
+
+        item {
+            SectionLabel("Updates")
+            SettingsCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_sync),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Spacer(Modifier.width(14.dp))
+                    SettingsRowLabels(
+                        "Auto update",
+                        "On · Checks GitHub every hour. Always on for now.",
+                        Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Switch(
+                        checked = autoUpdateOn,
+                        onCheckedChange = null,
+                        enabled = false,
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                UpdateCheckRow(
+                    state = updateState,
+                    suspended = state.connectionsSuspended,
+                    onClick = { UpdateManager.checkNow(context) },
+                )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 IdentityActionRow(
                     iconRes = R.drawable.ic_share,
@@ -502,6 +540,64 @@ internal fun SettingsScreen(
             onOpenBluetooth = onOpenBluetooth,
             onRequestOverlay = ::requestOverlayPermission,
         )
+    }
+}
+
+@Composable
+private fun UpdateCheckRow(
+    state: UpdateManager.UpdateUiState,
+    suspended: Boolean,
+    onClick: () -> Unit,
+) {
+    val busy = state.phase == UpdateManager.UpdatePhase.CHECKING ||
+        state.phase == UpdateManager.UpdatePhase.DOWNLOADING
+    val enabled = !suspended && !busy
+    val subtitle = when {
+        suspended -> "Resume connections to check for updates"
+        state.message.isNotBlank() -> state.message
+        else -> "Check GitHub for a new release"
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painterResource(
+                if (state.phase == UpdateManager.UpdatePhase.READY) {
+                    R.drawable.ic_download
+                } else {
+                    R.drawable.ic_refresh
+                },
+            ),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                alpha = if (enabled) 1f else 0.5f,
+            ),
+            modifier = Modifier.size(22.dp),
+        )
+        Spacer(Modifier.width(14.dp))
+        SettingsRowLabels(
+            "Check for updates now",
+            subtitle,
+            Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(10.dp))
+        if (busy) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+            )
+        } else {
+            Text(
+                "›",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                    alpha = if (enabled) 1f else 0.4f,
+                ),
+            )
+        }
     }
 }
 
