@@ -242,7 +242,9 @@ internal fun BackupIdentityScreen(
             return
         }
         pendingBackup = code
-        saveFile.launch("mithaq-backup.mithaqkey")
+        val timestamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
+            .format(java.time.LocalDateTime.now())
+        saveFile.launch("mithaq-backup_$timestamp.mithaqkey")
     }
 
     ScreenDialog(onDismiss = onDismiss) {
