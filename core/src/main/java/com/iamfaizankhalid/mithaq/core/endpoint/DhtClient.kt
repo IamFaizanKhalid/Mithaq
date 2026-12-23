@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -76,12 +78,14 @@ class DhtClient(
         value: ByteArray,
         signature: ByteArray,
     ): Int = withContext(Dispatchers.IO) {
+        ensureActive()
         val encodedValueSize = Bencode.encode(value).size
         if (encodedValueSize > Bep44.MAX_VALUE_BYTES) {
             log("dht: value too large ($encodedValueSize bytes)")
             return@withContext 0
         }
         val outcome = lookupBlocking(target, key, salt, collectTokens = true)
+        ensureActive()
         val peers = outcome.tokens
             .sortedWith { a, b -> compareDistance(a.id, b.id, target) }
             .distinctBy { it.addressKey }
@@ -92,6 +96,7 @@ class DhtClient(
         }
         var stored = 0
         peers.chunked(STORAGE_PARALLEL).forEach { batch ->
+            ensureActive()
             val results = batch.map { peer ->
                 async {
                     putBlocking(peer, key, salt, seq, value, signature)
@@ -134,6 +139,7 @@ class DhtClient(
         salt: ByteArray,
         collectTokens: Boolean,
     ): LookupOutcome {
+        currentCoroutineContext().ensureActive()
         val deadline = System.currentTimeMillis() + overallTimeoutMs
         val candidates = LinkedHashMap<String, Node>()
         val tokens = LinkedHashMap<String, TokenPeer>()
@@ -184,6 +190,7 @@ class DhtClient(
 
         var rounds = 0
         while (System.currentTimeMillis() < deadline && rounds < MAX_ROUNDS) {
+            currentCoroutineContext().ensureActive()
             val sorted = candidates.values
                 .filter { it.addressKey !in queried && it.id != null }
                 .sortedWith { a, b ->

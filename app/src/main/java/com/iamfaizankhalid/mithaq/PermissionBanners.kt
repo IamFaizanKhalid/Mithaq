@@ -21,8 +21,56 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+
+/**
+ * Shown at the top of the app while the universal shutdown switch is on, so
+ * it is always obvious that Mithaq is not listening or connecting.
+ */
+@Composable
+internal fun ConnectionsSuspendedBanner(onResume: () -> Unit) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, WarningOutline),
+        colors = CardDefaults.cardColors(containerColor = WarningContainer),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_power_settings_new),
+                contentDescription = null,
+                tint = WarningContent,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Connections suspended",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = WarningContent,
+                )
+                Text(
+                    "Mithaq is not listening or connecting. Identity, contacts and settings are safe.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = WarningContent,
+                )
+            }
+            TextButton(onClick = onResume) {
+                Text("Resume", color = WarningContent)
+            }
+        }
+    }
+}
 
 /**
  * Persistent amber reminders at the top of the app for anything that stops

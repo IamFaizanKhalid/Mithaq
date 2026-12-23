@@ -4,10 +4,13 @@ import com.iamfaizankhalid.mithaq.core.contacts.Contact
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.transport.IrohTicket
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 data class EndpointPublishResult(
     val contacts: Int,
@@ -98,6 +101,7 @@ class EndpointDirectory(
         var published = 0
         var stored = 0
         for (contact in contacts.all()) {
+            currentCoroutineContext().ensureActive()
             if (!contact.approved || contact.blocked || contact.unpaired) continue
             if (contact.signingKey == null) continue
             val ownIdentity = ownIdentityFor(contact)
@@ -105,7 +109,7 @@ class EndpointDirectory(
             val value = valueFor(ownIdentity)
             if (value == null) continue
             val target = EndpointLookup.dhtTarget(ownIdentity.signingPublicKey, salt)
-            val accepted = runCatching {
+            val accepted = try {
                 val signature = Bep44.sign(
                     ownIdentity.signingPrivateKey,
                     salt,
@@ -120,9 +124,12 @@ class EndpointDirectory(
                     value = value,
                     signature = signature,
                 )
-            }.onFailure {
-                log("endpoint refresh: publish for ${contact.displayName} failed: ${it.message}")
-            }.getOrDefault(0)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                log("endpoint refresh: publish for ${contact.displayName} failed: ${error.message}")
+                0
+            }
             if (accepted > 0) {
                 published++
                 stored += accepted

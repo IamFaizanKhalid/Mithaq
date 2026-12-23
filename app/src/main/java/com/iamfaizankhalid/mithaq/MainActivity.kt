@@ -336,6 +336,7 @@ internal fun MithaqApp(
     var showWifiSettings by remember { mutableStateOf(false) }
     var showBackup by remember { mutableStateOf(false) }
     var showRestore by remember { mutableStateOf(false) }
+    var showSuspendConfirm by remember { mutableStateOf(false) }
     var syncPersonId by remember { mutableStateOf<String?>(null) }
     var pendingImport by remember { mutableStateOf(false) }
     fun notify(text: String) {
@@ -897,13 +898,43 @@ internal fun MithaqApp(
                 actions = {
                     if (!state.identityLocked) {
                         IconButton(onClick = {
-                            qrBaseline = state.sessions.toSet()
-                            showQr = true
+                            if (state.connectionsSuspended) {
+                                notify("Connections are suspended")
+                            } else {
+                                qrBaseline = state.sessions.toSet()
+                                showQr = true
+                            }
                         }) {
                             Icon(
                                 painterResource(R.drawable.ic_qr_code),
                                 contentDescription = "Share",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                tint = if (state.connectionsSuspended) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                        IconButton(onClick = {
+                            if (state.connectionsSuspended) {
+                                engine.setConnectionsSuspended(false)
+                                notify("Connections resumed")
+                            } else {
+                                showSuspendConfirm = true
+                            }
+                        }) {
+                            Icon(
+                                painterResource(R.drawable.ic_power_settings_new),
+                                contentDescription = if (state.connectionsSuspended) {
+                                    "Resume connections"
+                                } else {
+                                    "Suspend connections"
+                                },
+                                tint = if (state.connectionsSuspended) {
+                                    WarningContent
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
                             )
                         }
                     }
@@ -949,7 +980,7 @@ internal fun MithaqApp(
             }
         },
         floatingActionButton = {
-            if (tab == Tab.CONTACTS && !state.identityLocked) {
+            if (tab == Tab.CONTACTS && !state.identityLocked && !state.connectionsSuspended) {
                 FloatingActionButton(
                     onClick = { showAdd = true },
                     containerColor = MaterialTheme.colorScheme.primary,
@@ -961,6 +992,14 @@ internal fun MithaqApp(
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
+            if (state.connectionsSuspended) {
+                ConnectionsSuspendedBanner(
+                    onResume = {
+                        engine.setConnectionsSuspended(false)
+                        notify("Connections resumed")
+                    },
+                )
+            }
             PermissionBanners(
                 notificationMissing = notificationPermissionMissing(context),
                 nearbyMissing = nearbyPermissionsMissing(context),
@@ -1058,6 +1097,41 @@ internal fun MithaqApp(
                 )
             }
         }
+    }
+
+    if (showSuspendConfirm) {
+        AlertDialog(
+            onDismissRequest = { showSuspendConfirm = false },
+            icon = {
+                Icon(
+                    painterResource(R.drawable.ic_power_settings_new),
+                    contentDescription = null,
+                )
+            },
+            title = { Text("Suspend connections?") },
+            text = {
+                Text(
+                    "Active sessions and app streams will close immediately. Mithaq " +
+                        "will stop listening and connecting until you tap the shutdown " +
+                        "icon again. Your identity, contacts, settings and phone radios " +
+                        "are left untouched.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showSuspendConfirm = false
+                    engine.setConnectionsSuspended(true)
+                    notify("Connections suspended")
+                }) {
+                    Text("Suspend")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSuspendConfirm = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 
     if (showAdd) {

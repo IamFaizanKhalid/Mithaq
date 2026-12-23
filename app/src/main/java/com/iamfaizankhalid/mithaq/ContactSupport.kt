@@ -560,6 +560,7 @@ internal fun NearbySection(
                                 "EXISTS" -> onNotify(
                                     "Asked ${peer.displayName} to allow the connection again",
                                 )
+                                "SUSPENDED" -> onNotify("Connections are suspended")
                                 else -> onNotify("Could not add this device")
                             }
                         }

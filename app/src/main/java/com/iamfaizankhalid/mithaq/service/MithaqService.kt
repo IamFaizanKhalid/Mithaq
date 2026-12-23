@@ -234,7 +234,11 @@ class MithaqService : Service() {
     private fun watchConnectionRequests() {
         requestScope.launch {
             engine.state.collect { snapshot ->
-                val pending = snapshot.contactGroups.filter { it.pendingIncoming }
+                val pending = if (snapshot.connectionsSuspended) {
+                    emptyList()
+                } else {
+                    snapshot.contactGroups.filter { it.pendingIncoming }
+                }
                 val ids = pending.mapTo(HashSet()) { it.groupId }
                 RequestPopup.sync(this@MithaqService, ids)
                 val fresh = pending.filter { it.groupId !in knownRequests }

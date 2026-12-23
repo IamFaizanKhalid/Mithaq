@@ -122,6 +122,8 @@ class ConnectionManager(
     private val pathHealth: PathHealth = PathHealth(),
     /** Screen/interaction state: background work stays cheap while the phone sleeps. */
     private val isInteractive: () -> Boolean = { true },
+    /** Universal shutdown switch: no dials, listeners or inbound admits while true. */
+    private val isSuspended: () -> Boolean = { false },
 ) : PeerConnectionHost {
 
     private val sessions = ConcurrentHashMap<String, PeerConnection>()
@@ -169,6 +171,10 @@ class ConnectionManager(
     private data class Decline(val attempt: Long, val atEpochMs: Long)
 
     fun start() {
+        if (isSuspended()) {
+            stopped = true
+            return
+        }
         stopped = false
         transport.start { channel -> handleInbound(channel) }
         discovery.start()
@@ -198,6 +204,7 @@ class ConnectionManager(
 
     /** Starts or stops the iroh endpoint when its transport switch changes. */
     fun setIrohEnabled(enabled: Boolean) {
+        if (isSuspended()) return
         if (enabled) {
             if (!stopped) iroh.start { channel -> handleInbound(channel) }
         } else {
@@ -206,6 +213,7 @@ class ConnectionManager(
     }
 
     fun restartBluetooth() {
+        if (isSuspended()) return
         if (!options().bluetooth) {
             ble.stop()
             return
@@ -218,6 +226,7 @@ class ConnectionManager(
 
     /** Starts or stops Mithaq's Bluetooth listener when its switch changes. */
     fun setBluetoothEnabled(enabled: Boolean) {
+        if (isSuspended()) return
         if (enabled) {
             restartBluetooth()
         } else {
@@ -226,6 +235,7 @@ class ConnectionManager(
     }
 
     fun setDiscoverable(visible: Boolean) {
+        if (isSuspended()) return
         // Only forward the change to Wi-Fi Direct when it is already running;
         // enabling it here would surface a system prompt just because the app
         // became visible.
@@ -235,6 +245,7 @@ class ConnectionManager(
 
     /** Starts or stops Wi-Fi Aware when its own switch changes. */
     fun setWifiAwareEnabled(enabled: Boolean) {
+        if (isSuspended()) return
         if (enabled && options().wifi &&
             !(options().wifiDirect && wifiDirect.supported())
         ) {
@@ -244,7 +255,7 @@ class ConnectionManager(
         }
     }
 
-    fun stop() {
+    fun stop(reason: String = "service stopped") {
         stopped = true
         reconnectJobs.values.forEach { it.cancel() }
         reconnectJobs.clear()
@@ -255,15 +266,21 @@ class ConnectionManager(
             reachabilityJobs.clear()
         }
         reachabilityBackoff.resetAll()
+        val pendingConnects = synchronized(sessionsLock) {
+            val pending = connecting.values.toList()
+            connecting.clear()
+            pending
+        }
+        pendingConnects.forEach { it.cancel() }
         discovery.stop()
         transport.stop()
         ble.stop()
         wifiDirect.stop()
         wifiAware.stop()
         iroh.stop()
-        sessions.values.forEach { it.close("service stopped") }
+        sessions.values.forEach { it.close(reason) }
         sessions.clear()
-        standbys.values.forEach { map -> map.values.forEach { it.close("service stopped") } }
+        standbys.values.forEach { map -> map.values.forEach { it.close(reason) } }
         standbys.clear()
         synchronized(maintenanceLock) {
             maintenanceJobs.values.forEach { it.cancel() }
@@ -272,6 +289,7 @@ class ConnectionManager(
         maintenanceSignals.values.forEach { it.close() }
         maintenanceSignals.clear()
         upgrades.clear()
+        reachability.clear()
     }
 
     fun activeEndpoint(contactId: String): Endpoint? =
@@ -297,6 +315,7 @@ class ConnectionManager(
         force: Boolean = false,
         announce: Boolean = false,
     ) {
+        if (isSuspended()) return
         val contact = contacts.get(contactId) ?: return
         if (contact.keyMismatch) return
         if (sessions[contactId]?.isAlive() == true) {
@@ -404,6 +423,7 @@ class ConnectionManager(
      * other device is offline, so this cannot be a single dial.
      */
     fun requestAgain(contactId: String, drop: Boolean = false) {
+        if (isSuspended()) return
         if (drop) setDropOffer(contactId)
         val contact = contacts.get(contactId) ?: return
         if (contact.approved || contact.blocked || contact.keyMismatch) return
@@ -460,6 +480,7 @@ class ConnectionManager(
     }
 
     fun broadcastAvailability() {
+        if (isSuspended()) return
         val apps = localApps()
         sessions.values
             .filter { contacts.get(it.contactId)?.approved == true }
@@ -473,6 +494,7 @@ class ConnectionManager(
         force: Boolean = false,
         announce: Boolean = false,
     ): PeerConnection {
+        if (isSuspended()) throw IOException("connections are suspended")
         val contact = contacts.get(contactId)
             ?: throw IOException("unknown contact")
         if (contact.blocked && !ignoreBlocked) throw IOException("contact is blocked")
@@ -492,6 +514,7 @@ class ConnectionManager(
             connecting[contactId] ?: scope.async {
                 var retriedRejection = false
                 while (true) {
+                    if (isSuspended()) throw IOException("connections are suspended")
                     val current = contacts.get(contactId)
                         ?: throw IOException("unknown contact")
                     if (current.blocked && !ignoreBlocked) throw IOException("contact is blocked")
@@ -690,6 +713,7 @@ class ConnectionManager(
 
     /** Re-announces our current internet ticket to every live session. */
     fun broadcastEndpointInfo() {
+        if (isSuspended()) return
         val ticket = localIrohTicket() ?: return
         allSessions().forEach { runCatching { it.sendEndpointInfo(ticket) } }
         standbys.values.forEach { map ->
@@ -698,6 +722,7 @@ class ConnectionManager(
     }
 
     private suspend fun connect(contact: Contact, announce: Boolean = false): PeerConnection {
+        if (isSuspended()) throw IOException("connections are suspended")
         host.onLog("connect: begin ${contact.displayName}")
         if (announce) setReachability(contact.contactId, Reachability.CONNECTING)
         val known = LinkedHashMap<String, Endpoint>()
@@ -1684,7 +1709,7 @@ class ConnectionManager(
         }
 
     private fun handleInboundBle(channel: BleChannel) {
-        if (!options().bluetooth) {
+        if (isSuspended() || !options().bluetooth) {
             runCatching { channel.close() }
             return
         }
@@ -1973,6 +1998,10 @@ class ConnectionManager(
     }
 
     private fun handleInbound(channel: DuplexChannel) {
+        if (isSuspended()) {
+            runCatching { channel.close() }
+            return
+        }
         val irohChannel = channel as? IrohChannel
         if (irohChannel != null) {
             if (!options().iroh) {
@@ -2002,6 +2031,10 @@ class ConnectionManager(
     }
 
     private fun admitInbound(channel: DuplexChannel) {
+        if (isSuspended()) {
+            runCatching { channel.close() }
+            return
+        }
         val irohChannel = channel as? IrohChannel
         if (irohChannel != null) {
             if (!options().iroh) {
@@ -2169,6 +2202,10 @@ class ConnectionManager(
     }
 
     private fun adopt(session: PeerConnection): PeerConnection {
+        if (isSuspended()) {
+            runCatching { session.close("connections suspended") }
+            throw IOException("connections are suspended")
+        }
         var chosen = session
         var becameActive = false
         var replaced: PeerConnection? = null

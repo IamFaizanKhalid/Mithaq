@@ -569,6 +569,30 @@ responder one DH. Mithaq therefore rejects it cheaply:
   Allowing it again restores access and notifies the live callback.
 - Approval is per app ID and is stored in Mithaq preferences. Apps are not
   granted access by merely binding to the service.
+- While the universal shutdown switch is on, an approved app's service state is
+  reported as `unavailable` and stream opens are refused.
+
+### Universal shutdown switch
+
+- The power icon beside the QR action is a persistent, process-wide switch
+  stored in engine preferences as `connectionsSuspended` and exposed in
+  `EngineSnapshot`. Tapping it while active shows a short confirmation; turning
+  it on immediately closes every app stream and peer session, then cancels
+  reconnect, reachability, rebind, rotation-sync, endpoint-publish, transport
+  monitor, NAT/STUN and MithaqDrop jobs and stops LAN discovery, TCP/BLE/Wi-Fi
+  Direct/Wi-Fi Aware listeners, Iroh/relays/DHT, NAT mappings, hotspot sharing
+  and the MithaqDrop scan.
+- While suspended, the engine and connection manager refuse reachability
+  probes, dials, pairing codes, invite/hotspot joins, nearby adds, scans,
+  diagnostics and app stream opens; app service state is `unavailable` and
+  reachability is reported unreachable. The UI keeps existing contacts and
+  settings visible and shows a persistent "Connections suspended" banner plus a
+  tinted top-bar icon.
+- Suspending starts no network or radio operation and leaves identity, contacts,
+  saved settings and device Wi-Fi/Bluetooth/VPN/security untouched. Tapping the
+  icon again (or Resume on the banner) restarts the engine with the existing
+  per-transport switches. A settings restore or clear preserves the current
+  suspended flag instead of resuming connections as a side effect.
 
 ## AIDL contract (API version 1)
 

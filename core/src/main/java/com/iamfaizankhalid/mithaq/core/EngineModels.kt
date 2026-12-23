@@ -370,4 +370,6 @@ data class EngineSnapshot(
     val pendingGrouping: String? = null,
     /** A contact proved this identity moved to a newer device; stop using it. */
     val identityLocked: Boolean = false,
+    /** The universal shutdown switch stopped all connection operations. */
+    val connectionsSuspended: Boolean = false,
 )

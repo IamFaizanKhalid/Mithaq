@@ -114,6 +114,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private var identityLocked: Boolean = prefs.getBoolean(KEY_IDENTITY_LOCKED, false)
 
     /**
+     * Universal shutdown switch. While true Mithaq does not listen, discover,
+     * publish endpoints, dial or accept app streams. Identity, contacts and
+     * saved settings stay untouched, and the state persists across restarts.
+     */
+    @Volatile
+    private var connectionsSuspended: Boolean = prefs.getBoolean(KEY_CONNECTIONS_SUSPENDED, false)
+
+    /**
      * MithaqDrop: while the app is open, scan continuously and offer to share
      * when another phone is held close. Off by default because it means a
      * continuous Bluetooth scan. Enabling it also turns Bluetooth on.
@@ -275,6 +283,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             (appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager)
                 ?.isInteractive ?: true
         },
+        isSuspended = { connectionsSuspended },
     )
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
@@ -476,7 +485,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun start() {
         if (started) return
         started = true
-        if (identityLocked) {
+        if (identityLocked || connectionsSuspended) {
+            if (connectionsSuspended && !identityLocked) {
+                log("engine: connections suspended; not starting transports")
+            }
             refresh()
             return
         }
@@ -512,13 +524,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             log("mithaqdrop: off (Bluetooth is disabled)")
         }
         connections.start()
+        ble.setUiVisible(uiVisible)
+        ble.setDropMode(mithaqDrop && uiVisible)
         startRotationSync()
         startTransportMonitor()
         nat.start(transport.port)
         log("engine: identity ${identity.contactId}, tcp ${transport.port}")
         if (options.iroh) {
             scope.launch {
-                if (iroh.awaitReady(30_000)) {
+                if (iroh.awaitReady(30_000) && started && !identityLocked && !connectionsSuspended) {
                     connections.broadcastEndpointInfo()
                     publishEndpointRecords()
                 }
@@ -526,9 +540,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         refresh()
         scheduleNatAuto("start")
+        if (callbacks.isNotEmpty()) ensurePathWatcher()
     }
 
-    fun stop() {
+    /** Stops every background transport, listener, relay and discovery job. */
+    private fun stopConnectionRuntime(reason: String = "service stopped") {
         rotationSyncJob?.cancel()
         rotationSyncJob = null
         rotationSyncAttempts.values.forEach { it.cancel() }
@@ -543,12 +559,60 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         hotspot.stop()
         hotspotSharing = false
         shareScreenOpen = false
+        activePairing = null
+        pairingWindowUntil = 0L
         nat.stop()
         ble.setDropMode(false)
-        dropCandidate = null
+        clearDropCandidate()
         pendingGrouping = null
-        connections.stop()
+        connections.stop(reason)
+    }
+
+    fun stop() {
+        stopConnectionRuntime()
         started = false
+    }
+
+    /**
+     * Universal shutdown switch. Turning it on immediately closes app streams
+     * and peer sessions, then stops every connection operation until the user
+     * turns it back off. Identity, contacts and saved settings are preserved.
+     */
+    fun setConnectionsSuspended(suspended: Boolean) {
+        if (connectionsSuspended == suspended) return
+        connectionsSuspended = suspended
+        prefs.edit().putBoolean(KEY_CONNECTIONS_SUSPENDED, suspended).apply()
+        if (suspended) {
+            closeAllStreamHandles("connections suspended")
+            inboundExpiryJobs.values.forEach { it.cancel() }
+            inboundExpiryJobs.clear()
+            reconnectJobs.values.forEach { it.cancel() }
+            reconnectJobs.clear()
+            stopConnectionRuntime("connections suspended")
+            log("connections: suspended by shutdown switch")
+            notifyAppServiceStates()
+        } else {
+            log("connections: resumed by shutdown switch")
+            if (started && !identityLocked) {
+                started = false
+                start()
+            }
+            notifyAppServiceStates()
+        }
+        refresh()
+    }
+
+    fun isConnectionsSuspended(): Boolean = connectionsSuspended
+
+    private fun closeAllStreamHandles(reason: String) {
+        streams.values.toList().forEach { closeStreamHandle(it, reason) }
+        streamsByRemote.clear()
+    }
+
+    private fun notifyAppServiceStates() {
+        callbacks.forEach { (appId, app) ->
+            runCatching { app.callback.onServiceState(applicationState(appId)) }
+        }
     }
 
     /**
@@ -786,6 +850,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     private fun checkWifi() {
+        if (connectionsSuspended || identityLocked) return
         // The radio being off is the only reliable signal here: a Wi-Fi
         // network that is merely not the default may still carry a LAN or
         // Wi-Fi Direct session.
@@ -818,6 +883,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * for an outage.
      */
     private fun checkInternet() {
+        if (connectionsSuspended || identityLocked) return
         if (!hasDefaultInternet()) {
             log("reachability: internet unavailable")
             connections.onInternetLost()
@@ -852,7 +918,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private fun startRotationSync() {
         rotationSyncJob?.cancel()
         rotationSyncJob = scope.launch(Dispatchers.IO) {
-            while (started && !identityLocked) {
+            while (started && !identityLocked && !connectionsSuspended) {
                 val now = System.currentTimeMillis()
                 val pending = contacts.all().filter(RotationSync::isPending)
                 if (pending.isEmpty()) {
@@ -892,6 +958,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     private suspend fun attemptRotationSync(contactId: String) {
+        if (connectionsSuspended) return
         val contact = contacts.get(contactId) ?: return
         if (!RotationSync.isDue(contact, System.currentTimeMillis())) return
         val connected = runCatching {
@@ -917,6 +984,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * the new route, and only then let the connection layer redial.
      */
     private fun scheduleNetworkRecovery(reason: String) {
+        if (connectionsSuspended || identityLocked) return
         scheduleNatAuto("network")
         networkRecoveryJob?.cancel()
         networkRecoveryJob = scope.launch {
@@ -926,6 +994,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             // before rebinding, or a Wi-Fi handoff tears down and recreates
             // the endpoint once on loss and again on association.
             val online = hasDefaultInternet() && hasPhysicalInternet()
+            if (connectionsSuspended || identityLocked || !started) return@launch
             log("reachability: network changed ($reason), online=$online")
             var rebound = false
             if (started && options.iroh && online) {
@@ -949,8 +1018,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 // stops dialling addresses that belonged to the old network.
                 connections.broadcastEndpointInfo()
                 delay(2_000)
+                if (connectionsSuspended || identityLocked || !started) return@launch
                 connections.broadcastEndpointInfo()
                 delay(4_000)
+                if (connectionsSuspended || identityLocked || !started) return@launch
                 connections.broadcastEndpointInfo()
                 publishEndpointRecords()
             }
@@ -958,6 +1029,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     override fun onNetworkAvailable() {
+        if (connectionsSuspended || identityLocked) return
         rotationSyncWake.trySend(Unit)
         val waiting = streams.values
             .filter { it.connection == null }
@@ -1167,6 +1239,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     private fun syncRelays(enabled: Boolean = options.relay || options.signaling) {
+        if (connectionsSuspended) return
         iroh.syncConfig(
             relayEnabled = enabled,
             urls = enabledRelayUrls(),
@@ -1252,7 +1325,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * probe happens from a default install.
      */
     private fun scheduleNatAuto(reason: String) {
-        if (!started || !options.stun) return
+        if (!started || !options.stun || connectionsSuspended || identityLocked) return
         cancelNatAuto()
         natAutoJob = scope.launch {
             // Network callbacks arrive in bursts (Wi-Fi, mobile, VPN); wait for
@@ -1261,7 +1334,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (!started || !options.stun) return@launch
             log("stun: automatic test ($reason)")
             runCatching { runNatDiagnostics() }
-                .onFailure { log("stun: automatic test failed: ${it.message}") }
+                .onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    log("stun: automatic test failed: ${it.message}")
+                }
         }
     }
 
@@ -1275,6 +1351,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * source. No Iroh setting, relay or discovery service is changed.
      */
     suspend fun runNatDiagnostics(): NatDiagnostics {
+        if (connectionsSuspended) {
+            return NatDiagnostics.disabled(localAddresses())
+                .copy(
+                    error = "Connections are suspended",
+                    notes = listOf("Connections are suspended"),
+                )
+        }
         val token = natRun.incrementAndGet()
         val local = localAddresses()
         val direct = if (options.iroh) iroh.directAddresses() else emptyList()
@@ -1708,9 +1791,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         relayStore.importState(JSONObject())
         servers.importState(JSONObject())
         stunStore.importState(JSONObject())
+        val keepSuspended = connectionsSuspended
         prefs.edit()
             .clear()
             .putInt(KEY_APP_ACCESS_SCHEMA, 2)
+            .putBoolean(KEY_CONNECTIONS_SUSPENDED, keepSuspended)
             .commit()
         synchronized(approvedApps) { approvedApps.clear() }
         synchronized(revokedApps) { revokedApps.clear() }
@@ -1944,6 +2029,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     fun addContact(code: String): AddContactResult {
+        if (connectionsSuspended) return AddContactResult.Invalid("Connections are suspended")
         val parsed = runCatching { InviteCode.parse(code) }
             .getOrElse { return AddContactResult.Invalid(it.message ?: "invalid invite code") }
         if (parsed.contactId == identity.contactId) {
@@ -1958,6 +2044,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * endpoint is stored so the first connection can start immediately.
      */
     fun addNearby(contactId: String): String {
+        if (connectionsSuspended) return "SUSPENDED"
         if (contactId == identity.contactId) return "SELF"
         val peer = discovery.known().firstOrNull { it.contactId == contactId }
             ?: return "UNKNOWN"
@@ -2058,6 +2145,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         reason: String = "state",
         minIntervalMs: Long = 0L,
     ) {
+        if (connectionsSuspended || identityLocked) return
         if (!options.endpointRefresh || !options.iroh) return
         val now = System.currentTimeMillis()
         synchronized(endpointPublishLock) {
@@ -2071,6 +2159,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             endpointPublishJob?.cancel()
             endpointPublishJob = scope.launch(Dispatchers.IO) {
                 log("endpoint refresh: publishing ($reason)")
+                if (connectionsSuspended) return@launch
                 if (!iroh.awaitReady(15_000)) {
                     log("endpoint refresh: iroh not ready; skipping publish ($reason)")
                     return@launch
@@ -2080,10 +2169,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 // ticket and stop dialling the relay. A device whose preferred
                 // relay is unreachable needs time for the staged fallback relay
                 // to win home-relay selection, hence the longer bounded wait.
+                if (connectionsSuspended) return@launch
                 if (!iroh.awaitPublishReady(ENDPOINT_PUBLISH_READY_MS)) {
                     log("endpoint refresh: relay not attached; skipping publish ($reason)")
                     return@launch
                 }
+                if (connectionsSuspended) return@launch
                 val ticket = localIrohTicket() ?: return@launch
                 val local = localEndpointPublication(ticket) ?: return@launch
                 endpointDirectory.publishAll(local)
@@ -2159,6 +2250,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * Reopening Share reuses it until it expires.
      */
     suspend fun createPairingCode(force: Boolean = false): Result<PairingOffer> = runCatching {
+        if (connectionsSuspended) throw IOException("Connections are suspended")
         if (!force) currentPairingCode()?.let { return@runCatching it }
         if (!options.rendezvous) throw java.io.IOException("Rendezvous is disabled in settings")
         if (!options.iroh) throw java.io.IOException("Iroh is disabled in settings")
@@ -2194,6 +2286,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * such as the same Wi-Fi can still connect.
      */
     suspend fun joinShareCode(code: String): Result<ContactAddOutcome> = runCatching {
+        if (connectionsSuspended) throw IOException("Connections are suspended")
         val parsed = runCatching { InviteCode.parse(code) }.getOrElse {
             throw java.io.IOException(it.message ?: "invalid share code")
         }
@@ -2220,6 +2313,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         code: String,
         expected: InviteCode.Parsed?,
     ): Result<ContactAddOutcome> = runCatching {
+        if (connectionsSuspended) throw IOException("Connections are suspended")
         if (!options.rendezvous) throw java.io.IOException("Rendezvous is disabled in settings")
         val normalized = RendezvousClient.normalizeCode(code)
         if (!iroh.awaitReady(25_000)) throw java.io.IOException("Internet connection is not ready")
@@ -2290,6 +2384,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /** Starts a local-only hotspot and returns the code another phone can scan. */
     suspend fun startHotspot(): Result<HotspotShare> = runCatching {
+        if (connectionsSuspended) throw IOException("Connections are suspended")
         if (!hotspot.supported()) throw IOException("This phone cannot share a hotspot")
         val stationAddresses = hotspot.stationAddresses()
         val credentials = hotspot.start()
@@ -2348,6 +2443,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * long enough for the TCP dial to open.
      */
     suspend fun joinHotspot(code: String): Result<ContactAddOutcome> = runCatching {
+        if (connectionsSuspended) throw IOException("Connections are suspended")
         val invite = HotspotCode.parse(code)
             ?: throw IOException("That is not a Mithaq hotspot code")
         if (invite.contactId == identity.contactId) {
@@ -2435,6 +2531,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     suspend fun runDiagnostics(
         onProgress: ((List<DiagCheck>) -> Unit)? = null,
     ): List<DiagCheck> = withContext(Dispatchers.IO) {
+        if (connectionsSuspended) {
+            return@withContext DIAGNOSTIC_PLAN.map { (group, label) ->
+                DiagCheck(
+                    group,
+                    label,
+                    DiagStatus.SKIP,
+                    "Connections are suspended",
+                )
+            }
+        }
         val checks = java.util.concurrent.ConcurrentHashMap<String, DiagCheck>()
         val lock = Any()
         fun snapshot(): List<DiagCheck> = DIAGNOSTIC_PLAN.map { (group, label) ->
@@ -2916,6 +3022,21 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .putBoolean(KEY_USE_IROH_DISCOVERY, next.irohDiscovery)
             .putBoolean(KEY_USE_STUN, next.stun)
             .apply()
+        if (connectionsSuspended) {
+            // The shutdown switch outranks every transport option. Save the
+            // choice for the next resume without touching radios or network.
+            if (!next.stun) {
+                cancelNatAuto()
+                discardNatResult()
+            }
+            if (next.bluetoothHighPower != previous.bluetoothHighPower) {
+                ble.setHighPowerDiscovery(next.bluetoothHighPower)
+            }
+            if (!next.bluetooth && mithaqDrop) setMithaqDrop(false)
+            logConnectionOptions(next)
+            refresh()
+            return
+        }
         // Switching STUN on starts automatic measuring; switching it off stops
         // any probe that is still running.
         if (!next.stun) {
@@ -2975,7 +3096,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             connections.setIrohEnabled(next.iroh)
             if (next.iroh) {
                 scope.launch {
-                    if (iroh.awaitReady(30_000)) {
+                    if (iroh.awaitReady(30_000) && started && !identityLocked && !connectionsSuspended) {
                         connections.broadcastEndpointInfo()
                     }
                 }
@@ -2996,6 +3117,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 publishEndpointRecords()
             }
         }
+        logConnectionOptions(next)
+        refresh()
+    }
+
+    private fun logConnectionOptions(next: ConnectionOptions) {
         log(
             "settings: bluetooth=${next.bluetooth} " +
                 "bluetoothHighPower=${next.bluetoothHighPower} wifi=${next.wifi} " +
@@ -3005,14 +3131,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 "endpointRefresh=${next.endpointRefresh} " +
                 "irohDiscovery=${next.irohDiscovery} stun=${next.stun}",
         )
-        refresh()
     }
 
     fun setDiscoverable(visible: Boolean) {
         discoverable = visible
         prefs.edit().putBoolean(KEY_DISCOVERABLE, visible).apply()
         log(if (visible) "discovery: visible to nearby devices" else "discovery: hidden from nearby devices")
-        connections.setDiscoverable(visible)
+        if (!connectionsSuspended) connections.setDiscoverable(visible)
         refresh()
     }
 
@@ -3024,13 +3149,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /** One foreground tick of the nearby list: announce, expire, repaint. */
     fun nearbyTick() {
-        if (!started || identityLocked) return
+        if (!ConnectionSuspensionPolicy.connectionsAllowed(started, identityLocked, connectionsSuspended)) return
         connections.restartBluetooth()
         contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         discovery.prune(NEARBY_TTL_MS)
         scanDrop()
         refresh()
-        scope.launch { discovery.announce() }
+        scope.launch {
+            if (!connectionsSuspended) discovery.announce()
+        }
     }
 
     /**
@@ -3038,18 +3165,23 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * so it can run more often than the nearby list without broadcasting.
      */
     fun mithaqDropTick() {
-        if (!started || identityLocked) return
+        if (!ConnectionSuspensionPolicy.connectionsAllowed(started, identityLocked, connectionsSuspended)) return
         scanDrop()
     }
 
     /** Retries nearby transports after runtime permissions are granted. */
     fun retryBluetooth() {
+        if (connectionsSuspended) {
+            refresh()
+            return
+        }
         connections.restartBluetooth()
         refresh()
     }
 
     /** Connects to a Bluetooth-only peer found by the LE scan. */
     suspend fun addBluetoothPeer(tag: String): AddDeviceResult {
+        if (connectionsSuspended) return AddDeviceResult("Connections are suspended")
         val alreadyKnown = contacts.all().map { it.contactId }.toSet()
         val label = ble.freshest(tag, 60_000)?.name ?: "That device"
         var lastError = "Could not reach $label"
@@ -3086,6 +3218,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /** Adds a contact by dialing a LAN address directly (no invite code). */
     suspend fun addByHost(host: String): AddDeviceResult {
+        if (connectionsSuspended) return AddDeviceResult("Connections are suspended")
         val peer = discovery.probeHost(host) ?: return AddDeviceResult(
             "No Mithaq device answered at $host",
         )
@@ -3275,6 +3408,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /** How an app's live session is carried: direct, relayed, or none. */
     fun connectionType(contactId: String): Int {
+        if (connectionsSuspended) return AppConnectionType.NONE
         // A live stream waiting to be rebound to a new physical path has no
         // carrier right now, even if a warm backup has already become the
         // active session. Report NONE until the stream is attached again so
@@ -3304,6 +3438,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * otherwise an app that stays bound would keep a timer running for nothing.
      */
     private fun ensurePathWatcher() {
+        if (connectionsSuspended || identityLocked) return
         if (pathWatchJob?.isActive == true) {
             pathWatchSignal.trySend(Unit)
             return
@@ -3325,7 +3460,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun contactsJson(): String {
         val array = JSONArray()
-        val discoveredIds = discovery.known().mapTo(HashSet()) { it.contactId }
+        val discoveredIds = if (connectionsSuspended) {
+            emptySet()
+        } else {
+            discovery.known().mapTo(HashSet()) { it.contactId }
+        }
         contacts.all().forEach { contact ->
             val activeEndpoint = connections.activeEndpoint(contact.contactId)
             // The person name can change after the device was linked, so read
@@ -3346,7 +3485,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     .put("deviceKind", contact.deviceKind)
                     .put("removedByPeer", contact.removedByPeer)
                     .put("keyMismatch", contact.keyMismatch)
-                    .put("reachability", connections.currentReachability(contact.contactId))
+                    .put("reachability", reachability(contact.contactId))
                     .put("connectionType", connectionType(contact.contactId))
                     .put("endpoint", (activeEndpoint ?: contact.lastEndpoint)?.label() ?: JSONObject.NULL)
                     .put("nearby", contact.contactId in discoveredIds)
@@ -3390,6 +3529,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (wasVisible != visible) log("ui: ${if (visible) "visible" else "hidden"}")
         uiVisible = visible
         ble.setUiVisible(visible)
+        if (connectionsSuspended) {
+            ble.setDropMode(false)
+            clearDropCandidate()
+            return
+        }
         ble.setDropMode(mithaqDrop && visible)
         if (!visible) {
             clearDropCandidate()
@@ -3419,7 +3563,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             log("mithaqdrop: off")
             clearDropCandidate()
         }
-        ble.setDropMode(enabled && uiVisible)
+        ble.setDropMode(enabled && uiVisible && !connectionsSuspended)
         refresh()
     }
 
@@ -3429,7 +3573,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * phone does not raise a prompt.
      */
     private fun scanDrop() {
-        if (!started) return
+        if (!ConnectionSuspensionPolicy.connectionsAllowed(started, identityLocked, connectionsSuspended)) return
         if (!mithaqDrop || !uiVisible) {
             clearDropCandidate()
             return
@@ -3513,6 +3657,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * marker: both sides see the same full-screen prompt and no code is shown.
      */
     suspend fun shareDrop(tag: String): String {
+        if (connectionsSuspended) return "Connections are suspended"
         val peer = ble.freshest(tag, 15_000)
             ?: return "That device moved away"
         val known = contacts.all().firstOrNull { BleTransport.tagFor(it.publicKey) == tag }
@@ -3550,6 +3695,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     fun scan(timeoutMs: Long) {
+        if (connectionsSuspended) return
         scope.launch {
             log("discovery: manual scan for ${timeoutMs}ms")
             val found = runCatching { discovery.probe(timeoutMs) }.getOrDefault(emptyList())
@@ -3563,6 +3709,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         force: Boolean = false,
         announce: Boolean = false,
     ) {
+        if (connectionsSuspended || identityLocked) return
         log("reachability: request $contactId force=$force announce=$announce")
         publishEndpointRecords("connect", ENDPOINT_REFRESH_MIN_INTERVAL_MS)
         connections.requestReachability(contactId, force, announce)
@@ -3574,6 +3721,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * peer, so it works even if the peer is offline when the user taps.
      */
     fun requestConnection(contactId: String, drop: Boolean = false) {
+        if (connectionsSuspended || identityLocked) return
         val contact = contacts.get(contactId) ?: return
         if (contact.blocked || contact.keyMismatch) return
         if (contact.approved) {
@@ -3591,7 +3739,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
-    fun reachability(contactId: String): Int = connections.currentReachability(contactId)
+    fun reachability(contactId: String): Int = ConnectionSuspensionPolicy.reachability(
+        suspended = connectionsSuspended,
+        current = connections.currentReachability(contactId),
+        unreachable = Reachability.UNREACHABLE,
+    )
 
     // ---- Application registry --------------------------------------------------
 
@@ -3613,6 +3765,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 log("app: $appId is waiting for approval")
                 callback.onServiceState(STATE_PENDING)
             }
+            connectionsSuspended -> {
+                log("app: registered $appId v$protocolVersion (connections suspended)")
+                callback.onServiceState(STATE_UNAVAILABLE)
+            }
             else -> {
                 log("app: registered $appId v$protocolVersion")
                 callback.onServiceState(STATE_REGISTERED)
@@ -3628,7 +3784,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 }
             }
         }
-        ensurePathWatcher()
+        if (!connectionsSuspended) ensurePathWatcher()
         refresh()
     }
 
@@ -3641,11 +3797,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun registeredAppIds(): List<String> = callbacks.keys.filter { isApplicationApproved(it) }.sorted()
 
-    fun applicationState(appId: String): Int = when {
-        revokedApps.contains(appId) -> STATE_UNAVAILABLE
-        isApplicationApproved(appId) -> STATE_REGISTERED
-        else -> STATE_PENDING
-    }
+    fun applicationState(appId: String): Int = ConnectionSuspensionPolicy.applicationState(
+        suspended = connectionsSuspended,
+        revoked = revokedApps.contains(appId),
+        approved = isApplicationApproved(appId),
+        registered = STATE_REGISTERED,
+        unavailable = STATE_UNAVAILABLE,
+        pending = STATE_PENDING,
+    )
 
     fun isApplicationApproved(appId: String): Boolean =
         synchronized(approvedApps) { approvedApps.contains(appId) }
@@ -3672,7 +3831,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         prefs.edit().putLong(KEY_APP_APPROVED_AT_PREFIX + appId, now).apply()
         persistAppAccess()
         appLastActive[appId] = now
-        callbacks[appId]?.callback?.onServiceState(STATE_REGISTERED)
+        callbacks[appId]?.callback?.onServiceState(applicationState(appId))
         log("app: allowed $appId")
         connections.broadcastAvailability()
         refresh()
@@ -3792,6 +3951,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     suspend fun openStream(appId: String, contactId: String, streamName: String): Int {
+        if (connectionsSuspended) throw IOException("Connections are suspended")
         log("stream: open request app=$appId contact=$contactId")
         publishEndpointRecords("stream", ENDPOINT_REFRESH_MIN_INTERVAL_MS)
         if (!isApplicationApproved(appId)) throw IOException("app access is not approved")
@@ -3804,11 +3964,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // An explicit send must not be refused by reachability pacing left
         // over from an earlier failed dial on another network.
         var connection = connections.ensureConnection(contactId, force = true)
+        if (connectionsSuspended) throw IOException("Connections are suspended")
         if (!connection.isAlive()) {
             // A duplicate-session resolution or a failover can retire the
             // chosen link between the handshake and the first open. Dial the
             // replacement instead of failing the app's stream open.
             connection = connections.ensureConnection(contactId, force = true)
+            if (connectionsSuspended) throw IOException("Connections are suspended")
         }
         val globalId = nextStreamId.getAndIncrement()
         val token = newStreamToken()
@@ -3818,6 +3980,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (connection.isAlive()) throw error
             val replacement = connections.ensureConnection(contactId, force = true)
             replacement.openRemoteStream(appId, streamName, token)
+        }
+        if (connectionsSuspended) {
+            runCatching { connection.closeRemoteStream(remoteId) }
+            throw IOException("Connections are suspended")
         }
         val registered = registerOutgoing(
             connection,
@@ -3932,6 +4098,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         globalId: Int,
         token: Long,
     ): Int {
+        if (connectionsSuspended) {
+            runCatching { connection.closeRemoteStream(remoteId) }
+            throw IOException("Connections are suspended")
+        }
         val handle = StreamHandle(
             globalId = globalId,
             appId = appId,
@@ -3960,6 +4130,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         streamName: String,
         token: Long,
     ): Boolean {
+        if (connectionsSuspended) {
+            log("stream: rejected ${connection.contactId}/$appId (connections suspended)")
+            return false
+        }
         if (streams.values.count { it.connection === connection } >= MAX_STREAMS_PER_CONTACT) {
             log("stream: rejected ${connection.contactId}/$appId (too many streams)")
             return false
@@ -4184,6 +4358,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         previous: PeerConnection,
         current: PeerConnection,
     ) {
+        if (connectionsSuspended) return
         // The previous link is still alive as a backup. Keep every stream on
         // it while the new path is prepared, then replay from the last
         // acknowledged offset under the handle lock. Nothing is detached and
@@ -4232,7 +4407,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             it.contactId == contactId && !it.incoming && it.connection === previous
         }
         for (handle in outgoing) {
-            if (!current.isAlive()) return
+            if (connectionsSuspended || !current.isAlive()) return
             var allocated = -1
             val remote = runCatching {
                 current.openRemoteStream(handle.appId, handle.streamName, handle.token) { id ->
@@ -4301,6 +4476,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             it.remoteStreamId = -1
         }
 
+        if (connectionsSuspended) {
+            // The shutdown switch closed the session on purpose; never queue
+            // a reconnect or expiry job while connections are suspended.
+            (incoming + outgoing).forEach { closeStreamHandle(it, "connections suspended") }
+            connections.setReachability(contactId, Reachability.UNREACHABLE)
+            refresh()
+            notifyAppConnectionType(contactId)
+            return
+        }
         if (incoming.isNotEmpty()) scheduleInboundExpiry(contactId)
         if (outgoing.isNotEmpty()) scheduleRebind(contactId)
         if (incoming.isNotEmpty() || outgoing.isNotEmpty()) {
@@ -4323,6 +4507,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * path is found, they close after the same grace period as outbound ones.
      */
     private fun scheduleInboundExpiry(contactId: String) {
+        if (connectionsSuspended) return
         inboundExpiryJobs.computeIfAbsent(contactId) {
             scope.launch {
                 try {
@@ -4359,6 +4544,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * keep the same stream ID and reader throughout.
      */
     private fun scheduleRebind(contactId: String) {
+        if (connectionsSuspended) return
         reconnectJobs.computeIfAbsent(contactId) {
             scope.launch {
                 try {
@@ -4473,6 +4659,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     override fun onReachability(contactId: String, code: Int) {
+        if (connectionsSuspended) {
+            notifyAppConnectionType(contactId)
+            callbacks.values.forEach { app ->
+                runCatching {
+                    app.callback.onContactChanged(contactId, Reachability.UNREACHABLE)
+                }
+            }
+            return
+        }
         refresh()
         // A new session may have just become active; let a parked watcher wake.
         ensurePathWatcher()
@@ -4630,11 +4825,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             tcpPort = transport.port,
             contacts = contactViews,
             contactGroups = contactGroups,
-            discovered = discovery.known(),
+            discovered = if (connectionsSuspended) emptyList() else discovery.known(),
             nearbyVisible = discoverable,
             registeredApps = apps,
             apps = appViews(),
-            bluetoothPeers = run {
+            bluetoothPeers = if (connectionsSuspended) emptyList() else run {
                 val known = contacts.all().associateBy { BleTransport.tagFor(it.publicKey) }
                 ble.peers()
                     .sortedByDescending { it.lastSeenEpochMs }
@@ -4665,6 +4860,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             mithaqDrop = mithaqDrop,
             dropCandidate = dropCandidate,
             pendingGrouping = pendingGrouping,
+            identityLocked = identityLocked,
+            connectionsSuspended = connectionsSuspended,
         )
     }
 
@@ -4693,6 +4890,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         dropCandidate = dropCandidate,
         pendingGrouping = pendingGrouping,
         identityLocked = identityLocked,
+        connectionsSuspended = connectionsSuspended,
     )
 
     companion object {
@@ -4742,6 +4940,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val TCP_ENDPOINTS_TTL_MS = 10_000L
         private const val KEY_DISCOVERABLE = "discoverable"
         private const val KEY_IDENTITY_LOCKED = "identityLocked"
+        private const val KEY_CONNECTIONS_SUSPENDED = "connectionsSuspended"
         private const val KEY_MITHAQ_DROP = "mithaqDrop"
         private const val KEY_PHOTO_SYNC = "photo_sync"
         private const val KEY_USE_BLUETOOTH = "useBluetooth"
