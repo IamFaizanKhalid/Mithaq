@@ -585,14 +585,23 @@ responder one DH. Mithaq therefore rejects it cheaply:
   quiet when the repository has no published release (HTTP 404).
 - A newer release downloads `app-release.apk` first, falling back to
   `app-debug.apk`. The APK is downloaded to `filesDir/updates/` over HTTPS,
-  validated for package name and version, then handed to Android's package
-  installer through a FileProvider URI. Android does not permit silent
-  installs for a normal sideloaded app, so the system installer confirmation
-  remains required. If Mithaq is in the foreground it opens the installer (or
-  the "install unknown apps" settings screen first); in the background it
-  posts a high-priority install notification and asks again when the app is
-  opened. There is no update network check while the universal shutdown
-  switch is on.
+  validated for package name and version, and kept until it is installed (the
+  running app version catches up) or a newer release replaces it. A failed
+  download never deletes the previously downloaded APK. Updates are not
+  network-checked while the universal shutdown switch is on.
+- The install-unknown-apps permission is requested on app open in the same
+  startup sequence as battery optimization and display-over-other-apps, and
+  appears as a persistent permission banner while off.
+- Mithaq first attempts a background `PackageInstaller` session with
+  `USER_ACTION_NOT_REQUIRED` and `UpdateInstallReceiver`. Android only honors
+  silent self-install for privileged/device-owner installers, so a normal
+  sideloaded build receives `STATUS_PENDING_USER_ACTION`. Mithaq then opens
+  the system confirmation when a foreground activity exists (or when overlay
+  permission allows a background launch), otherwise falls back to an ongoing
+  high-priority notification. While the APK remains uninstalled, a persisted
+  30-minute reminder job retries the background install and re-alerts the
+  notification, and opening Mithaq shows an install dialog plus the
+  installer/permission flow. There is no "never ask again" state.
 - Update checks and installer actions are appended to the same seven-day app
   log shared by `Share app logs`.
 

@@ -83,16 +83,18 @@ internal fun PermissionBanners(
     nearbyMissing: Boolean,
     batteryOptimized: Boolean,
     overlaysAllowed: Boolean,
+    installAllowed: Boolean,
     backgroundRunNeeded: Boolean,
     onAllowNotifications: () -> Unit,
     onAllowNearby: () -> Unit,
     onDisableBatteryOptimization: () -> Unit,
     onAllowOverlays: () -> Unit,
+    onAllowInstall: () -> Unit,
     onOpenBackgroundSettings: () -> Unit,
     onDismissBackgroundGuidance: () -> Unit,
 ) {
     if (!notificationMissing && !nearbyMissing && !batteryOptimized &&
-        overlaysAllowed && !backgroundRunNeeded
+        overlaysAllowed && installAllowed && !backgroundRunNeeded
     ) {
         return
     }
@@ -131,6 +133,14 @@ internal fun PermissionBanners(
                 detail = "Connection request pop-ups cannot appear over other apps.",
                 actionLabel = "Allow",
                 onAction = onAllowOverlays,
+            )
+        }
+        if (!installAllowed) {
+            PermissionBanner(
+                title = "Install app permission is off",
+                detail = "Downloaded Mithaq updates cannot be installed until this is allowed.",
+                actionLabel = "Allow",
+                onAction = onAllowInstall,
             )
         }
         if (nearbyMissing) {

@@ -26,7 +26,11 @@ class UpdateCheckJobService : JobService() {
         stopped = wasStopped
         work = jobScope.launch {
             try {
-                UpdateManager.runPeriodicCheck(applicationContext)
+                if (params.jobId == UpdateManager.REMINDER_JOB_ID) {
+                    UpdateManager.runInstallReminder(applicationContext)
+                } else {
+                    UpdateManager.runPeriodicCheck(applicationContext)
+                }
             } finally {
                 if (!wasStopped.get()) {
                     jobFinished(params, false)

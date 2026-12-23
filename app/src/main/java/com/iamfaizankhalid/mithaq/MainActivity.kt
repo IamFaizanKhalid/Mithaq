@@ -320,6 +320,7 @@ internal fun MithaqApp(
     onOpenContactHandled: () -> Unit = {},
 ) {
     val state by engine.state.collectAsStateWithLifecycle()
+    val updateState by UpdateManager.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -335,6 +336,7 @@ internal fun MithaqApp(
     var qrBaseline by remember { mutableStateOf(emptySet<String>()) }
     var contactNav by remember { mutableStateOf<List<ContactDestination>>(emptyList()) }
     var dismissedAccess by rememberSaveable { mutableStateOf<String?>(null) }
+    var updatePromptDismissed by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showInternet by remember { mutableStateOf(false) }
     var showBluetoothSettings by remember { mutableStateOf(false) }
@@ -346,6 +348,10 @@ internal fun MithaqApp(
     var pendingImport by remember { mutableStateOf(false) }
     fun notify(text: String) {
         scope.launch { snackbar.showSnackbar(text) }
+    }
+
+    LaunchedEffect(updateState.availableVersion) {
+        updatePromptDismissed = false
     }
 
     LaunchedEffect(openContactId, state.contacts) {
@@ -366,6 +372,7 @@ internal fun MithaqApp(
     var missingPermissions by remember { mutableStateOf(missingCorePermissions(context)) }
     var batteryOptimized by remember { mutableStateOf(!isIgnoringBatteryOptimizations(context)) }
     var overlaysAllowed by remember { mutableStateOf(canDrawOverlays(context)) }
+    var installAllowed by remember { mutableStateOf(canInstallPackages(context)) }
     val permissionPrefs = remember {
         context.getSharedPreferences("mithaq_permissions", android.content.Context.MODE_PRIVATE)
     }
@@ -378,6 +385,19 @@ internal fun MithaqApp(
         missingPermissions = missingCorePermissions(context)
         batteryOptimized = !isIgnoringBatteryOptimizations(context)
         overlaysAllowed = canDrawOverlays(context)
+        installAllowed = canInstallPackages(context)
+    }
+    fun promptInstallPermissionIfNeeded() {
+        // While an update is already downloaded the install dialog asks for
+        // this permission in context, so avoid opening the same screen twice.
+        if (!canInstallPackages(context) &&
+            updateState.phase != UpdateManager.UpdatePhase.READY
+        ) {
+            awaitingSystemSetting = "install"
+            openInstallPermissionSettings(context)
+        } else {
+            awaitingSystemSetting = null
+        }
     }
     fun promptSystemSettings() {
         if (!isIgnoringBatteryOptimizations(context)) {
@@ -387,7 +407,7 @@ internal fun MithaqApp(
             awaitingSystemSetting = "overlay"
             openOverlaySettings(context)
         } else {
-            awaitingSystemSetting = null
+            promptInstallPermissionIfNeeded()
         }
     }
     val startupPermissions = rememberLauncherForActivityResult(
@@ -414,19 +434,32 @@ internal fun MithaqApp(
                     when (awaitingSystemSetting) {
                         "battery" -> {
                             awaitingSystemSetting = null
-                            if (isIgnoringBatteryOptimizations(context) && !canDrawOverlays(context)) {
-                                awaitingSystemSetting = "overlay"
-                                openOverlaySettings(context)
+                            if (isIgnoringBatteryOptimizations(context)) {
+                                if (!canDrawOverlays(context)) {
+                                    awaitingSystemSetting = "overlay"
+                                    openOverlaySettings(context)
+                                } else {
+                                    promptInstallPermissionIfNeeded()
+                                }
                             }
                         }
-                        "overlay", "manual" -> awaitingSystemSetting = null
+                        "overlay" -> {
+                            awaitingSystemSetting = null
+                            if (canDrawOverlays(context)) {
+                                promptInstallPermissionIfNeeded()
+                            }
+                        }
+                        "install", "manual" -> awaitingSystemSetting = null
                         else -> if (!promptedThisForeground) {
                             promptedThisForeground = true
                             startStartupPrompts()
                         }
                     }
                 }
-                Lifecycle.Event.ON_STOP -> promptedThisForeground = false
+                Lifecycle.Event.ON_STOP -> {
+                    promptedThisForeground = false
+                    updatePromptDismissed = false
+                }
                 else -> Unit
             }
         }
@@ -1010,6 +1043,7 @@ internal fun MithaqApp(
                 nearbyMissing = nearbyPermissionsMissing(context),
                 batteryOptimized = batteryOptimized,
                 overlaysAllowed = overlaysAllowed,
+                installAllowed = installAllowed,
                 backgroundRunNeeded = needsBackgroundRunGuidance() &&
                     !backgroundGuidanceDismissed,
                 onAllowNotifications = {
@@ -1027,6 +1061,10 @@ internal fun MithaqApp(
                 onAllowOverlays = {
                     awaitingSystemSetting = "overlay"
                     openOverlaySettings(context)
+                },
+                onAllowInstall = {
+                    awaitingSystemSetting = "install"
+                    openInstallPermissionSettings(context)
                 },
                 onOpenBackgroundSettings = {
                     awaitingSystemSetting = "manual"
@@ -1478,6 +1516,37 @@ internal fun MithaqApp(
                         notify("$pendingLabel blocked")
                     }) { Text("Block") }
                 }
+            },
+        )
+    }
+
+    if (updateState.phase == UpdateManager.UpdatePhase.READY &&
+        !updatePromptDismissed && !showRestore && !state.identityLocked
+    ) {
+        val version = updateState.availableVersion.orEmpty()
+        AlertDialog(
+            onDismissRequest = { updatePromptDismissed = true },
+            title = {
+                Text(
+                    if (version.isBlank()) {
+                        "Update ready to install"
+                    } else {
+                        "Mithaq $version is ready to install"
+                    },
+                )
+            },
+            text = {
+                Text(
+                    "The update has been downloaded. Install it now to keep Mithaq up to date.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    activity?.let { UpdateManager.promptInstallNow(it) }
+                }) { Text("Install") }
+            },
+            dismissButton = {
+                TextButton(onClick = { updatePromptDismissed = true }) { Text("Later") }
             },
         )
     }
