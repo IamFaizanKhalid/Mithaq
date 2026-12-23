@@ -19,7 +19,8 @@ import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
 object MithaqNotifier {
     const val CHANNEL_ACCESS = "app_access"
     const val CHANNEL_DEVICE_CHANGES = "device_changes"
-    const val CHANNEL_SERVICE = "service"
+    const val CHANNEL_SERVICE = "service_min"
+    private const val CHANNEL_SERVICE_LEGACY = "service"
 
     const val SERVICE_NOTIFICATION_ID = 1001
 
@@ -45,12 +46,19 @@ object MithaqNotifier {
             NotificationChannel(
                 CHANNEL_SERVICE,
                 "Mithaq service",
-                NotificationManager.IMPORTANCE_LOW,
+                NotificationManager.IMPORTANCE_MIN,
             ).apply {
                 description = "Keeps Mithaq available in the background"
                 setShowBadge(false)
+                enableVibration(false)
+                setSound(null, null)
             },
         )
+        // Importance cannot be lowered on an existing channel, so move off
+        // the old low-importance service channel instead of updating it.
+        if (manager.getNotificationChannel(CHANNEL_SERVICE_LEGACY) != null) {
+            manager.deleteNotificationChannel(CHANNEL_SERVICE_LEGACY)
+        }
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_ACCESS,
@@ -85,12 +93,11 @@ object MithaqNotifier {
         )
         return NotificationCompat.Builder(context, CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_mithaq_notification)
-            .setColor(ContextCompat.getColor(context, R.color.ic_launcher_background))
-            .setContentTitle("Mithaq is running")
             .setShowWhen(false)
             .setContentIntent(pending)
             .setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build()
     }
