@@ -3,9 +3,6 @@ package com.iamfaizankhalid.mithaq.core.contacts
 import android.content.Context
 import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
-import com.iamfaizankhalid.mithaq.core.identity.KeyRotation
-import com.iamfaizankhalid.mithaq.core.identity.toJson
-import com.iamfaizankhalid.mithaq.core.identity.verifyRotationChain
 import com.iamfaizankhalid.mithaq.core.net.isGlobalIpv6Host
 import com.iamfaizankhalid.mithaq.core.util.sha256
 import org.json.JSONArray
@@ -16,17 +13,19 @@ data class Endpoint(val host: String, val port: Int) {
     fun label(): String = if (host.contains(':')) "[$host]:$port" else "$host:$port"
 }
 
-/** A key this contact used before a signed rotation. Kept forever. */
+/**
+ * A key this contact used before a key change. It stays on the device only
+ * until the user dismisses the key-change notice and is never usable for a
+ * connection once it has been replaced.
+ */
 data class PreviousKey(
     val contactId: String,
     val publicKey: ByteArray,
     val signingKey: ByteArray? = null,
-    val seq: Long = 0L,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("contactId", contactId)
         .put("publicKey", Base64.encodeToString(publicKey, Base64.NO_WRAP))
-        .put("seq", seq)
         .apply {
             signingKey?.let { put("signingKey", Base64.encodeToString(it, Base64.NO_WRAP)) }
         }
@@ -42,12 +41,12 @@ data class PreviousKey(
                 .takeIf { it.isNotEmpty() }
                 ?.let { Base64.decode(it, Base64.NO_WRAP) }
                 ?.takeIf { it.size == 32 }
-            PreviousKey(contactId, publicKey, signing, json.optLong("seq", 0L))
+            PreviousKey(contactId, publicKey, signing)
         }.getOrNull()
     }
 }
 
-/** Informational notice shown after a signed identity move was applied. */
+/** Informational notice shown after a contact announced a new identity key. */
 data class RotationNotice(
     val oldContactId: String,
     val newContactId: String,
@@ -79,26 +78,30 @@ data class Contact(
     val contactId: String,
     val displayName: String,
     val publicKey: ByteArray,
-    /** Ed25519 public key used to verify signed identity moves. */
+    /** Ed25519 public key used to verify this contact's endpoint records. */
     val signingKey: ByteArray? = null,
-    /** Current rotation sequence of the contact's identity. */
-    val rotationSeq: Long = 0L,
-    /** Keys the contact retired by signed rotation. Never deleted. */
+    /**
+     * Old keys this contact used before a key change. Kept only until the
+     * user dismisses the key-change notice, then deleted. Never accepted for
+     * connections.
+     */
     val previousKeys: List<PreviousKey> = emptyList(),
-    /** Signed moves this device applied to this contact, oldest first. */
-    val rotationChain: List<KeyRotation> = emptyList(),
-    /** Latest applied move, shown once as an informational notice. */
+    /** Latest key change, shown once as an informational notice. */
     val rotationNotice: RotationNotice? = null,
-    /** A competing successor was seen for the same sequence. */
-    val rotationConflict: Boolean = false,
     /** The device-change notification was already posted for this notice. */
     val rotationAlerted: Boolean = false,
     /** The notification was dismissed or skipped; show a list pill until reviewed. */
     val rotationPill: Boolean = false,
     /**
-     * Local marker: this contact knew our previous identity before a restore,
-     * so the next handshake carries our signed move and uses the old id in
-     * the prologue.
+     * Local identity key pair this contact last knew and connected with.
+     * Null means the current identity key. After a restore this can point at
+     * an older key pair in [com.iamfaizankhalid.mithaq.core.identity.Identity.previousKeys].
+     */
+    val knownLocalKeyId: String? = null,
+    /**
+     * Local marker: this contact knew an older identity key pair before a
+     * restore, so the next handshake uses that old pair and announces the
+     * current key.
      */
     val awaitingMyRotation: Boolean = false,
     /** Consecutive failed attempts to tell this contact about our new identity. */
@@ -161,18 +164,16 @@ data class Contact(
         .put("contactId", contactId)
         .put("displayName", displayName)
         .put("publicKey", Base64.encodeToString(publicKey, Base64.NO_WRAP))
-        .put("rotationSeq", rotationSeq)
-        .put("rotationConflict", rotationConflict)
         .put("rotationAlerted", rotationAlerted)
         .put("rotationPill", rotationPill)
         .put("awaitingMyRotation", awaitingMyRotation)
         .put("myRotationAttempts", myRotationAttempts)
         .put("myRotationNextAttemptAt", myRotationNextAttemptAtEpochMs)
         .put("previousKeys", JSONArray().apply { previousKeys.forEach { put(it.toJson()) } })
-        .put("rotationChain", JSONArray().apply { rotationChain.forEach { put(it.toJson()) } })
         .apply {
             signingKey?.let { put("signingKey", Base64.encodeToString(it, Base64.NO_WRAP)) }
             rotationNotice?.let { put("rotationNotice", it.toJson()) }
+            knownLocalKeyId?.takeIf { it.isNotBlank() }?.let { put("knownLocalKeyId", it) }
         }
         .put("addedAt", addedAtEpochMs)
         .put("blocked", blocked)
@@ -221,9 +222,8 @@ data class Contact(
         displayName = displayName,
         publicKey = publicKey,
         signingKey = signingKey,
-        rotationSeq = rotationSeq,
-        previousKeys = previousKeys,
-        rotationChain = rotationChain,
+        knownLocalKeyId = knownLocalKeyId,
+        awaitingMyRotation = awaitingMyRotation,
         addedAtEpochMs = addedAtEpochMs,
         blocked = blocked,
         alias = alias,
@@ -248,24 +248,18 @@ data class Contact(
                     .takeIf { it.isNotEmpty() }
                     ?.let { runCatching { Base64.decode(it, Base64.NO_WRAP) }.getOrNull() }
                     ?.takeIf { it.size == 32 },
-                rotationSeq = json.optLong("rotationSeq", 0L),
                 previousKeys = runCatching {
                     val array = json.optJSONArray("previousKeys") ?: JSONArray()
                     (0 until array.length()).mapNotNull { index ->
                         array.optJSONObject(index)?.let(PreviousKey::fromJson)
                     }
                 }.getOrDefault(emptyList()),
-                rotationChain = runCatching {
-                    val array = json.optJSONArray("rotationChain") ?: JSONArray()
-                    (0 until array.length()).mapNotNull { index ->
-                        array.optJSONObject(index)?.let(KeyRotation::fromJson)
-                    }
-                }.getOrDefault(emptyList()),
                 rotationNotice = json.optJSONObject("rotationNotice")
                     ?.let(RotationNotice::fromJson),
-                rotationConflict = json.optBoolean("rotationConflict", false),
                 rotationAlerted = json.optBoolean("rotationAlerted", false),
                 rotationPill = json.optBoolean("rotationPill", false),
+                knownLocalKeyId = json.optString("knownLocalKeyId")
+                    .takeIf { it.isNotBlank() },
                 awaitingMyRotation = json.optBoolean("awaitingMyRotation", false),
                 myRotationAttempts = json.optInt("myRotationAttempts", 0),
                 myRotationNextAttemptAtEpochMs = json.optLong("myRotationNextAttemptAt", 0L),
@@ -414,7 +408,7 @@ class ContactStore private constructor(
         onChange()
     }
 
-    /** Removes every contact and every local-removal tombstone. */
+    /** Removes every contact and every local-removal record. */
     fun clearAll() {
         synchronized(lock) {
             contacts.clear()
@@ -450,9 +444,9 @@ class ContactStore private constructor(
     /** Stores a previously unknown signing key without touching other state. */
     /**
      * Learns a contact's Ed25519 signing key when none is stored yet. An
-     * existing key is never overwritten here: changing it requires a signed
-     * rotation chain (see [applyRotationChain]). Returns false when the offered
-     * key conflicts with the stored one.
+     * existing key is never overwritten here: changing identity goes through
+     * [applyKeyChange] after the old key authenticated the connection. Returns
+     * false when the offered key conflicts with the stored one.
      */
     fun setSigningKey(contactId: String, signingKey: ByteArray?): Boolean {
         if (signingKey == null || signingKey.size != 32) return true
@@ -939,11 +933,16 @@ class ContactStore private constructor(
      * keys for reference but is never dialled or trusted until paired fresh.
      * Existing active contacts are never downgraded, and a restored active
      * entry upgrades an existing unpaired one.
+     *
+     * [defaultKnownLocalKeyId] is the backed-up local identity key that a
+     * contact without an explicit [Contact.knownLocalKeyId] last knew.
      */
     fun restoreFromBackup(
         array: JSONArray,
         unpaired: Boolean,
         awaitingMyRotation: Boolean = false,
+        defaultKnownLocalKeyId: String? = null,
+        legacyAwaitingKnownLocalKeyId: String? = null,
     ): Int {
         var changed = 0
         synchronized(lock) {
@@ -953,6 +952,15 @@ class ContactStore private constructor(
                 if (!ContactId.isWellFormed(parsed.contactId)) continue
                 if (parsed.publicKey.size != 32) continue
                 if (ContactId.fromPublicKey(parsed.publicKey) != parsed.contactId) continue
+                val knownKeyId = if (unpaired) {
+                    null
+                } else {
+                    parsed.knownLocalKeyId ?: if (parsed.awaitingMyRotation) {
+                        legacyAwaitingKnownLocalKeyId ?: defaultKnownLocalKeyId
+                    } else {
+                        defaultKnownLocalKeyId
+                    }
+                }
                 val existing = contacts[parsed.contactId]
                 if (existing != null) {
                     if (unpaired) continue
@@ -961,10 +969,11 @@ class ContactStore private constructor(
                         parsed.copy(
                             unpaired = false,
                             approved = true,
+                            previousKeys = emptyList(),
                             rotationNotice = null,
-                            rotationConflict = false,
                             rotationAlerted = false,
                             rotationPill = false,
+                            knownLocalKeyId = knownKeyId,
                             awaitingMyRotation = awaitingMyRotation,
                             myRotationAttempts = 0,
                             myRotationNextAttemptAtEpochMs = 0L,
@@ -983,13 +992,11 @@ class ContactStore private constructor(
                         requestQueued = false,
                         removedByPeer = false,
                         signingKey = null,
-                        rotationSeq = 0L,
                         previousKeys = emptyList(),
-                        rotationChain = emptyList(),
                         rotationNotice = null,
-                        rotationConflict = false,
                         rotationAlerted = false,
                         rotationPill = false,
+                        knownLocalKeyId = null,
                         awaitingMyRotation = false,
                         myRotationAttempts = 0,
                         myRotationNextAttemptAtEpochMs = 0L,
@@ -1006,10 +1013,11 @@ class ContactStore private constructor(
                     parsed.copy(
                         unpaired = false,
                         approved = true,
+                        previousKeys = emptyList(),
                         rotationNotice = null,
-                        rotationConflict = false,
                         rotationAlerted = false,
                         rotationPill = false,
+                        knownLocalKeyId = knownKeyId,
                         awaitingMyRotation = awaitingMyRotation,
                         myRotationAttempts = 0,
                         myRotationNextAttemptAtEpochMs = 0L,
@@ -1024,198 +1032,112 @@ class ContactStore private constructor(
         return changed
     }
 
-    /**
-     * Finds a contact by its current id or by any retired id it used before a
-     * signed rotation. The retired ids stay resolvable forever so a late
-     * handshake can still be routed and answered with the proof of the move.
-     */
-    fun resolve(contactId: String): Contact? = synchronized(lock) {
-        contacts[contactId] ?: contacts.values.firstOrNull { contact ->
-            contact.previousKeys.any { it.contactId == contactId } ||
-                contact.rotationChain.any { it.from == contactId }
+    /** Finds a contact by its current ContactID. */
+    fun resolve(contactId: String): Contact? = synchronized(lock) { contacts[contactId] }
+
+    /** Finds the contact whose old key matches [publicKey], if any. */
+    fun findRetiredKey(publicKey: ByteArray): Contact? = synchronized(lock) {
+        contacts.values.firstOrNull { contact ->
+            !contact.unpaired && contact.previousKeys.any { it.publicKey.contentEquals(publicKey) }
         }
     }
 
-    /** Returns the contact and the retired key entry matching [contactId]. */
-    fun resolvedRetiredKey(contactId: String, key: ByteArray): Pair<Contact, PreviousKey>? =
-        synchronized(lock) {
-            for (contact in contacts.values) {
-                if (contact.unpaired) continue
-                val retired = contact.previousKeys.firstOrNull {
-                    it.contactId == contactId && it.publicKey.contentEquals(key)
-                }
-                if (retired != null) return@synchronized contact to retired
-            }
-            null
+    /** Finds a contact that still stores [contactId] as an old, retired key. */
+    fun findRetiredContactId(contactId: String): Contact? = synchronized(lock) {
+        contacts.values.firstOrNull { contact ->
+            !contact.unpaired && contact.previousKeys.any { it.contactId == contactId }
         }
-
-    /**
-     * Verifies a signed move chain presented by [knownContactId]'s device and
-     * replaces the stored key with the proven current key. The old key becomes
-     * a tombstone in [Contact.previousKeys] and is never removed.
-     *
-     * Returns the updated contact on success, including when the chain only
-     * confirms the key already stored. Invalid, unsigned or skipped chains are
-     * rejected so the caller can fall back to a normal pairing request.
-     */
-    /**
-     * Applies a signed move chain when the initiator's routing prefix is its
-     * immediate predecessor id, which may not be an id this contact book has
-     * seen yet. The chain itself starts at some ancestor; find the single
-     * stored contact that can verify it and update that record.
-     */
-    fun applyRotationChain(remoteKey: ByteArray, chain: List<KeyRotation>): Contact? {
-        if (chain.isEmpty() || remoteKey.size != 32) return null
-        val presentedId = ContactId.fromPublicKey(remoteKey)
-        val last = chain.last()
-        // A restored device dials once with the key it had before the restore
-        // (the "from" key of the last move) and presents the signed moves to
-        // its new key. A device that already moved dials with the new key.
-        val targetId = when {
-            last.to == presentedId -> presentedId
-            last.from == presentedId -> last.to
-            else -> return null
-        }
-        val candidate = synchronized(lock) {
-            val matches = contacts.values.filter { contact ->
-                if (contact.unpaired || !contact.approved || contact.signingKey == null) {
-                    return@filter false
-                }
-                val verifiesFromCurrent = verifyRotationChain(
-                    chain = chain,
-                    knownContactId = contact.contactId,
-                    knownSigningKey = contact.signingKey,
-                    knownSeq = contact.rotationSeq,
-                )?.lastOrNull()?.to == targetId
-                if (verifiesFromCurrent) return@filter true
-                // A competing restore may present a chain that forks from a
-                // key this contact has already retired. Match the contact by
-                // its history so applyRotationChain can flag the conflict and
-                // reject it instead of letting it pass as an unknown peer.
-                chain.any { record ->
-                    record.from == contact.contactId ||
-                        contact.previousKeys.any { it.contactId == record.from } ||
-                        contact.rotationChain.any { it.from == record.from }
-                }
-            }
-            if (matches.size == 1) matches.single().contactId else null
-        } ?: return null
-        return applyRotationChain(candidate, last.toPublicKey, chain)
     }
 
-    fun applyRotationChain(
+    /**
+     * Adopts a new identity key announced by a contact over a handshake that
+     * was authenticated with the key we already trust. The old key is kept
+     * only until the user dismisses the key-change notice, then deleted.
+     */
+    fun applyKeyChange(
         knownContactId: String,
-        remoteKey: ByteArray,
-        chain: List<KeyRotation>,
+        newPublicKey: ByteArray,
+        newSigningKey: ByteArray? = null,
     ): Contact? {
-        if (chain.isEmpty()) return null
+        if (newPublicKey.size != 32) return null
+        val newId = ContactId.fromPublicKey(newPublicKey)
         var result: Contact? = null
-        var noticeChanged = false
         synchronized(lock) {
-            val existing = contacts[knownContactId]
-                ?: contacts.values.firstOrNull { contact ->
-                    contact.previousKeys.any { it.contactId == knownContactId } ||
-                        contact.rotationChain.any { it.from == knownContactId }
-                }
-                ?: return@synchronized
+            val existing = contacts[knownContactId] ?: return@synchronized
             if (existing.unpaired) return@synchronized
-            if (remoteKey.contentEquals(existing.publicKey)) {
+            if (newId == existing.contactId) {
                 result = existing
                 return@synchronized
             }
             if (!existing.approved) return@synchronized
-            val signingKey = existing.signingKey ?: return@synchronized
-            // A different successor with the same or older sequence is a
-            // conflict (for example two restores of one backup). Never
-            // silently replace the current key; flag it for the user.
-            val conflict = chain.any { record ->
-                record.seq <= existing.rotationSeq &&
-                    record.to != existing.contactId &&
-                    existing.rotationChain.none { it == record } &&
-                    (existing.previousKeys.any { it.contactId == record.from } ||
-                        existing.rotationChain.any { it.from == record.from })
-            }
-            if (conflict) {
-                if (!existing.rotationConflict || existing.rotationAlerted) {
-                    val updated = existing.copy(
-                        rotationConflict = true,
-                        rotationAlerted = false,
-                        rotationPill = false,
-                    )
-                    contacts[updated.contactId] = updated
-                    noticeChanged = true
-                    persist()
-                }
-                // Reject the competing successor; the user decides manually.
+            if (contacts.containsKey(newId)) return@synchronized
+            if (existing.previousKeys.any { it.publicKey.contentEquals(newPublicKey) }) {
                 return@synchronized
             }
-            val accepted = verifyRotationChain(
-                chain = chain,
-                knownContactId = existing.contactId,
-                knownSigningKey = signingKey,
-                knownSeq = existing.rotationSeq,
-            ) ?: return@synchronized
-            val last = accepted.last()
-            if (last.to != ContactId.fromPublicKey(remoteKey)) return@synchronized
-            if (contacts.containsKey(last.to) && last.to != existing.contactId) return@synchronized
-            var cursor = existing
-            val tombstones = existing.previousKeys.toMutableList()
-            for (record in accepted) {
-                if (tombstones.none { it.contactId == cursor.contactId }) {
-                    tombstones += PreviousKey(
-                        contactId = cursor.contactId,
-                        publicKey = cursor.publicKey,
-                        signingKey = cursor.signingKey,
-                        seq = cursor.rotationSeq,
-                    )
+            // A key that was already retired by any contact can never become
+            // current again; that would be a rollback to a replaced key.
+            if (contacts.values.any { contact ->
+                    contact.previousKeys.any {
+                        it.contactId == newId || it.publicKey.contentEquals(newPublicKey)
+                    }
                 }
-                cursor = cursor.copy(
-                    contactId = record.to,
-                    publicKey = record.toPublicKey,
-                    signingKey = record.toSigningKey,
-                    rotationSeq = record.seq,
-                    previousKeys = tombstones.toList(),
-                    rotationChain = cursor.rotationChain + record,
+            ) {
+                return@synchronized
+            }
+            if (contacts.values.any { it !== existing && it.contactId == newId }) {
+                return@synchronized
+            }
+            val signing = newSigningKey?.takeIf { it.size == 32 }?.copyOf()
+                ?: return@synchronized
+            val oldKey = PreviousKey(
+                contactId = existing.contactId,
+                publicKey = existing.publicKey.copyOf(),
+                signingKey = existing.signingKey?.copyOf(),
+            )
+            val updated = normalizePerson(
+                existing.copy(
+                    contactId = newId,
+                    publicKey = newPublicKey.copyOf(),
+                    signingKey = signing,
+                    previousKeys = existing.previousKeys + oldKey,
                     rotationNotice = RotationNotice(
-                        oldContactId = record.from,
-                        newContactId = record.to,
-                        oldFingerprint = fingerprintOf(cursor.publicKey),
-                        newFingerprint = fingerprintOf(record.toPublicKey),
+                        oldContactId = existing.contactId,
+                        newContactId = newId,
+                        oldFingerprint = fingerprintOf(existing.publicKey),
+                        newFingerprint = fingerprintOf(newPublicKey),
                         atEpochMs = System.currentTimeMillis(),
                     ),
-                    rotationConflict = false,
                     rotationAlerted = false,
                     rotationPill = false,
                     irohTicket = null,
                     lastEndpoint = null,
                     requestEndpoint = null,
                     requestTransport = null,
-                )
-            }
+                ),
+            )
             contacts.remove(existing.contactId)
-            // Drop any stale duplicate created for an intermediate key.
-            for (record in accepted.dropLast(1)) {
-                if (record.to != existing.contactId) contacts.remove(record.to)
-            }
-            val updated = normalizePerson(cursor)
-            contacts[updated.contactId] = updated
+            contacts[newId] = updated
             persist()
             result = updated
         }
-        if (result != null || noticeChanged) onChange()
+        if (result != null) onChange()
         return result
     }
 
+    /**
+     * Dismisses the key-change notice and deletes the contact's old key from
+     * this device.
+     */
     fun dismissRotationNotice(contactId: String) {
         val existing = get(contactId) ?: return
-        if (existing.rotationNotice == null && !existing.rotationConflict &&
-            !existing.rotationAlerted && !existing.rotationPill
+        if (existing.rotationNotice == null && !existing.rotationAlerted &&
+            !existing.rotationPill && existing.previousKeys.isEmpty()
         ) return
         synchronized(lock) {
             val current = contacts[contactId] ?: return
             contacts[contactId] = current.copy(
+                previousKeys = emptyList(),
                 rotationNotice = null,
-                rotationConflict = false,
                 rotationAlerted = false,
                 rotationPill = false,
             )
@@ -1230,7 +1152,7 @@ class ContactStore private constructor(
         synchronized(lock) {
             val existing = contacts[contactId] ?: return
             if (existing.rotationAlerted) return
-            if (existing.rotationNotice == null && !existing.rotationConflict) return
+            if (existing.rotationNotice == null) return
             contacts[contactId] = existing.copy(rotationAlerted = true)
             persist()
             changed = true
@@ -1244,7 +1166,7 @@ class ContactStore private constructor(
         synchronized(lock) {
             val existing = contacts[contactId] ?: return
             if (existing.rotationPill) return
-            if (existing.rotationNotice == null && !existing.rotationConflict) return
+            if (existing.rotationNotice == null) return
             contacts[contactId] = existing.copy(rotationPill = true)
             persist()
             changed = true
@@ -1253,25 +1175,32 @@ class ContactStore private constructor(
     }
 
     /**
-     * Marks every known contact as still knowing the identity this device had
-     * before a restore, so the next handshake carries the signed move.
+     * Marks every known contact as still knowing an older local identity key
+     * after a restore. Contacts that already have a recorded key keep it;
+     * the rest last knew [defaultKnownLocalKeyId] (the identity before the
+     * restore).
      */
-    fun markAllAwaitingMyRotation() {
+    fun markAllAwaitingMyRotation(
+        defaultKnownLocalKeyId: String? = null,
+        legacyAwaitingLocalKeyId: String? = null,
+    ) {
         var changed = false
         synchronized(lock) {
             for ((id, contact) in contacts.entries.toList()) {
                 if (contact.unpaired || !contact.approved) continue
-                if (contact.awaitingMyRotation &&
-                    contact.myRotationAttempts == 0 &&
-                    contact.myRotationNextAttemptAtEpochMs == 0L
-                ) {
-                    continue
+                val known = contact.knownLocalKeyId ?: if (contact.awaitingMyRotation) {
+                    legacyAwaitingLocalKeyId ?: defaultKnownLocalKeyId
+                } else {
+                    defaultKnownLocalKeyId
                 }
-                contacts[id] = contact.copy(
+                val next = contact.copy(
                     awaitingMyRotation = true,
+                    knownLocalKeyId = known,
                     myRotationAttempts = 0,
                     myRotationNextAttemptAtEpochMs = 0L,
                 )
+                if (next == contact) continue
+                contacts[id] = next
                 changed = true
             }
             if (changed) persist()
@@ -1279,19 +1208,22 @@ class ContactStore private constructor(
         if (changed) onChange()
     }
 
-    /** The peer proved it learned our new identity; stop sending the old id. */
-    fun markMyRotationDelivered(contactId: String) {
+    /** The contact learned our current identity key; stop using the old one. */
+    fun markMyRotationDelivered(contactId: String, currentLocalKeyId: String? = null) {
         var changed = false
         synchronized(lock) {
             val current = contacts[contactId] ?: return
+            val known = currentLocalKeyId ?: current.knownLocalKeyId
             if (!current.awaitingMyRotation &&
                 current.myRotationAttempts == 0 &&
-                current.myRotationNextAttemptAtEpochMs == 0L
+                current.myRotationNextAttemptAtEpochMs == 0L &&
+                current.knownLocalKeyId == known
             ) {
                 return
             }
             contacts[contactId] = current.copy(
                 awaitingMyRotation = false,
+                knownLocalKeyId = known,
                 myRotationAttempts = 0,
                 myRotationNextAttemptAtEpochMs = 0L,
             )

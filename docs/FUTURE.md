@@ -220,50 +220,60 @@ issuedAt, expiresAt, signature
 
 ## Identity backup and restore
 
-**Status:** implemented in v1 after reconciling the design to
-the finalized "phone number" identity model. See
-[`ARCHITECTURE.md`](ARCHITECTURE.md#identity-and-rotation) for current
-behaviour and the wire/backup formats.
+**Status:** implemented in v1 after simplifying the finalized "phone number"
+identity model. See [`ARCHITECTURE.md`](ARCHITECTURE.md#identity-and-restore)
+for current behaviour and the wire/backup formats.
 
-The earlier root-key + device-certificate roster design is **superseded and
-was not built**. The finalized model uses one stable identity per person with
-exactly one active device; restoring a backup creates a new successor key pair
-whose move is signed by the backed-up old key. There is no Mithaq server, no
-root/device split, and no epoch authority.
+The earlier root-key + device-certificate roster design and the later signed
+rotation-chain/tombstone/conflict design are **superseded and were removed**.
+There is no Mithaq server, no root/device split, and no epoch authority.
 
 Summary of the finalized decisions:
 
 - Identity = X25519 (Noise) + Ed25519 (signing); `ContactID` derives from the
   X25519 public key.
-- Rotation record `{from, to, seq, issuedAt, signature}` is signed by the old
-  Ed25519 key. A single contiguous move applies automatically; gaps beyond
-  what a contact can verify require manual re-pairing.
+- The identity keeps full old key pairs in `previousKeys`, oldest first.
+  Backups store the current pair and all previous pairs, and for contacts not
+  synced yet, which local key pair was last used to connect with them.
+- Restoring identity creates a fresh active X25519+Ed25519 pair. Contacts are
+  marked `awaitingMyRotation` with the old local key pair they know; the next
+  handshake uses that old pair and announces the new X25519 and Ed25519 public
+  keys over the authenticated Noise connection. The contact accepts the
+  announced key, clears stale endpoints/tickets, and shows a dismissible
+  notice. No rotation chain, signature, sequence number or conflict rule is
+  involved.
 - Contacts are **informed**, not asked to confirm. They show a dismissible
   notice with old/new fingerprints and a **"This wasn't X"** escape hatch.
-- Missing or invalid proof becomes a normal pairing request, never trust.
-- Old keys become tombstones in `previousKeys` and are never deleted.
-- Restoring identity creates a fresh active identity; the backup's old keys
-  only sign the move. Restoring contacts with identity marks them to receive
-  the signed move on first contact; restoring contacts without identity adds
-  address-book entries marked "not a contact" that must pair again.
+- A contact's old key stays stored but is rejected for connections until the
+  user dismisses the notice; dismissal deletes the old key from that device.
+  A retired key can never be adopted again and a key cannot collide with
+  another contact.
+- Restoring identity creates a fresh active identity; the backup's old key
+  pairs are only used to reconnect once with each contact that has not synced
+  yet. Restoring contacts with identity marks them to receive the new key on
+  first contact; restoring contacts without identity adds address-book entries
+  marked "not a contact" that must pair again.
 - Backup sections: Identity, Contacts, Settings, Dependent app settings. A
   password is required only when Identity is included. Wire prefixes are
-  `mithaq-key:v1:` / `mithaq-key:v1e:`. Pre-rotation backups are not migrated.
-  The user chooses what to back up and what to restore.
-- The old device cannot be revoked remotely; it locks itself the next time it
-  connects to a contact that already knows the move.
-- Restoring the same backup more than once creates competing successors;
-  contacts flag the conflict instead of silently switching.
+  `mithaq-key:v1:` / `mithaq-key:v1e:`. Legacy identity files/backups with
+  only retired Noise private keys still load with the current signing pair as
+  a fallback.
+- After a successful restore the picked backup file is rewritten with an
+  encrypted `restored` marker using the same password, so selecting it again
+  is blocked with an "already restored" error.
+- The old device cannot be revoked remotely; once a contact has adopted the
+  new key it rejects the old key, and after dismissing the notice it no longer
+  stores it.
 
 Remaining follow-ups from this work (not blockers for the model above):
 
-- "My devices" is intentionally deferred. If built later it is a local group
-  of separate identities, not one shared identity across devices.
+- "My devices" is intentionally deferred. If built later it will be a local
+  group of separate identities, not one shared identity across devices.
 - `exportAppSettings` / `importAppSettings` remain reserved no-op hooks; v1
   does not expose dependent-app settings in the backup UI.
 - Contacts paired before signing keys existed learn the signing key on their
   next authenticated handshake; contacts that already lost that handshake
-  opportunity may need to pair again for rotation support.
+  opportunity may need to pair again.
 - The optional signed endpoint record in the previous section is implemented
   (on by default, public DHT only); see `ARCHITECTURE.md`.
 

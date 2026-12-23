@@ -1,12 +1,13 @@
 package com.iamfaizankhalid.mithaq.core.noise
 
+import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.identity.IdentityHandshake
-import com.iamfaizankhalid.mithaq.core.identity.KeyRotation
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.PipedInputStream
@@ -22,8 +23,11 @@ class NoiseHandshakeTest {
         val s2cOut = PipedOutputStream(s2cIn)
     }
 
+    private fun payloadFor(identity: Identity): ByteArray =
+        IdentityHandshake.encode(identity.publicKey, identity.signingPublicKey)
+
     @Test
-    fun payloadBindsSigningKeysAndChannelsWork() {
+    fun payloadBindsIdentityAndSigningKeysAndChannelsWork() {
         val initiator = Identity.generate()
         val responder = Identity.generate()
         val duplex = Duplex()
@@ -38,13 +42,12 @@ class NoiseHandshakeTest {
                     input = duplex.c2sIn,
                     output = duplex.s2cOut,
                     acceptRemote = { remoteKey, payload ->
+                        val handshake = IdentityHandshake.decode(payload)
                         remoteKey.contentEquals(initiator.publicKey) &&
-                            IdentityHandshake.decode(payload)?.signingKey
-                                ?.contentEquals(initiator.signingPublicKey) == true
+                            handshake?.publicKey?.contentEquals(initiator.publicKey) == true &&
+                            handshake.signingKey?.contentEquals(initiator.signingPublicKey) == true
                     },
-                    payload = {
-                        IdentityHandshake.encode(responder.signingPublicKey, emptyList())
-                    },
+                    payload = { payloadFor(responder) },
                 )
             }.onSuccess { serverResult.set(it) }.onFailure { serverError.set(it) }
         }
@@ -56,7 +59,7 @@ class NoiseHandshakeTest {
             responderContactId = responder.contactId,
             input = duplex.s2cIn,
             output = duplex.c2sOut,
-            payload = IdentityHandshake.encode(initiator.signingPublicKey, emptyList()),
+            payload = payloadFor(initiator),
         )
         worker.join(10_000)
         assertTrue("server failed: ${serverError.get()}", serverError.get() == null)
@@ -64,8 +67,10 @@ class NoiseHandshakeTest {
         assertNotNull(server)
 
         val clientSeesServer = IdentityHandshake.decode(client.remotePayload)
+        assertArrayEquals(responder.publicKey, clientSeesServer?.publicKey)
         assertArrayEquals(responder.signingPublicKey, clientSeesServer?.signingKey)
         val serverSeesClient = IdentityHandshake.decode(server.remotePayload)
+        assertArrayEquals(initiator.publicKey, serverSeesClient?.publicKey)
         assertArrayEquals(initiator.signingPublicKey, serverSeesClient?.signingKey)
 
         val ciphertext = client.channel.seal("hello".toByteArray())
@@ -75,61 +80,12 @@ class NoiseHandshakeTest {
     }
 
     @Test
-    fun oldDeviceReceivesSignedProofOfMoveInResponse() {
-        val old = Identity.generate()
-        val moved = Identity.successorOf(old)
+    fun restoredResponderAcceptsOldKeyDialAndAnnouncesCurrentKeys() {
         val friend = Identity.generate()
-        val duplex = Duplex()
-        val serverResult = AtomicReference<Noise.Result>()
-        val worker = Thread {
-            serverResult.set(
-                Noise.respond(
-                    local = friend,
-                    initiatorContactId = old.contactId,
-                    responderContactId = friend.contactId,
-                    input = duplex.c2sIn,
-                    output = duplex.s2cOut,
-                    acceptRemote = { remoteKey, _ ->
-                        remoteKey.contentEquals(old.publicKey)
-                    },
-                    payload = {
-                        // The friend learned the move and answers with the
-                        // signed chain, which locks the still-old device.
-                        IdentityHandshake.encode(
-                            friend.signingPublicKey,
-                            moved.rotationChain,
-                        )
-                    },
-                ),
-            )
-        }
-        worker.start()
-        val result = Noise.initiate(
-            local = old,
-            remotePublicKey = friend.publicKey,
-            initiatorContactId = old.contactId,
-            responderContactId = friend.contactId,
-            input = duplex.s2cIn,
-            output = duplex.c2sOut,
-            payload = IdentityHandshake.encode(old.signingPublicKey, emptyList()),
-        )
-        worker.join(10_000)
-        val response = IdentityHandshake.decode(result.remotePayload)
-        assertNotNull(response)
-        assertTrue(
-            KeyRotation.provesSuperseded(
-                response!!.chain,
-                old.contactId,
-                old.signingPublicKey,
-            ),
-        )
-    }
-
-    @Test
-    fun responderAcceptsPreviousContactIdAfterRestore() {
-        val initiator = Identity.generate()
         val oldResponder = Identity.generate()
         val restored = Identity.successorOf(oldResponder)
+        val oldIdentity = restored.previousHandshakeIdentity()
+        assertNotNull(oldIdentity)
         val duplex = Duplex()
         val serverResult = AtomicReference<Noise.Result>()
         val serverError = AtomicReference<Throwable>()
@@ -137,93 +93,37 @@ class NoiseHandshakeTest {
             runCatching {
                 Noise.respond(
                     local = restored,
-                    initiatorContactId = initiator.contactId,
+                    initiatorContactId = friend.contactId,
                     responderContactId = restored.contactId,
-                    fallbackResponderContactId = oldResponder.contactId,
+                    alternativeLocals = listOf(oldIdentity!!),
                     input = duplex.c2sIn,
                     output = duplex.s2cOut,
                     acceptRemote = { remoteKey, _ ->
-                        remoteKey.contentEquals(initiator.publicKey)
+                        remoteKey.contentEquals(friend.publicKey)
                     },
-                    payload = {
-                        IdentityHandshake.encode(restored.signingPublicKey, restored.rotationChain)
-                    },
+                    payload = { payloadFor(restored) },
                 )
             }.onSuccess { serverResult.set(it) }.onFailure { serverError.set(it) }
         }
         worker.start()
+        // The friend still only knows the old responder key and id.
         val client = Noise.initiate(
-            local = initiator,
-            remotePublicKey = restored.publicKey,
-            initiatorContactId = initiator.contactId,
+            local = friend,
+            remotePublicKey = oldResponder.publicKey,
+            initiatorContactId = friend.contactId,
             responderContactId = oldResponder.contactId,
             input = duplex.s2cIn,
             output = duplex.c2sOut,
-            payload = IdentityHandshake.encode(initiator.signingPublicKey, emptyList()),
+            payload = payloadFor(friend),
         )
         worker.join(10_000)
         assertTrue("server failed: ${serverError.get()}", serverError.get() == null)
         assertNotNull(serverResult.get())
-        val response = IdentityHandshake.decode(client.remotePayload)
-        assertEquals(restored.rotationChain, response?.chain)
-    }
-
-    @Test
-    fun responderRotationChainAppliesToContactBook() {
-        val a = Identity.generate()
-        val b0 = Identity.generate()
-        val b1 = Identity.successorOf(b0)
-        val dir = Files.createTempDirectory("mithaq-noise-test").toFile()
-        val store = ContactStore(dir)
-        assertTrue(
-            store.add(
-                b0.contactId,
-                "B",
-                b0.publicKey,
-                null,
-                approved = true,
-                signingKey = b0.signingPublicKey,
-            ) is com.iamfaizankhalid.mithaq.core.contacts.AddContactResult.Added,
-        )
-        val duplex = Duplex()
-        val serverResult = AtomicReference<Noise.Result>()
-        val worker = Thread {
-            serverResult.set(
-                Noise.respond(
-                    local = b1,
-                    initiatorContactId = a.contactId,
-                    responderContactId = b1.contactId,
-                    input = duplex.c2sIn,
-                    output = duplex.s2cOut,
-                    acceptRemote = { remoteKey, _ -> remoteKey.contentEquals(a.publicKey) },
-                    payload = {
-                        IdentityHandshake.encode(b1.signingPublicKey, b1.rotationChain)
-                    },
-                ),
-            )
-        }
-        worker.start()
-        val client = Noise.initiate(
-            local = a,
-            remotePublicKey = b1.publicKey,
-            initiatorContactId = a.contactId,
-            responderContactId = b1.contactId,
-            input = duplex.s2cIn,
-            output = duplex.c2sOut,
-            payload = IdentityHandshake.encode(a.signingPublicKey, emptyList()),
-        )
-        worker.join(10_000)
-        assertNotNull(serverResult.get())
+        assertArrayEquals(oldResponder.publicKey, client.remoteStatic)
         val response = IdentityHandshake.decode(client.remotePayload)
         assertNotNull(response)
-        val rotated = store.applyRotationChain(
-            b0.contactId,
-            client.remoteStatic,
-            response!!.chain,
-        )
-        assertNotNull(rotated)
-        assertEquals(b1.contactId, rotated!!.contactId)
-        assertTrue(rotated.signingKey!!.contentEquals(b1.signingPublicKey))
+        assertArrayEquals(restored.publicKey, response!!.publicKey)
+        assertArrayEquals(restored.signingPublicKey, response.signingKey)
     }
 
     @Test
@@ -231,8 +131,9 @@ class NoiseHandshakeTest {
         val partner = Identity.generate()
         val old = Identity.generate()
         val restored = Identity.successorOf(old)
-        val dir = Files.createTempDirectory("mithaq-noise-restore-test").toFile()
-        val store = ContactStore(dir)
+        val oldIdentity = restored.previousHandshakeIdentity()
+        assertNotNull(oldIdentity)
+        val store = ContactStore(Files.createTempDirectory("mithaq-noise-restore-test").toFile())
         assertTrue(
             store.add(
                 old.contactId,
@@ -241,10 +142,10 @@ class NoiseHandshakeTest {
                 null,
                 approved = true,
                 signingKey = old.signingPublicKey,
-            ) is com.iamfaizankhalid.mithaq.core.contacts.AddContactResult.Added,
+            ) is AddContactResult.Added,
         )
 
-        fun connect(local: Identity, chain: List<KeyRotation>): String {
+        fun connect(localIdentity: Identity, payloadIdentity: Identity): String {
             val duplex = Duplex()
             val serverResult = AtomicReference<Noise.Result>()
             val serverError = AtomicReference<Throwable>()
@@ -252,64 +153,68 @@ class NoiseHandshakeTest {
                 runCatching {
                     Noise.respond(
                         local = partner,
-                        initiatorContactId = local.contactId,
+                        initiatorContactId = localIdentity.contactId,
                         responderContactId = partner.contactId,
                         input = duplex.c2sIn,
                         output = duplex.s2cOut,
                         acceptRemote = { remoteKey, payload ->
                             val handshake = IdentityHandshake.decode(payload)
-                            val contact = store.resolve(local.contactId)
+                            val contact = store.resolve(localIdentity.contactId)
+                                ?: store.findRetiredContactId(localIdentity.contactId)
                             when {
                                 contact == null -> false
-                                remoteKey.contentEquals(contact.publicKey) &&
-                                    handshake?.chain?.isNotEmpty() == true -> {
-                                    val moved = store.applyRotationChain(
-                                        contact.contactId,
-                                        handshake.chain.last().toPublicKey,
-                                        handshake.chain,
-                                    )
-                                    moved != null &&
-                                        handshake.signingKey != null &&
-                                        moved.signingKey!!.contentEquals(handshake.signingKey)
+                                !remoteKey.contentEquals(contact.publicKey) -> false
+                                handshake?.publicKey != null &&
+                                    !handshake.publicKey.contentEquals(contact.publicKey) -> {
+                                    handshake.signingKey != null &&
+                                        store.applyKeyChange(
+                                            contact.contactId,
+                                            handshake.publicKey,
+                                            handshake.signingKey,
+                                        ) != null
                                 }
-                                remoteKey.contentEquals(contact.publicKey) -> true
-                                else -> false
+                                else -> {
+                                    handshake?.signingKey?.let {
+                                        store.setSigningKey(contact.contactId, it)
+                                    } ?: true
+                                }
                             }
                         },
-                        payload = {
-                            IdentityHandshake.encode(partner.signingPublicKey, emptyList())
-                        },
+                        payload = { payloadFor(partner) },
                     )
                 }.onSuccess { serverResult.set(it) }.onFailure { serverError.set(it) }
             }
             worker.start()
             Noise.initiate(
-                local = local,
+                local = localIdentity,
                 remotePublicKey = partner.publicKey,
-                initiatorContactId = local.contactId,
+                initiatorContactId = localIdentity.contactId,
                 responderContactId = partner.contactId,
                 input = duplex.s2cIn,
                 output = duplex.c2sOut,
-                payload = IdentityHandshake.encode(restored.signingPublicKey, chain),
+                payload = payloadFor(payloadIdentity),
             )
             worker.join(10_000)
             assertTrue("responder failed: ${serverError.get()}", serverError.get() == null)
             assertNotNull(serverResult.get())
-            val contact = store.resolve(restored.contactId)
+            val contact = store.resolve(payloadIdentity.contactId)
             assertNotNull(contact)
+            if (!payloadIdentity.contactId.equals(localIdentity.contactId)) {
+                assertNull(store.get(localIdentity.contactId))
+            }
             return contact!!.contactId
         }
 
-        // First connection after restore dials with the old key from backup.
-        val oldIdentity = restored.previousHandshakeIdentity()
-        assertNotNull(oldIdentity)
-        assertEquals(old.contactId, oldIdentity!!.contactId)
-        assertEquals(restored.contactId, connect(oldIdentity, restored.rotationChain))
+        // First connection after restore dials with the old key from backup and
+        // announces the fresh current pair in the payload.
+        assertEquals(restored.contactId, connect(oldIdentity!!, restored))
         val saved = store.get(restored.contactId)
         assertNotNull(saved)
         assertTrue(saved!!.signingKey!!.contentEquals(restored.signingPublicKey))
+        assertTrue(saved.previousKeys.any { it.contactId == old.contactId })
 
         // Once accepted, the next connection uses the new key directly.
-        assertEquals(restored.contactId, connect(restored, emptyList()))
+        assertEquals(restored.contactId, connect(restored, restored))
+        assertEquals(1, store.all().size)
     }
 }

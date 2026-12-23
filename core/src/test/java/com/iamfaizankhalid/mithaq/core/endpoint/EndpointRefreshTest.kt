@@ -267,10 +267,17 @@ class EndpointRefreshTest {
                 clock = { now },
             )
             // A35 still knows A07's pre-restore identity; restored A07 knows
-            // A35 and is waiting to deliver its move on the first connection.
+            // A35 and is waiting to announce its new identity on the first
+            // connection. The backup recorded which old key A35 knew.
             a35Fixture.contacts.upsert(contactFor(oldA07, approved = true))
             a07.contacts.upsert(contactFor(a35, approved = true))
-            a07.contacts.markAllAwaitingMyRotation()
+            a07.contacts.markAllAwaitingMyRotation(
+                defaultKnownLocalKeyId = oldA07.contactId,
+            )
+            assertEquals(
+                oldA07.contactId,
+                a07.contacts.get(a35.contactId)!!.knownLocalKeyId,
+            )
 
             val local = LocalEndpoint(
                 endpointId = "ab".repeat(32),
@@ -287,8 +294,74 @@ class EndpointRefreshTest {
 
             // After A35 acknowledges the move, normal new-identity lookups
             // apply and the old pairwise address no longer resolves.
-            a07.contacts.markMyRotationDelivered(a35.contactId)
+            a07.contacts.markMyRotationDelivered(a35.contactId, restoredA07.contactId)
             assertNull(a07Node.lookup(a07.contacts.get(a35.contactId)!!))
+        }
+    }
+
+    @Test
+    fun restoredDevicePublishesOldIdentityRecordForUnsyncedContact() = runBlocking {
+        val oldA07 = Identity.generate()
+        val restoredA07 = Identity.successorOf(oldA07)
+        val a35 = Identity.generate()
+        val a07 = DirectoryFixture(restoredA07)
+        val a35Fixture = DirectoryFixture(a35)
+        FakeDht().use { dht ->
+            val client = DhtClient(
+                bootstrap = listOf("127.0.0.1" to dht.port),
+                allowPrivateNodes = true,
+                queryTimeoutMs = 500,
+                overallTimeoutMs = 2_000,
+            )
+            val a07Node = EndpointDirectory(
+                identity = restoredA07,
+                contacts = a07.contacts,
+                dht = client,
+                clock = { now },
+            )
+            val a35Node = EndpointDirectory(
+                identity = a35,
+                contacts = a35Fixture.contacts,
+                dht = client,
+                clock = { now },
+            )
+            // A35 still has restored A07 under the old key and signing key.
+            a35Fixture.contacts.upsert(contactFor(oldA07, approved = true))
+            a07.contacts.upsert(contactFor(a35, approved = true))
+            a07.contacts.markAllAwaitingMyRotation(
+                defaultKnownLocalKeyId = oldA07.contactId,
+            )
+
+            val local = LocalEndpoint(
+                endpointId = "ef".repeat(32),
+                relay = null,
+                relays = emptyList(),
+                directAddresses = listOf("203.0.113.44:47822"),
+                tcpAddresses = emptyList(),
+            )
+            assertEquals(1, a07Node.publishAll(local).contacts)
+
+            // A35 verifies the record against the old identity key it knows.
+            val resolved = a35Node.lookup(a35Fixture.contacts.get(oldA07.contactId)!!)
+            assertNotNull(resolved)
+            assertEquals(local.endpointId, resolved!!.endpointId)
+            assertEquals(oldA07.contactId, resolved.contactId)
+
+            // Once synced, publication moves to the fresh current identity.
+            // A peer that adopted the new key resolves the fresh record; the
+            // previously published address stays in the DHT only until its
+            // TTL expires.
+            a07.contacts.markMyRotationDelivered(a35.contactId, restoredA07.contactId)
+            assertEquals(1, a07Node.publishAll(local.copy(endpointId = "12".repeat(32))).contacts)
+            val adopted = a35Fixture.contacts.applyKeyChange(
+                oldA07.contactId,
+                restoredA07.publicKey,
+                restoredA07.signingPublicKey,
+            )
+            assertNotNull(adopted)
+            val fresh = a35Node.lookup(a35Fixture.contacts.get(restoredA07.contactId)!!)
+            assertNotNull(fresh)
+            assertEquals("12".repeat(32), fresh!!.endpointId)
         }
     }
 

@@ -42,29 +42,21 @@ class EndpointDirectory(
         log("endpoint refresh: could not derive lookup token: ${it.message}")
     }.getOrNull()
 
-    private fun saltFor(contact: Contact): ByteArray? {
-        // A contact that has not learned our restored identity yet still knows
-        // a key from before a restore. Use the immediate predecessor for
-        // publication; lookup below tries every retired key.
-        val ownIdentity = if (contact.awaitingMyRotation) {
-            identity.previousHandshakeIdentity() ?: identity
-        } else {
-            identity
-        }
-        return saltFor(ownIdentity, contact)
-    }
+    /** The local key pair a contact currently knows for us. */
+    private fun ownIdentityFor(contact: Contact): Identity =
+        identity.handshakeIdentity(contact.knownLocalKeyId, contact.awaitingMyRotation)
 
     /**
-     * Pairwise lookup salts a contact might still have published under. After
-     * one or more restores a contact may know any ancestor key in our chain,
-     * not only the immediate predecessor, and it publishes under the key it
-     * saved until our first handshake reaches it.
+     * Pairwise lookup salts a contact might still have published under.
+     * Normally the contact knows our current key. While it has not learned
+     * our restored key yet, use the exact old key pair recorded for it; a
+     * legacy contact without a recorded key tries every retired pair.
      */
     private fun lookupSaltsFor(contact: Contact): List<ByteArray> {
-        val ownIdentities = if (contact.awaitingMyRotation) {
+        val ownIdentities = if (contact.awaitingMyRotation && contact.knownLocalKeyId == null) {
             identity.handshakeIdentities()
         } else {
-            listOf(identity)
+            listOf(ownIdentityFor(contact))
         }
         val salts = ArrayList<ByteArray>(ownIdentities.size)
         for (ownIdentity in ownIdentities) {
@@ -76,38 +68,53 @@ class EndpointDirectory(
 
     suspend fun publishAll(local: LocalEndpoint): EndpointPublishResult {
         val issuedAt = clock()
-        val record = runCatching {
-            EndpointRecord.create(
-                identity = identity,
-                local = local,
-                issuedAt = issuedAt,
-                ttlMs = recordTtlMs,
-            )
-        }.onFailure {
-            log("endpoint refresh: could not build record: ${it.message}")
-        }.getOrNull() ?: return EndpointPublishResult(0, 0)
-        val value = record.toBytes()
-        if (Bencode.encode(value).size > Bep44.MAX_VALUE_BYTES) {
-            log("endpoint refresh: signed record is too large (${value.size} bytes)")
-            return EndpointPublishResult(0, 0)
+        // One signed record per local key pair in use: restored contacts may
+        // still know an older pair and verify a record under that identity.
+        val records = HashMap<String, ByteArray?>()
+        fun valueFor(ownIdentity: Identity): ByteArray? {
+            if (records.containsKey(ownIdentity.contactId)) {
+                return records[ownIdentity.contactId]
+            }
+            val value = runCatching {
+                EndpointRecord.create(
+                    identity = ownIdentity,
+                    local = local,
+                    issuedAt = issuedAt,
+                    ttlMs = recordTtlMs,
+                ).toBytes()
+            }.onFailure {
+                log("endpoint refresh: could not build record: ${it.message}")
+            }.getOrNull()
+            if (value != null &&
+                Bencode.encode(value).size > Bep44.MAX_VALUE_BYTES
+            ) {
+                log("endpoint refresh: signed record is too large (${value.size} bytes)")
+                records[ownIdentity.contactId] = null
+                return null
+            }
+            records[ownIdentity.contactId] = value
+            return value
         }
         var published = 0
         var stored = 0
         for (contact in contacts.all()) {
             if (!contact.approved || contact.blocked || contact.unpaired) continue
             if (contact.signingKey == null) continue
-            val salt = saltFor(contact) ?: continue
-            val target = EndpointLookup.dhtTarget(identity.signingPublicKey, salt)
+            val ownIdentity = ownIdentityFor(contact)
+            val salt = saltFor(ownIdentity, contact) ?: continue
+            val value = valueFor(ownIdentity)
+            if (value == null) continue
+            val target = EndpointLookup.dhtTarget(ownIdentity.signingPublicKey, salt)
             val accepted = runCatching {
                 val signature = Bep44.sign(
-                    identity.signingPrivateKey,
+                    ownIdentity.signingPrivateKey,
                     salt,
                     issuedAt,
                     value,
                 )
                 dht.putMutable(
                     target = target,
-                    key = identity.signingPublicKey,
+                    key = ownIdentity.signingPublicKey,
                     salt = salt,
                     seq = issuedAt,
                     value = value,

@@ -256,16 +256,14 @@ class MithaqService : Service() {
     }
 
     /**
-     * Posts one "changed their device" notification per rotation notice and
+     * Posts one "changed their device" notification per key-change notice and
      * clears it once the contact acknowledges the notice. If notifications are
      * unavailable, the persistent list pill is shown instead.
      */
     private fun watchDeviceChanges() {
         requestScope.launch {
             engine.state.collect { snapshot ->
-                val changed = snapshot.contacts.filter {
-                    it.rotationNotice != null || it.rotationConflict
-                }
+                val changed = snapshot.contacts.filter { it.rotationNotice != null }
                 val activeIds = changed.mapTo(HashSet()) { it.contactId }
                 val stale = knownDeviceAlerts.filter { it !in activeIds }
                 stale.forEach { contactId ->
@@ -278,7 +276,6 @@ class MithaqService : Service() {
                         context = this@MithaqService,
                         contactId = contact.contactId,
                         displayName = contact.displayName,
-                        conflict = contact.rotationConflict && contact.rotationNotice == null,
                     )
                     if (posted) {
                         knownDeviceAlerts += contact.contactId

@@ -38,7 +38,7 @@ Iroh        IrohTransport (QUIC; direct or selected relays, mapped UDP port)
 No socket or Noise type escapes a transport adapter. `MithaqEngine` is a
 process-wide singleton shared by the UI and the bound service.
 
-### Identity and rotation
+### Identity and restore
 
 Mithaq follows a "phone number" model: a person has one stable identity that
 is active on only one device at a time. There is no Mithaq-hosted server and
@@ -47,90 +47,108 @@ no root/device split.
 - Each identity is an X25519 key pair (Noise static key) plus an Ed25519 key
   pair (signing key). `ContactID = base32(SHA-256(x25519PublicKey)[0..16])`,
   26 upper-case characters; the signing key is carried alongside it.
-- `identity.json` is format version 1: X25519 private/public plus Ed25519
-  private/public, `seq`, and a `rotationChain` of signed `KeyRotation`
-  records. Pre-rotation identity files and backups are not migrated; an
-  incompatible file is discarded and a fresh identity is created.
-- A rotation record is `{from, to, toPublicKey, toSigningKey, seq, issuedAt,
-  signature}` and is signed by the old Ed25519 key over a domain-separated
-  encoding (`MTHQ-ROT1`). `seq` advances by exactly one per move; the old key
-  becomes a tombstone in `previousKeys` and is never deleted. One contiguous
-  move is applied automatically; gaps or missing proof are rejected and fall
-  back to a normal pairing request.
-- Restoring an identity from a backup never makes the backed-up key active.
-  `Identity.successorOf(old)` generates a fresh X25519+Ed25519 pair, signs
-  the move to it with `old`'s Ed25519 key, persists the successor, and keeps
-  the old key only as part of the signed chain. Restoring the same backup
-  twice produces two competing successors with the same `seq`; contacts that
-  see both flag a conflict and do not silently replace the current key.
-- Contacts are informed, not asked to confirm. A valid signed move rekeys the
-  contact record (`contacts.resolve()` follows tombstones, `applyRotationChain`
-  verifies locally) and shows a dismissible notice with old/new fingerprints
-  plus a **"This wasn't X"** action that removes the contact. Invalid proof
-  becomes an ordinary pairing request. A contact's signing key is learned once
-  and is never silently overwritten; a different signing key under the same
-  static key rejects the handshake.
+- `identity.json` is format version 1: the current X25519 private/public and
+  Ed25519 private/public pairs plus `previousKeys`, a list of complete old key
+  pairs (X25519 and Ed25519 private/public), oldest first. Legacy identity
+  files that only have `previousPrivateKeys` (Noise private keys from older
+  versions) still load; their old signing pair is not recoverable and the
+  current signing pair is used as a fallback until the next restore.
+- Backup stores the current identity pair, every `previousKeys` pair, and
+  each contact's public key plus, for contacts not synced yet, the
+  `knownLocalKeyId` of the local identity key pair last used to connect with
+  that contact. Connections, endpoints, tickets and history are not backed up.
+- Restoring an identity never makes the backed-up key active again.
+  `Identity.successorOf(...)` generates a fresh X25519+Ed25519 pair and keeps
+  the backed-up identity and the live identity it replaces in `previousKeys`.
+  Each restored or existing contact records which local key pair it already
+  knows. A fresh backup can be restored to recover contacts and keys once;
+  the backup file itself is marked restored (see below).
+- Contacts are informed, not asked to confirm. The next handshake with a
+  contact marked `awaitingMyRotation` uses the exact old local key pair that
+  contact knows in the routing prefix, Noise prologue and Noise static key.
+  The handshake payload announces the current X25519 and Ed25519 public keys.
+  Because the Noise connection is authenticated by the old trusted key, the
+  contact accepts the announced key, rekeys the contact record
+  (`applyKeyChange`), clears stale endpoints/tickets, and shows a dismissible
+  notice with old/new fingerprints plus a **"This wasn't X"** action that
+  removes the contact. The restored device marks that contact synced
+  (`awaitingMyRotation=false`, `knownLocalKeyId` updated to the current key).
+  No signed rotation chain or tombstone is required.
+- The same rule applies in the responder direction. A restored device accepts
+  a dial made with an old local key pair for a contact that has not learned
+  its new key yet, and announces its current keys in msg2. A peer that dials
+  with the key it already trusted can adopt an announced new responder key
+  from that response. Endpoint publication uses, per contact, the local key
+  pair that contact knows, so unsynced contacts can still resolve the
+  restored device until the handshake reaches them.
+- A contact's old key stays stored only until the user dismisses the
+  key-change notice. While stored it is never usable for a connection:
+  `InboundIdentity` rejects any key listed in `previousKeys`, and
+  `applyKeyChange` rejects rollback to a retired key or collision with another
+  contact. Dismissing the notice deletes the old key(s) from that device.
 - Invite codes (`MTHQ1.<base64url>`), pairing tickets, hotspot codes, LAN/mDNS
   cards and Bluetooth cards carry the current X25519 public key plus the
   Ed25519 signing key (`sign`). Adding a contact recomputes the ContactID and
-  rejects a mismatch.
+  rejects a mismatch. A Bluetooth card from a restored peer may advertise its
+  fresh key while the Noise handshake still pins the old stored key; the card
+  is only accepted when it matches the authenticated handshake key or the
+  announced new key.
 
-### Noise payloads and identity moves
+### Noise payloads and identity changes
 
 - Noise remains `Noise_IK_25519_ChaChaPoly_BLAKE2s`. The handshake payload is
-  an `IdentityHandshake` envelope: optional `signatures` (Ed25519 public key)
-  bound by the Noise-authenticated X25519 static key, plus optional signed
-  rotation records. Older/empty payloads are treated as no signing key and no
-  chain.
-- Outbound to a contact restored from backup marks the contact
-  `awaitingMyRotation`; the routing prefix and prologue use the last known old
-  ContactID and msg1 carries the signed chain. The responder verifies the
-  chain against its stored contact and signing key, rekeys the contact to the
-  new ContactID, stores the old key as a tombstone, and completes the
-  handshake. Once the handshake completes the initiator marks the move
-  delivered and uses its new ContactID normally.
-- An old device that reconnects with a retired key is allowed to finish the
-  handshake so the responder can deliver the signed chain in msg2. The old
-  device verifies that the record was signed by its own key and moved away
-  from it, then becomes `identityLocked`: it stops the engine, hides normal
-  UI and offers restore-from-backup. There is no remote wipe.
-- A responder that has itself rotated also includes its own signed chain in
-  msg2. The initiator verifies and applies it exactly like a chain in msg1, and
-  a Bluetooth dialer may present a fresh card from a successor as long as the
-  signed chain in the Noise payload proves the move; without that proof the
-  card is rejected as an identity change.
+  an `IdentityHandshake` envelope (version 2) carrying optional 32-byte
+  current X25519 `publicKey` and Ed25519 `signingKey` fields. Empty or older
+  payloads are treated as no announced key change.
+- The dialer writes the ContactID of the local key pair the contact knows
+  (the old ID while `awaitingMyRotation` is set), then Noise IK msg1 with the
+  announced current keys. The responder resolves the prefix through current
+  contacts or retired keys and tries the matching local key pair (the current
+  pair and, for awaiting contacts, older pairs recorded for them) in the Noise
+  prologue/static key. For a known contact, only the stored current static
+  key authenticates a normal connection; a different static key is accepted
+  only when it is announced in the payload of a handshake authenticated by the
+  stored key. A key already in `previousKeys` is rejected as retired.
 - LAN/BLE/Wi-Fi Direct/Wi-Fi Aware paths all converge on the same Noise
-  handshake and identity resolution. Inbound prologues use the previous
-  ContactID when we restored and that contact has not learned our move yet.
-- After a move, stale endpoints/tickets for the old device are cleared and the
-  live session immediately exchanges fresh endpoint tickets to repopulate them.
-- Known edge: if both sides restored from backup before either learned the
-  other's move, each still pins the other's old X25519 static key, so Noise IK
-  cannot complete from stale contact data alone. One side needs a fresh invite,
-  a nearby card from the successor (verified via its signed chain), or to pair
-  again. A contact still holding only an old key cannot dial a rotated
-  responder until the move has reached it; the rotated device delivers the
-  move when it initiates.
+  handshake and identity checks.
+- After a key change, stale endpoints/tickets for the old device are cleared
+  and live sessions exchange fresh endpoint tickets to repopulate them.
+- A contact that is still marked `awaitingMyRotation` retries on the persisted
+  `RotationSync` schedule (5m, 15m, 30m, hourly, then daily) until a handshake
+  confirms it learned the new key. Both devices can restore from backup before
+  either learns the other's new key: each still has its own old pair and the
+  contact's old public key, so the old-key handshake completes and both sides
+  announce and adopt the fresh keys.
 
 ### Backup and restore
 
 - Backup bundles keep the v1 prefixes: `mithaq-key:v1:` (plain) and
   `mithaq-key:v1e:` (AES-GCM encrypted). A bundle is a manifest of four
-  optional sections: Identity (X25519 + Ed25519 keys, seq, rotation chain,
-  display name), Contacts (portable entries with signing keys, sequence,
-  tombstones and chain, never runtime endpoints/tickets), Settings (Mithaq
-  preferences, relays, servers, STUN choices) and Dependent app settings
-  (opaque namespaced blobs).
+  optional sections: Identity (current X25519 + Ed25519 keys, all previous
+  full key pairs, display name), Contacts (public keys, signing keys and
+  labels, `knownLocalKeyId`/`awaitingMyRotation` for unsynced contacts, never
+  runtime endpoints/tickets), Settings (Mithaq preferences, relays, servers,
+  STUN choices) and Dependent app settings (opaque namespaced blobs).
 - A password is mandatory when Identity is included and optional for
   contacts/settings-only bundles. Identity entries require all four keys
-  (`sk`, `pk`, `ssk`, `spk`); older backups without signing keys are rejected.
-  The user picks what to back up and what to restore.
-- Restoring contacts with identity keeps them active and marks them to receive
-  the signed move on first contact. Restoring contacts without identity stores
-  them as `unpaired` address-book entries (`approved=false`, `unpaired=true`,
-  no signing key/chain/endpoints) that are never dialled and must pair again.
-  Restoring a contacts-only backup over existing unpaired entries upgrades
-  them only when identity is also restored.
+  (`sk`, `pk`, `ssk`, `spk`) and each previous pair requires all four keys;
+  older backups that lack signing keys are rejected, while legacy backups
+  with only `previousPrivateKeys` are migrated on load.
+- Restoring contacts with identity keeps them active (`awaitingMyRotation`)
+  and uses the old local key pair each contact knew (recorded in the backup,
+  or the backed-up identity for contacts synced when the backup was made) on
+  first contact. Restoring contacts without identity stores them as `unpaired`
+  address-book entries (`approved=false`, `unpaired=true`, no signing
+  key/endpoints) that are never dialled and must pair again. Restoring a
+  contacts-only backup over existing unpaired entries upgrades them only when
+  identity is also restored.
+- After a successful restore the UI writes an encrypted `restored: true`
+  marker (with `restoredAt`) back into the picked file, sealed with the same
+  password. Selecting that file again decrypts it and blocks restore with
+  an "already restored" error before any data is applied. If the file cannot
+  be written back, the completion dialog tells the user to delete or move it.
+  The marker is implemented by `IdentityBackup.markRestored` and enforced by
+  `IdentityBackup.decode` (`AlreadyRestoredException`).
 - `exportAppSettings`/`importAppSettings` remain reserved no-op hooks; the v1
   backup/restore UI does not expose dependent-app settings until real blobs
   exist.
@@ -435,15 +453,17 @@ no root/device split.
 
 ### Authentication and session admission
 
-- The dialer writes its 16-byte ContactID (or, while delivering a signed move,
+- The dialer writes its 16-byte ContactID (or, while syncing after a restore,
   the old ContactID the peer knew), then Noise IK msg1 with an
-  `IdentityHandshake` payload.
-- The responder resolves the prefix through current contacts and tombstones.
-  An unknown ContactID is accepted only while this device is visible; it later
-  verifies the revealed static key against the key in the identity card. For
-  a known contact, a changed static key is accepted only with a valid signed
-  rotation chain; a retired key is accepted only so msg2 can deliver the proof
-  that locks the old device. A conflicting successor is flagged and rejected.
+  `IdentityHandshake` payload announcing the dialer's current public keys.
+- The responder resolves the prefix through current contacts and retired
+  keys. An unknown ContactID is accepted only while this device is visible; it
+  later verifies the revealed static key against the key in the identity card.
+  For a known contact, the stored static key authenticates the handshake; a
+  different static key is accepted only when announced in the payload of a
+  handshake authenticated by the stored key (a restore). A retired key is
+  rejected. A changed signing key without an announced new identity key is
+  rejected.
 - Both sides check `ContactID(pubkey)` and the prologue IDs before `split()`.
 - After `split()`, each side sends `HELLO` containing the handshake hash; a
   mismatch closes the connection. This is a cheap cross-check on top of the
@@ -550,18 +570,19 @@ threads and must not block.
 ## v1 status
 
 Mithaq v1 is scoped in [`V1.md`](V1.md). The working stack is: identity with
-Ed25519 signing and signed key rotation, selective backup/restore with
-unpaired contacts and old-device locking, invite codes, contact exchange,
-on-demand LAN discovery over broadcast, IPv6 multicast and mDNS,
-authenticated Noise sessions with identity-move payloads, reachability, app
-registration, availability broadcast, virtual streams, Bluetooth L2CAP with
-RFCOMM fallback and long-range scanning, Wi-Fi Aware, Wi-Fi Direct on a
-preferred high band, a local-only hotspot joined by QR, Iroh internet paths
-with optional relays and a mapped UDP port, signed endpoint refresh over the
-public DHT, automatic path upgrade and relay-free direct connections when
-Relay traffic is off, contact-request approval with proof of work and rate
-limits, MithaqDrop over BLE, and the Mithaq UI (identity, contacts, requests,
-discovery, registered apps, settings, diagnostics, activity log).
+Ed25519 signing, selective backup/restore of full key-pair history with
+unpaired contacts and unsynced-contact key tracking, invite codes, contact
+exchange, on-demand LAN discovery over broadcast, IPv6 multicast and mDNS,
+authenticated Noise sessions with post-restore key announcement payloads,
+reachability, app registration, availability broadcast, virtual streams,
+Bluetooth L2CAP with RFCOMM fallback and long-range scanning, Wi-Fi Aware,
+Wi-Fi Direct on a preferred high band, a local-only hotspot joined by QR,
+Iroh internet paths with optional relays and a mapped UDP port, signed
+endpoint refresh over the public DHT, automatic path upgrade and relay-free
+direct connections when Relay traffic is off, contact-request approval with
+proof of work and rate limits, MithaqDrop over BLE, and the Mithaq UI
+(identity, contacts, requests, discovery, registered apps, settings,
+diagnostics, activity log).
 
 Future tasks are explicitly out of v1 scope: My devices, multi-hop routing
 across non-adjacent peers, persistent availability sync across restarts,

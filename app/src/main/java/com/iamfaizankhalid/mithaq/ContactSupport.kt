@@ -730,7 +730,6 @@ internal fun contactGroupStatus(group: ContactGroupView): String {
     val prefix = if (deviceCount > 1) "$deviceCount devices · " else ""
     return prefix + when {
         group.unpaired -> "Not connected — pair to connect"
-        group.devices.any { it.rotationConflict } -> "Identity conflict"
         group.pendingIncoming -> "Wants to connect"
         group.pendingOutgoing && group.requestQueued -> "Sending request…"
         group.pendingOutgoing -> "Waiting for approval"
@@ -745,7 +744,6 @@ internal fun contactGroupStatus(group: ContactGroupView): String {
 @Composable
 internal fun contactGroupStatusColor(group: ContactGroupView): Color = when {
     group.unpaired -> MaterialTheme.colorScheme.outline
-    group.devices.any { it.rotationConflict } -> MaterialTheme.colorScheme.error
     group.pendingIncoming -> MaterialTheme.colorScheme.error
     group.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
     group.rejected -> MaterialTheme.colorScheme.error
@@ -756,7 +754,6 @@ internal fun contactGroupStatusColor(group: ContactGroupView): Color = when {
 
 internal fun contactStatus(contact: ContactView): String = when {
     contact.unpaired -> "Not connected — pair to connect"
-    contact.rotationConflict -> "Identity conflict"
     contact.pendingIncoming -> "Wants to connect"
     contact.pendingOutgoing && contact.requestQueued -> "Sending request…"
     contact.pendingOutgoing -> "Waiting for approval"
@@ -799,7 +796,6 @@ internal fun approvalLabel(contact: ContactView): String = when {
 @Composable
 internal fun contactStatusColor(contact: ContactView): Color = when {
     contact.unpaired -> MaterialTheme.colorScheme.outline
-    contact.rotationConflict -> MaterialTheme.colorScheme.error
     contact.pendingIncoming -> MaterialTheme.colorScheme.error
     contact.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
     contact.rejected -> MaterialTheme.colorScheme.error

@@ -147,7 +147,7 @@ object MithaqNotifier {
     }
 
     /**
-     * Announces a signed identity move from a contact. Returns false when
+     * Announces that a contact restored from backup and changed key. Returns false when
      * notifications are not permitted so the caller can fall back to the list
      * pill instead of silently dropping the alert.
      */
@@ -155,7 +155,6 @@ object MithaqNotifier {
         context: Context,
         contactId: String,
         displayName: String,
-        conflict: Boolean = false,
     ): Boolean {
         ensureChannels(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -187,11 +186,8 @@ object MithaqNotifier {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val name = displayName.ifBlank { "A contact" }
-        val text = if (conflict) {
-            "A conflicting device change was reported. Open Mithaq to review it."
-        } else {
-            "Their identity move was signed by their previous key. Open Mithaq to review it."
-        }
+        val text =
+            "They announced a new identity key. Open Mithaq to review it."
         val notification = NotificationCompat.Builder(context, CHANNEL_DEVICE_CHANGES)
             .setSmallIcon(R.drawable.ic_mithaq_notification)
             .setColor(android.graphics.Color.rgb(224, 181, 74))

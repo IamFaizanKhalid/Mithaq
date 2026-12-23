@@ -109,17 +109,15 @@ data class ContactView(
     val removedByPeer: Boolean = false,
     /** Restored from a contacts-only backup; must be paired fresh. */
     val unpaired: Boolean = false,
-    /** A valid signed move changed this contact's identity; dismissible notice. */
+    /** The contact announced a new identity key; dismissible notice. */
     val rotationNotice: RotationNotice? = null,
-    /** Two different successors were seen for the same sequence. */
-    val rotationConflict: Boolean = false,
     /** The Android device-change notification was already posted. */
     val rotationAlerted: Boolean = false,
     /** The notification was dismissed or skipped; show a "Device changed" pill. */
     val rotationPill: Boolean = false,
     /**
      * This contact still knows our pre-restore identity. The engine keeps
-     * retrying until a handshake confirms the signed move; show "Not synced".
+     * retrying until a handshake confirms the new key; show "Not synced".
      */
     val awaitingMyRotation: Boolean = false,
     val requestedAtEpochMs: Long = 0L,

@@ -428,7 +428,26 @@ internal fun RestoreIdentityScreen(
     var showAttention by remember { mutableStateOf(false) }
     var showWarning by remember { mutableStateOf(false) }
     var restoreError by remember { mutableStateOf<String?>(null) }
+    var pickedUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    var markNotice by remember { mutableStateOf<String?>(null) }
     val inspected = bundle
+
+    fun writeBackupFile(uri: android.net.Uri, text: String): Boolean {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        for (mode in listOf("wt", "rwt", "w")) {
+            val written = runCatching {
+                val out = context.contentResolver.openOutputStream(uri, mode)
+                    ?: return@runCatching false
+                out.use {
+                    it.write(bytes)
+                    it.flush()
+                }
+                true
+            }.getOrDefault(false)
+            if (written) return true
+        }
+        return false
+    }
 
     fun inspect(pass: String) {
         val text = code
@@ -448,6 +467,9 @@ internal fun RestoreIdentityScreen(
             .onFailure {
                 bundle = null
                 error = when {
+                    it is IdentityBackup.AlreadyRestoredException ->
+                        "This backup has already been restored and can't be used again. " +
+                            "Pick another backup file."
                     it is IdentityBackup.WrongPasswordException ->
                         "Wrong password. Check it and try again."
                     IdentityBackup.isEncrypted(text) ->
@@ -467,11 +489,30 @@ internal fun RestoreIdentityScreen(
         )
         engine.restoreBackup(code, password, selection)
             .onSuccess {
+                // Mark the picked file as already used so it can never be
+                // restored a second time. The marker lives inside the
+                // encrypted payload sealed with the same password.
+                val uri = pickedUri
+                val marked = if (uri != null) {
+                    runCatching {
+                        writeBackupFile(uri, IdentityBackup.markRestored(code, password))
+                    }.getOrDefault(false)
+                } else {
+                    false
+                }
+                markNotice = if (marked) {
+                    null
+                } else {
+                    "The backup file could not be marked as used. Delete or move it so " +
+                        "it can't be restored again."
+                }
                 summary = it
                 onNotify("Restore complete")
             }
             .onFailure {
                 restoreError = when {
+                    it is IdentityBackup.AlreadyRestoredException ->
+                        "This backup has already been restored and can't be used again."
                     it is IdentityBackup.WrongPasswordException ->
                         "Wrong password. Check it and try again."
                     else -> it.message ?: "This backup is damaged or incomplete."
@@ -512,9 +553,11 @@ internal fun RestoreIdentityScreen(
         } else {
             code = text
             fileName = readName(uri)
+            pickedUri = uri
             password = ""
             bundle = null
             error = null
+            markNotice = null
             if (IdentityBackup.isEncrypted(text)) {
                 showPassword = true
             } else {
@@ -845,13 +888,21 @@ internal fun RestoreIdentityScreen(
     }
 
     summary?.let { done ->
+        val note = markNotice
         AlertDialog(
             onDismissRequest = { if (!done.identityRestored) onDismiss() },
             title = { Text("Restore complete") },
-            text = if (done.identityRestored) {
-                { Text("Mithaq will restart to finish.") }
-            } else {
-                null
+            text = when {
+                done.identityRestored && note != null -> {
+                    { Text("$note\n\nMithaq will restart to finish.") }
+                }
+                done.identityRestored -> {
+                    { Text("Mithaq will restart to finish.") }
+                }
+                note != null -> {
+                    { Text(note) }
+                }
+                else -> null
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -1300,9 +1351,10 @@ internal fun ShareAddressCard(address: String, onCopy: () -> Unit) {
 }
 
 /**
- * Shown when a contact presented a valid signed move away from this device's
- * identity. The old installation cannot be revoked remotely, so it stops
- * itself here and lets the user restore a newer backup if they have one.
+ * Shown when this installation was locked after another device took over the
+ * identity in an older version. The old installation cannot be revoked
+ * remotely, so it stops itself here and lets the user restore a newer backup
+ * if they have one.
  */
 @Composable
 internal fun IdentityLockedScreen(onRestore: () -> Unit) {
@@ -1320,9 +1372,9 @@ internal fun IdentityLockedScreen(onRestore: () -> Unit) {
         )
         Spacer(Modifier.height(10.dp))
         Text(
-            "A contact verified a signed move from this identity's key to a newer " +
-                "device, so this copy is now locked and will not connect. If you have " +
-                "a newer backup, restore it to continue on this device.",
+            "This identity is now active on another device, so this copy is locked " +
+                "and will not connect. If you have a backup, restore it to continue on " +
+                "this device.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,

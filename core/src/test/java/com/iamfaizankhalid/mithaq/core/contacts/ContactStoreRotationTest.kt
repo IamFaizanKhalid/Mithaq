@@ -8,7 +8,6 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 import java.nio.file.Files
 
 class ContactStoreRotationTest {
@@ -35,15 +34,14 @@ class ContactStoreRotationTest {
     }
 
     @Test
-    fun validMoveRekeysContactKeepsTombstoneAndShowsNotice() {
+    fun keyChangeRekeysContactKeepsOldKeyUntilDismissedThenDeletesIt() {
         val store = store()
         val a0 = Identity.generate()
         val a1 = Identity.successorOf(a0)
         addPeer(store, a0)
-        val updated = store.applyRotationChain(a0.contactId, a1.publicKey, a1.rotationChain)
+        val updated = store.applyKeyChange(a0.contactId, a1.publicKey, a1.signingPublicKey)
         assertNotNull(updated)
         assertEquals(a1.contactId, updated!!.contactId)
-        assertEquals(1L, updated.rotationSeq)
         assertTrue(updated.publicKey.contentEquals(a1.publicKey))
         assertTrue(updated.signingKey!!.contentEquals(a1.signingPublicKey))
         assertEquals(listOf(a0.contactId), updated.previousKeys.map { it.contactId })
@@ -54,52 +52,48 @@ class ContactStoreRotationTest {
         assertTrue(updated.rotationNotice!!.oldFingerprint.isNotBlank())
         assertTrue(updated.rotationNotice!!.newFingerprint.isNotBlank())
         assertNull(store.get(a0.contactId))
-        assertEquals(a1.contactId, store.resolve(a0.contactId)?.contactId)
-        assertTrue(store.resolvedRetiredKey(a0.contactId, a0.publicKey) != null)
+        assertNull(store.resolve(a0.contactId))
+        assertEquals(a1.contactId, store.findRetiredContactId(a0.contactId)?.contactId)
+        assertEquals(a1.contactId, store.findRetiredKey(a0.publicKey)?.contactId)
+
+        // Dismissing the key-change notice deletes the old key.
+        store.dismissRotationNotice(a1.contactId)
+        val acknowledged = store.get(a1.contactId)!!
+        assertNull(acknowledged.rotationNotice)
+        assertTrue(acknowledged.previousKeys.isEmpty())
+        assertNull(store.findRetiredKey(a0.publicKey))
     }
 
     @Test
-    fun sameSuccessorAgainIsIdempotentAndCompetingOneFlagsConflict() {
-        val store = store()
-        val a0 = Identity.generate()
-        val first = Identity.successorOf(a0)
-        val second = Identity.successorOf(a0)
-        addPeer(store, a0)
-        assertNotNull(store.applyRotationChain(a0.contactId, first.publicKey, first.rotationChain))
-        val again = store.applyRotationChain(a0.contactId, first.publicKey, first.rotationChain)
-        assertEquals(first.contactId, again?.contactId)
-        assertNull(store.applyRotationChain(a0.contactId, second.publicKey, second.rotationChain))
-        val stored = store.get(first.contactId)
-        assertNotNull(stored)
-        assertEquals(first.contactId, stored!!.contactId)
-        assertTrue(stored.rotationConflict)
-        assertTrue(stored.publicKey.contentEquals(first.publicKey))
-        assertEquals(1L, stored.rotationSeq)
-    }
-
-    @Test
-    fun forgedOrMissingProofIsRejected() {
+    fun keyChangeRejectsMissingSigningKeyRollbackAndCollisions() {
         val store = store()
         val a0 = Identity.generate()
         val a1 = Identity.successorOf(a0)
         val stranger = Identity.generate()
         addPeer(store, a0)
-        assertNull(store.applyRotationChain(a0.contactId, a1.publicKey, emptyList()))
-        val forged = a1.rotationChain.single().copy(issuedAt = 999L)
-        assertNull(store.applyRotationChain(a0.contactId, a1.publicKey, listOf(forged)))
-        assertNull(
-            store.applyRotationChain(
-                a0.contactId,
-                a1.publicKey,
-                listOf(
-                    a1.rotationChain.single().copy(
-                        signature = stranger.signingPrivateKey + ByteArray(32),
-                    ),
-                ),
-            ),
+
+        assertNull(store.applyKeyChange(a0.contactId, a1.publicKey, null))
+        assertNull(store.applyKeyChange(a0.contactId, a1.publicKey, ByteArray(31)))
+        assertNotNull(store.applyKeyChange(a0.contactId, a1.publicKey, a1.signingPublicKey))
+        // A retired key can never be adopted again.
+        assertNull(store.applyKeyChange(a1.contactId, a0.publicKey, a0.signingPublicKey))
+        // A key that belongs to another contact cannot be adopted.
+        addPeer(store, stranger, "Stranger")
+        val another = Identity.generate()
+        assertNull(store.applyKeyChange(a1.contactId, stranger.publicKey, stranger.signingPublicKey))
+        assertTrue(store.get(a1.contactId)!!.publicKey.contentEquals(a1.publicKey))
+        assertTrue(store.get(stranger.contactId)!!.publicKey.contentEquals(stranger.publicKey))
+        assertNotNull(store.applyKeyChange(a1.contactId, another.publicKey, another.signingPublicKey))
+        assertEquals(another.contactId, store.get(another.contactId)?.contactId)
+        assertNotNull(store.get(another.contactId)!!.rotationNotice)
+        assertTrue(
+            store.get(another.contactId)!!.previousKeys.any {
+                it.contactId == a1.contactId
+            },
         )
-        assertEquals(a0.contactId, store.get(a0.contactId)?.contactId)
-        assertFalse(store.get(a0.contactId)!!.rotationConflict)
+        // A key retired by any contact can never be adopted again.
+        assertNull(store.applyKeyChange(another.contactId, a1.publicKey, a1.signingPublicKey))
+        assertEquals(another.contactId, store.get(another.contactId)?.contactId)
     }
 
     @Test
@@ -116,33 +110,95 @@ class ContactStoreRotationTest {
         assertFalse(unpaired.approved)
         assertNull(unpaired.signingKey)
         assertTrue(unpaired.previousKeys.isEmpty())
-        assertTrue(unpaired.rotationChain.isEmpty())
+        assertNull(unpaired.knownLocalKeyId)
 
         val paired = store()
         assertEquals(
             1,
-            paired.restoreFromBackup(backup, unpaired = false, awaitingMyRotation = true),
+            paired.restoreFromBackup(
+                backup,
+                unpaired = false,
+                awaitingMyRotation = true,
+                defaultKnownLocalKeyId = "OLDLOCALKEY",
+            ),
         )
         val active = paired.get(peer.contactId)!!
         assertFalse(active.unpaired)
         assertTrue(active.approved)
         assertTrue(active.awaitingMyRotation)
+        assertEquals("OLDLOCALKEY", active.knownLocalKeyId)
         assertTrue(active.signingKey!!.contentEquals(peer.signingPublicKey))
     }
 
     @Test
-    fun awaitingMarkerClearsOnlyAfterPeerProvesItLearnedNewIdentity() {
+    fun awaitingMarkerAndKnownLocalKeyClearOnlyAfterDelivery() {
         val store = store()
+        val oldLocal = Identity.generate()
+        val newLocal = Identity.successorOf(oldLocal)
         val a0 = Identity.generate()
-        val a1 = Identity.successorOf(a0)
         addPeer(store, a0)
         val backup = JSONArray().put(store.get(a0.contactId)!!.toBackupJson())
         val restored = store()
-        restored.restoreFromBackup(backup, unpaired = false, awaitingMyRotation = true)
-        restored.markAllAwaitingMyRotation()
+        restored.restoreFromBackup(
+            backup,
+            unpaired = false,
+            awaitingMyRotation = true,
+            defaultKnownLocalKeyId = oldLocal.contactId,
+        )
+        restored.markAllAwaitingMyRotation(defaultKnownLocalKeyId = newLocal.contactId)
+        assertEquals(oldLocal.contactId, restored.get(a0.contactId)!!.knownLocalKeyId)
         assertTrue(restored.get(a0.contactId)!!.awaitingMyRotation)
-        restored.markMyRotationDelivered(a0.contactId)
+        restored.markMyRotationDelivered(a0.contactId, newLocal.contactId)
         assertFalse(restored.get(a0.contactId)!!.awaitingMyRotation)
+        assertEquals(newLocal.contactId, restored.get(a0.contactId)!!.knownLocalKeyId)
+    }
+
+    @Test
+    fun backupStoresKnownLocalKeyForUnsyncedContactAndRestorePreservesIt() {
+        val source = store()
+        val peer = Identity.generate()
+        val oldLocal = Identity.generate()
+        addPeer(source, peer)
+        source.markAllAwaitingMyRotation(defaultKnownLocalKeyId = oldLocal.contactId)
+        assertTrue(source.get(peer.contactId)!!.awaitingMyRotation)
+        assertEquals(oldLocal.contactId, source.get(peer.contactId)!!.knownLocalKeyId)
+
+        val portable = source.get(peer.contactId)!!.toBackupJson()
+        assertEquals(oldLocal.contactId, portable.getString("knownLocalKeyId"))
+        assertTrue(portable.optBoolean("awaitingMyRotation"))
+
+        val target = store()
+        val newLocal = Identity.successorOf(oldLocal)
+        target.restoreFromBackup(
+            JSONArray().put(portable),
+            unpaired = false,
+            awaitingMyRotation = true,
+            defaultKnownLocalKeyId = newLocal.contactId,
+        )
+        val restored = target.get(peer.contactId)!!
+        assertEquals(oldLocal.contactId, restored.knownLocalKeyId)
+        assertTrue(restored.awaitingMyRotation)
+    }
+
+    @Test
+    fun legacyAwaitingContactWithoutKnownKeyUsesAwaitingFallback() {
+        val source = store()
+        val peer = Identity.generate()
+        val oldLocal = Identity.generate()
+        val currentLocal = Identity.successorOf(oldLocal)
+        addPeer(source, peer)
+        val portable = source.get(peer.contactId)!!.toBackupJson()
+        portable.put("awaitingMyRotation", true).remove("knownLocalKeyId")
+
+        val target = store()
+        target.restoreFromBackup(
+            JSONArray().put(portable),
+            unpaired = false,
+            awaitingMyRotation = true,
+            defaultKnownLocalKeyId = currentLocal.contactId,
+            legacyAwaitingKnownLocalKeyId = oldLocal.contactId,
+        )
+        assertEquals(oldLocal.contactId, target.get(peer.contactId)!!.knownLocalKeyId)
     }
 
     @Test
@@ -157,96 +213,22 @@ class ContactStoreRotationTest {
     }
 
     @Test
-    fun multiStepChainAppliesFromAnAlreadyRotatedContact() {
-        val store = store()
-        val a0 = Identity.generate()
-        val a1 = Identity.successorOf(a0)
-        val a2 = Identity.successorOf(a1)
-        addPeer(store, a0)
-        val first = store.applyRotationChain(a0.contactId, a1.publicKey, a1.rotationChain)
-        assertNotNull(first)
-        assertEquals(a1.contactId, first!!.contactId)
-        val second = store.applyRotationChain(a1.contactId, a2.publicKey, a2.rotationChain)
-        assertNotNull(second)
-        assertEquals(a2.contactId, second!!.contactId)
-        assertEquals(2L, second.rotationSeq)
-        assertEquals(listOf(a0.contactId, a1.contactId), second.previousKeys.map { it.contactId })
-    }
-
-    @Test
-    fun fullChainWithKnownHistoryStillAppliesNextMove() {
-        val store = store()
-        val a0 = Identity.generate()
-        val a1 = Identity.successorOf(a0)
-        val a2 = Identity.successorOf(a1)
-        val a3 = Identity.successorOf(a2)
-        addPeer(store, a0)
-        assertNotNull(
-            store.applyRotationChain(a0.contactId, a1.publicKey, a1.rotationChain),
-        )
-        assertNotNull(
-            store.applyRotationChain(a1.contactId, a2.publicKey, a2.rotationChain),
-        )
-        val third = store.applyRotationChain(a2.contactId, a3.publicKey, a3.rotationChain)
-        assertNotNull(third)
-        assertEquals(a3.contactId, third!!.contactId)
-        assertEquals(3L, third.rotationSeq)
-        assertEquals(
-            listOf(a0.contactId, a1.contactId, a2.contactId),
-            third.previousKeys.map { it.contactId },
-        )
-    }
-
-    @Test
-    fun chainIsFoundWhenPrefixIsNotYetInContactBook() {
-        val store = store()
-        val a0 = Identity.generate()
-        val a1 = Identity.successorOf(a0)
-        val a2 = Identity.successorOf(a1)
-        addPeer(store, a0)
-        // A restored device sends its immediate predecessor (a1) as the
-        // routing prefix, but this contact still only knows a0.
-        assertNull(store.resolve(a1.contactId))
-        val updated = store.applyRotationChain(a2.publicKey, a2.rotationChain)
-        assertNotNull(updated)
-        assertEquals(a2.contactId, updated!!.contactId)
-        assertEquals(2L, updated.rotationSeq)
-        assertEquals(listOf(a0.contactId, a1.contactId), updated.previousKeys.map { it.contactId })
-        assertNull(store.get(a0.contactId))
-        assertEquals(a2.contactId, store.resolve(a0.contactId)?.contactId)
-        assertEquals(a2.contactId, store.resolve(a1.contactId)?.contactId)
-    }
-
-    @Test
-    fun rotationClearsStaleEndpointsAndAcceptsFreshOnes() {
+    fun keyChangeClearsStaleEndpointsAndAcceptsFreshOnes() {
         val store = store()
         val a0 = Identity.generate()
         val a1 = Identity.successorOf(a0)
         addPeer(store, a0)
         store.updateEndpoint(a0.contactId, Endpoint("192.168.1.5", 47821))
         store.setIroh(a0.contactId, "{\"id\":\"old\"}")
-        val rotated = store.applyRotationChain(a0.contactId, a1.publicKey, a1.rotationChain)
-        assertNotNull(rotated)
-        assertNull(rotated!!.lastEndpoint)
-        assertNull(rotated.irohTicket)
+        val changed = store.applyKeyChange(a0.contactId, a1.publicKey, a1.signingPublicKey)
+        assertNotNull(changed)
+        assertNull(changed!!.lastEndpoint)
+        assertNull(changed.irohTicket)
         store.updateEndpoint(a1.contactId, Endpoint("192.168.1.9", 47821))
         store.setIroh(a1.contactId, "{\"id\":\"new\"}")
         val refreshed = store.get(a1.contactId)!!
         assertEquals(Endpoint("192.168.1.9", 47821), refreshed.lastEndpoint)
         assertEquals("{\"id\":\"new\"}", refreshed.irohTicket)
-    }
-
-    @Test
-    fun dismissesNotice() {
-        val store = store()
-        val a0 = Identity.generate()
-        val a1 = Identity.successorOf(a0)
-        addPeer(store, a0)
-        store.applyRotationChain(a0.contactId, a1.publicKey, a1.rotationChain)
-        assertNotNull(store.get(a1.contactId)!!.rotationNotice)
-        store.dismissRotationNotice(a1.contactId)
-        assertNull(store.get(a1.contactId)!!.rotationNotice)
-        assertEquals(listOf(a0.contactId), store.get(a1.contactId)!!.previousKeys.map { it.contactId })
     }
 
     @Test
@@ -256,9 +238,9 @@ class ContactStoreRotationTest {
         val a0 = Identity.generate()
         val a1 = Identity.successorOf(a0)
         addPeer(store, a0)
-        val rotated = store.applyRotationChain(a0.contactId, a1.publicKey, a1.rotationChain)!!
-        assertFalse(rotated.rotationAlerted)
-        assertFalse(rotated.rotationPill)
+        val changed = store.applyKeyChange(a0.contactId, a1.publicKey, a1.signingPublicKey)!!
+        assertFalse(changed.rotationAlerted)
+        assertFalse(changed.rotationPill)
 
         store.markRotationAlerted(a1.contactId)
         assertTrue(ContactStore(dir).get(a1.contactId)!!.rotationAlerted)
@@ -267,26 +249,29 @@ class ContactStoreRotationTest {
         assertTrue(reopened.rotationAlerted)
         assertTrue(reopened.rotationPill)
         assertNotNull(reopened.rotationNotice)
+        assertEquals(1, reopened.previousKeys.size)
 
         store.dismissRotationNotice(a1.contactId)
         val acknowledged = ContactStore(dir).get(a1.contactId)!!
         assertNull(acknowledged.rotationNotice)
         assertFalse(acknowledged.rotationAlerted)
         assertFalse(acknowledged.rotationPill)
+        assertTrue(acknowledged.previousKeys.isEmpty())
     }
 
     @Test
-    fun portableBackupAndRestoreDropTransientAlertState() {
+    fun portableBackupAndRestoreDropTransientAlertStateAndOldKeys() {
         val source = store()
         val a0 = Identity.generate()
         val a1 = Identity.successorOf(a0)
         addPeer(source, a0)
-        source.applyRotationChain(a0.contactId, a1.publicKey, a1.rotationChain)
+        source.applyKeyChange(a0.contactId, a1.publicKey, a1.signingPublicKey)
         source.markRotationAlerted(a1.contactId)
         source.showRotationPill(a1.contactId)
         val portable = source.get(a1.contactId)!!.toBackupJson()
         assertFalse(portable.optBoolean("rotationAlerted", false))
         assertFalse(portable.optBoolean("rotationPill", false))
+        assertFalse(portable.has("previousKeys") && portable.getJSONArray("previousKeys").length() > 0)
 
         val stored = source.get(a1.contactId)!!.toJson()
         stored.put("rotationAlerted", true).put("rotationPill", true)
@@ -299,64 +284,6 @@ class ContactStoreRotationTest {
         assertFalse(restored.rotationAlerted)
         assertFalse(restored.rotationPill)
         assertNull(restored.rotationNotice)
-    }
-
-    @Test
-    fun restoredDialWithPreviousKeyAdvancesKnownAncestorToCurrentKey() {
-        val store = store()
-        val original = Identity.generate()
-        val firstRestore = Identity.successorOf(original)
-        val secondRestore = Identity.successorOf(firstRestore)
-        addPeer(store, original)
-        // The restored phone dials with the key it had before the last
-        // restore; this contact only knows the original ancestor.
-        val previous = secondRestore.previousHandshakeIdentity()
-        assertNotNull(previous)
-        val updated = store.applyRotationChain(
-            previous!!.publicKey,
-            secondRestore.rotationChain,
-        )
-        assertNotNull(updated)
-        assertEquals(secondRestore.contactId, updated!!.contactId)
-        assertTrue(updated.signingKey!!.contentEquals(secondRestore.signingPublicKey))
-        assertNull(store.get(original.contactId))
-    }
-
-    @Test
-    fun competingMoveReAlertsAfterDismissal() {
-        val store = store()
-        val a0 = Identity.generate()
-        val first = Identity.successorOf(a0)
-        val second = Identity.successorOf(a0)
-        addPeer(store, a0)
-        store.applyRotationChain(a0.contactId, first.publicKey, first.rotationChain)
-        store.markRotationAlerted(first.contactId)
-        store.showRotationPill(first.contactId)
-        assertNull(store.applyRotationChain(first.contactId, second.publicKey, second.rotationChain))
-        val conflicted = store.get(first.contactId)!!
-        assertTrue(conflicted.rotationConflict)
-        assertFalse(conflicted.rotationAlerted)
-        assertFalse(conflicted.rotationPill)
-    }
-
-    @Test
-    fun competingChainIsFoundWhenPrefixIsNotYetInContactBook() {
-        val store = store()
-        val original = Identity.generate()
-        val accepted = Identity.successorOf(original)
-        val competing = Identity.successorOf(original)
-        addPeer(store, original)
-        assertNotNull(
-            store.applyRotationChain(original.contactId, accepted.publicKey, accepted.rotationChain),
-        )
-        // The competing restore dials with its fresh key, which the contact
-        // book has never seen. It must still be matched to the stored contact
-        // and flagged instead of being treated as an unrelated peer.
-        assertNull(store.resolve(competing.contactId))
-        assertNull(store.applyRotationChain(competing.publicKey, competing.rotationChain))
-        val stored = store.get(accepted.contactId)!!
-        assertTrue(stored.rotationConflict)
-        assertTrue(stored.publicKey.contentEquals(accepted.publicKey))
-        assertFalse(store.get(competing.contactId) != null)
+        assertTrue(restored.previousKeys.isEmpty())
     }
 }

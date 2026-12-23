@@ -874,9 +874,12 @@ internal fun ContactDialog(
                                     )
                                     Spacer(Modifier.height(6.dp))
                                     Text(
-                                        "This was signed by their previous key. " +
-                                            "Old fingerprint: ${notice.oldFingerprint}\n" +
-                                            "New fingerprint: ${notice.newFingerprint}",
+                                        "They restored from a backup and announced a new " +
+                                            "identity key. Old fingerprint: " +
+                                            "${notice.oldFingerprint}\n" +
+                                            "New fingerprint: ${notice.newFingerprint}\n" +
+                                            "The old key stays unusable on this device and " +
+                                            "is deleted after you tap OK.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = WarningContent,
                                     )
@@ -906,39 +909,6 @@ internal fun ContactDialog(
                                             )
                                         }
                                     }
-                                }
-                            }
-                        }
-                    }
-                    if (contact.rotationConflict) {
-                        item {
-                            Card(
-                                colors = CardDefaults.cardColors(
-                                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                                ),
-                            ) {
-                                Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                                    Text(
-                                        "Conflicting identity move detected",
-                                        style = MaterialTheme.typography.titleSmall,
-                                    )
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        "Two different new identities claim to come from " +
-                                            "${contact.displayName}. Their old key is still " +
-                                            "listed so you can verify face to face.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                    Spacer(Modifier.height(8.dp))
-                                    TextButton(
-                                        onClick = {
-                                            engine.dismissRotationNotice(contact.contactId)
-                                            MithaqNotifier.cancelDeviceChanged(
-                                                context,
-                                                contact.contactId,
-                                            )
-                                        },
-                                    ) { Text("Dismiss") }
                                 }
                             }
                         }

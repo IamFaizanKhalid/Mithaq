@@ -1530,7 +1530,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     /**
      * Restores the selected sections from a backup bundle. A restore is a
      * full replacement for the selected sections: previous contacts, removal
-     * tombstones, people and settings are cleared before backup data is applied.
+     * records, people and settings are cleared before backup data is applied.
      *
      * Contacts restored without identity keys become unpaired address-book
      * entries; they must be paired fresh. An identity restore overwrites the
@@ -1558,6 +1558,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
 
         val wasLocked = identityLocked
+        val liveIdentity = identity
+        val backupIdentity = bundle.identity
         if (selection.contacts) {
             connections.disconnectAll("restored from backup")
             streams.values.toList().forEach { closeStreamHandle(it, "restored from backup") }
@@ -1574,27 +1576,34 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
         var identityRestored = false
         if (selection.identity) {
-            // Restoring never makes the backed-up key active again: it becomes
-            // a fresh successor key pair, and the old key only signs the move.
-            val successor = Identity.successorOf(bundle.identity!!)
+            // Restoring never makes the backed-up key active again: a fresh
+            // key pair becomes current and every backed-up pair is kept so
+            // contacts can be reached once with the key they already know.
+            val successor = Identity.successorOf(
+                backupIdentity!!,
+                alsoRetired = listOf(liveIdentity),
+            )
             Identity.persist(appContext, successor)
             // Restoring identity also clears a moved-identity lock from an
             // older installation, since the user supplied a newer backup.
             identityLocked = false
             prefs.edit().remove(KEY_IDENTITY_LOCKED).apply()
             identityRestored = true
-            // The running engine still holds the superseded identity in
-            // memory. Stop all transports and background reconnects now so it
-            // cannot connect with the old key or write runtime endpoint state
-            // before the user restarts Mithaq.
+            // The running engine still holds the old identity in memory. Stop
+            // all transports and background reconnects now so it cannot
+            // connect with the old key or write runtime endpoint state before
+            // the user restarts Mithaq.
             stop()
-            log("identity: restored as new device key seq ${successor.seq}; restart required")
+            log("identity: restored as new device key ${successor.contactId}; restart required")
         }
+        val legacyAwaitingKnownKeyId = backupIdentity?.previousKeys?.lastOrNull()?.contactId
         val contactsRestored = if (selection.contacts) {
             contacts.restoreFromBackup(
                 bundle.contacts!!,
                 unpaired = !identityRestored,
                 awaitingMyRotation = identityRestored,
+                defaultKnownLocalKeyId = backupIdentity?.contactId,
+                legacyAwaitingKnownLocalKeyId = legacyAwaitingKnownKeyId,
             )
         } else {
             0
@@ -1605,10 +1614,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 .apply()
         }
         if (identityRestored) {
-            // Any contact that was already on this device also still knows the
-            // superseded key and must receive the signed move on its next
-            // handshake, even when the contacts section was not selected.
-            contacts.markAllAwaitingMyRotation()
+            // Any contact that was already on this device also still knows an
+            // old key and must learn the new one on its next handshake, even
+            // when the contacts section was not selected.
+            contacts.markAllAwaitingMyRotation(
+                defaultKnownLocalKeyId = liveIdentity.contactId,
+                legacyAwaitingLocalKeyId = liveIdentity.previousKeys.lastOrNull()?.contactId,
+            )
         }
         var settingsRestored = false
         if (selection.settings) {
@@ -3019,7 +3031,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return fallback
     }
 
-    /** Dismisses the informational notice after a valid signed identity move. */
+    /**
+     * Dismisses the key-change notice and deletes the contact's old key from
+     * this device.
+     */
     fun dismissRotationNotice(contactId: String) {
         contacts.dismissRotationNotice(contactId)
         refresh()
@@ -3036,12 +3051,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
-     * The user says a signed move was not really their contact. The moved
+     * The user says the new identity was not really their contact. The moved
      * contact is removed so they would have to pair again from scratch.
      */
     fun rejectRotation(contactId: String) {
         removeContact(contactId)
-        log("identity: user rejected rotation for $contactId; contact removed")
+        log("identity: user rejected key change for $contactId; contact removed")
     }
 
     fun removeContact(contactId: String) {
@@ -4419,7 +4434,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 removedByPeer = contact.removedByPeer,
                 unpaired = contact.unpaired,
                 rotationNotice = contact.rotationNotice,
-                rotationConflict = contact.rotationConflict,
                 rotationAlerted = contact.rotationAlerted,
                 rotationPill = contact.rotationPill,
                 awaitingMyRotation = contact.awaitingMyRotation,

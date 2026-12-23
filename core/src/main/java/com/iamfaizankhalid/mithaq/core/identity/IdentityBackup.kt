@@ -13,8 +13,10 @@ import javax.crypto.spec.SecretKeySpec
 /**
  * Portable Mithaq backup. A bundle holds any combination of:
  *
- *  - identity keys (X25519 pair and display name),
- *  - contacts (portable address-book entries, never runtime endpoint state),
+ *  - identity key pairs (the current X25519/Ed25519 pair and every earlier
+ *    pair kept by restores) plus display name,
+ *  - contacts (portable address-book entries with their public keys and, for
+ *    contacts not synced yet, the local identity key they last connected with),
  *  - settings (Mithaq-owned settings and per-app policy),
  *  - dependent app settings (opaque, namespaced blobs owned by the app).
  *
@@ -34,7 +36,7 @@ object IdentityBackup {
     /**
      * Decoded backup. [identity] is the identity that was active when the
      * backup was created; restoring it never makes it active again, it only
-     * signs the move to a fresh successor identity.
+     * provides the old key pairs used to reconnect with contacts.
      */
     data class Bundle(
         val identity: Identity?,
@@ -53,6 +55,10 @@ object IdentityBackup {
     /** The password did not decrypt the AES-GCM blob (tag mismatch). */
     class WrongPasswordException : Exception("Incorrect password")
 
+    /** The backup file already has the encrypted restored marker. */
+    class AlreadyRestoredException :
+        Exception("This backup has already been restored and can't be used again")
+
     private const val PREFIX = "mithaq-key:v1:"
     private const val PREFIX_ENCRYPTED = "mithaq-key:v1e:"
     private const val ITERATIONS = 150_000
@@ -61,6 +67,8 @@ object IdentityBackup {
     private const val IV_BYTES = 12
     private const val TAG_BYTES = 16
     private const val TAG_BITS = TAG_BYTES * 8
+    private const val RESTORED_FLAG = "restored"
+    private const val RESTORED_AT = "restoredAt"
 
     fun isEncrypted(code: String): Boolean = code.trim().startsWith(PREFIX_ENCRYPTED)
 
@@ -89,17 +97,18 @@ object IdentityBackup {
             payload.put("pk", b64(identity.publicKey))
             payload.put("ssk", b64(identity.signingPrivateKey))
             payload.put("spk", b64(identity.signingPublicKey))
-            payload.put("seq", identity.seq)
-            payload.put(
-                "rotationChain",
-                JSONArray().apply { identity.rotationChain.forEach { put(it.toJson()) } },
-            )
-            if (identity.previousPrivateKeys.isNotEmpty()) {
+            if (identity.previousKeys.isNotEmpty()) {
                 payload.put(
-                    "previousPrivateKeys",
+                    "previousKeys",
                     JSONArray().apply {
-                        identity.previousPrivateKeys.forEach {
-                            put(b64(it))
+                        identity.previousKeys.forEach { pair ->
+                            put(
+                                JSONObject()
+                                    .put("sk", b64(pair.privateKey))
+                                    .put("pk", b64(pair.publicKey))
+                                    .put("ssk", b64(pair.signingPrivateKey))
+                                    .put("spk", b64(pair.signingPublicKey)),
+                            )
                         }
                     },
                 )
@@ -108,10 +117,117 @@ object IdentityBackup {
         bundle.contacts?.let { payload.put("contacts", it) }
         bundle.settings?.let { payload.put("settings", it) }
         bundle.appSettings?.let { payload.put("appSettings", it) }
+        return seal(payload, password)
+    }
 
+    /** Identity-only convenience used by the existing export path. */
+    fun encode(identity: Identity, displayName: String, password: String = ""): String =
+        encode(
+            Bundle(
+                identity = identity,
+                displayName = displayName,
+                createdAtEpochMs = System.currentTimeMillis(),
+            ),
+            password,
+        )
+
+    /**
+     * Decodes a backup. A backup that was already restored is rejected with
+     * [AlreadyRestoredException] before any of its data can be applied.
+     */
+    fun decode(code: String, password: String = ""): Result<Bundle> = runCatching {
+        val json = decryptJson(code, password)
+        if (json.optBoolean(RESTORED_FLAG, false)) {
+            throw AlreadyRestoredException()
+        }
+        parseBundle(json)
+    }
+
+    /**
+     * Marks a backup as already restored and returns the re-encrypted file
+     * contents. The marker lives inside the password-protected payload and is
+     * sealed with the same password as the original backup.
+     */
+    fun markRestored(code: String, password: String = ""): String {
+        val payload = decryptJson(code, password)
+        payload.put(RESTORED_FLAG, true)
+        payload.put(RESTORED_AT, System.currentTimeMillis())
+        return seal(payload, password)
+    }
+
+    @Suppress("unused")
+    fun isAlreadyRestored(code: String, password: String = ""): Boolean = runCatching {
+        decryptJson(code, password).optBoolean(RESTORED_FLAG, false)
+    }.getOrDefault(false)
+
+    private fun parseBundle(json: JSONObject): Bundle {
+        val identityKeys = listOf("sk", "pk", "ssk", "spk")
+        val identity = if (identityKeys.any { json.has(it) }) {
+            if (identityKeys.any { json.optString(it).isEmpty() }) {
+                throw IllegalArgumentException("This backup's identity is incomplete")
+            }
+            val privateKey = unb64(json.getString("sk"))
+            val publicKey = unb64(json.getString("pk"))
+            val signingPrivate = unb64(json.getString("ssk"))
+            val signingPublic = unb64(json.getString("spk"))
+            val identityJson = JSONObject()
+                .put("version", 1)
+                .put("privateKey", Base64.encodeToString(privateKey, Base64.NO_WRAP))
+                .put("publicKey", Base64.encodeToString(publicKey, Base64.NO_WRAP))
+                .put("signingPrivateKey", Base64.encodeToString(signingPrivate, Base64.NO_WRAP))
+                .put("signingPublicKey", Base64.encodeToString(signingPublic, Base64.NO_WRAP))
+            val previousArray = json.optJSONArray("previousKeys")
+            if (previousArray != null) {
+                val full = JSONArray()
+                for (index in 0 until previousArray.length()) {
+                    val item = previousArray.getJSONObject(index)
+                    full.put(
+                        JSONObject()
+                            .put("privateKey", std(unb64(item.getString("sk"))))
+                            .put("publicKey", std(unb64(item.getString("pk"))))
+                            .put(
+                                "signingPrivateKey",
+                                std(unb64(item.getString("ssk"))),
+                            )
+                            .put(
+                                "signingPublicKey",
+                                std(unb64(item.getString("spk"))),
+                            ),
+                    )
+                }
+                identityJson.put("previousKeys", full)
+            } else {
+                // Older backups kept only retired Noise private keys.
+                val legacy = json.optJSONArray("previousPrivateKeys")
+                if (legacy != null) {
+                    val converted = JSONArray()
+                    for (index in 0 until legacy.length()) {
+                        converted.put(std(unb64(legacy.getString(index))))
+                    }
+                    identityJson.put("previousPrivateKeys", converted)
+                }
+            }
+            val restored = Identity.fromJson(identityJson)
+            if (!restored.publicKey.contentEquals(publicKey)) {
+                throw IllegalArgumentException("The backup's key pair is inconsistent")
+            }
+            restored
+        } else {
+            null
+        }
+        return Bundle(
+            identity = identity,
+            displayName = json.optString("name"),
+            contacts = json.optJSONArray("contacts"),
+            settings = json.optJSONObject("settings"),
+            appSettings = json.optJSONObject("appSettings"),
+            createdAtEpochMs = json.optLong("createdAt", 0L),
+        )
+    }
+
+    private fun seal(payload: JSONObject, password: String): String {
         val body = payload.toString().toByteArray(Charsets.UTF_8)
         if (password.isBlank()) return PREFIX + b64(body)
-
         val salt = ByteArray(SALT_BYTES).also { SecureRandom().nextBytes(it) }
         val iv = ByteArray(IV_BYTES).also { SecureRandom().nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -126,18 +242,7 @@ object IdentityBackup {
         return PREFIX_ENCRYPTED + b64(salt + iv + tag + encrypted)
     }
 
-    /** Identity-only convenience used by the existing export path. */
-    fun encode(identity: Identity, displayName: String, password: String = ""): String =
-        encode(
-            Bundle(
-                identity = identity,
-                displayName = displayName,
-                createdAtEpochMs = System.currentTimeMillis(),
-            ),
-            password,
-        )
-
-    fun decode(code: String, password: String = ""): Result<Bundle> = runCatching {
+    private fun decryptJson(code: String, password: String): JSONObject {
         val trimmed = code.trim().replace("\\s".toRegex(), "")
         val body = when {
             trimmed.startsWith(PREFIX_ENCRYPTED) -> {
@@ -164,63 +269,7 @@ object IdentityBackup {
             trimmed.startsWith(PREFIX) -> unb64(trimmed.removePrefix(PREFIX))
             else -> throw IllegalArgumentException("That is not a Mithaq backup")
         }
-        val json = JSONObject(String(body, Charsets.UTF_8))
-
-        val identityKeys = listOf("sk", "pk", "ssk", "spk")
-        val identity = if (identityKeys.any { json.has(it) }) {
-            if (identityKeys.any { json.optString(it).isEmpty() }) {
-                throw IllegalArgumentException("This backup's identity is incomplete")
-            }
-            val privateKey = unb64(json.getString("sk"))
-            val publicKey = unb64(json.getString("pk"))
-            val signingPrivate = unb64(json.getString("ssk"))
-            val signingPublic = unb64(json.getString("spk"))
-            val retiredJson = JSONArray()
-            json.optJSONArray("previousPrivateKeys")?.let { array ->
-                for (index in 0 until array.length()) {
-                    retiredJson.put(
-                        Base64.encodeToString(unb64(array.getString(index)), Base64.NO_WRAP),
-                    )
-                }
-            }
-            // Identity JSON stores keys with standard Base64; the backup
-            // envelope uses URL-safe unpadded Base64, so re-encode here.
-            val restored = Identity.fromJson(
-                JSONObject()
-                    .put("version", 1)
-                    .put("privateKey", Base64.encodeToString(privateKey, Base64.NO_WRAP))
-                    .put("publicKey", Base64.encodeToString(publicKey, Base64.NO_WRAP))
-                    .put(
-                        "signingPrivateKey",
-                        Base64.encodeToString(signingPrivate, Base64.NO_WRAP),
-                    )
-                    .put(
-                        "signingPublicKey",
-                        Base64.encodeToString(signingPublic, Base64.NO_WRAP),
-                    )
-                    .put("seq", json.optLong("seq", 0L))
-                    .put(
-                        "rotationChain",
-                        json.optJSONArray("rotationChain") ?: JSONArray(),
-                    )
-                    .put("previousPrivateKeys", retiredJson),
-            )
-            if (!restored.publicKey.contentEquals(publicKey)) {
-                throw IllegalArgumentException("The backup's key pair is inconsistent")
-            }
-            restored
-        } else {
-            null
-        }
-
-        Bundle(
-            identity = identity,
-            displayName = json.optString("name"),
-            contacts = json.optJSONArray("contacts"),
-            settings = json.optJSONObject("settings"),
-            appSettings = json.optJSONObject("appSettings"),
-            createdAtEpochMs = json.optLong("createdAt", 0L),
-        )
+        return JSONObject(String(body, Charsets.UTF_8))
     }
 
     private fun deriveKey(password: String, salt: ByteArray): SecretKeySpec {
@@ -237,4 +286,7 @@ object IdentityBackup {
 
     private fun unb64(value: String): ByteArray =
         Base64.decode(value, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+
+    private fun std(bytes: ByteArray): String =
+        Base64.encodeToString(bytes, Base64.NO_WRAP)
 }

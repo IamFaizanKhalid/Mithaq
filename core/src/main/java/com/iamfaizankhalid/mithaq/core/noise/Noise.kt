@@ -15,9 +15,9 @@ import java.io.OutputStream
  *
  * Suite: Noise_IK_25519_ChaChaPoly_BLAKE2s. The static key is the Mithaq
  * identity key; the remote static is pinned from the contact book. The handshake
- * payload is left empty for ordinary pairing and carries signed identity-move
- * records when a contact's key rotated. No custom handshake, key derivation or
- * cipher is introduced here.
+ * payload carries the sender's current public keys so a restored device can
+ * announce its new key over a connection authenticated with the key the contact
+ * already knew. No custom handshake, key derivation or cipher is introduced here.
  */
 object Noise {
     const val PROTOCOL = "Noise_IK_25519_ChaChaPoly_BLAKE2s"
@@ -102,6 +102,11 @@ object Noise {
      * [admitsFirstMessage] is invoked with the raw msg1 before any DH work. It
      * returns null to proceed or a short rejection reason (replay, cache full,
      * rate limited) to abort the handshake.
+     *
+     * [alternativeLocals] are older identity key pairs whose ContactIDs a
+     * peer may still have saved after a restore. The prologue and static key
+     * are part of the Noise transcript, so each pair is tried only when the
+     * previous candidates do not authenticate msg1.
      */
     fun respond(
         local: Identity,
@@ -112,13 +117,7 @@ object Noise {
         acceptRemote: (ByteArray, ByteArray) -> Boolean,
         admitsFirstMessage: ((ByteArray) -> String?)? = null,
         payload: () -> ByteArray = { ByteArray(0) },
-        /**
-         * A restored responder may be dialled using either its current id or
-         * the previous id its peer still has saved. The prologue is part of the
-         * Noise transcript, so try the alternate only when the first does not
-         * authenticate the first message.
-         */
-        fallbackResponderContactId: String? = null,
+        alternativeLocals: List<Identity> = emptyList(),
     ): Result {
         var state: HandshakeState? = null
         try {
@@ -128,15 +127,17 @@ object Noise {
             }
             var firstPayload: ByteArray? = null
             var lastFailure: Exception? = null
-            val candidates = listOfNotNull(
-                responderContactId,
-                fallbackResponderContactId?.takeIf { it != responderContactId },
-            )
-            for (candidate in candidates) {
+            val candidates = ArrayList<Pair<String, Identity>>()
+            candidates += responderContactId to local
+            for (alternative in alternativeLocals) {
+                if (candidates.any { it.first == alternative.contactId }) continue
+                candidates += alternative.contactId to alternative
+            }
+            for ((candidateId, candidateIdentity) in candidates) {
                 val attempt = HandshakeState(PROTOCOL, HandshakeState.RESPONDER)
                 try {
-                    attempt.localKeyPair.setPrivateKey(local.privateKey, 0)
-                    val prologue = prologue(initiatorContactId, candidate)
+                    attempt.localKeyPair.setPrivateKey(candidateIdentity.privateKey, 0)
+                    val prologue = prologue(initiatorContactId, candidateId)
                     attempt.setPrologue(prologue, 0, prologue.size)
                     attempt.start()
                     val firstPayloadBuffer = ByteArray(MAX_HANDSHAKE_MESSAGE)
