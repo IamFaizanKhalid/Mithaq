@@ -20,10 +20,11 @@ internal object ConnectionSuspensionPolicy {
         registered: Int,
         unavailable: Int,
         pending: Int,
+        suspendedState: Int,
     ): Int = when {
         revoked -> unavailable
         !approved -> pending
-        suspended -> unavailable
+        suspended -> suspendedState
         else -> registered
     }
 

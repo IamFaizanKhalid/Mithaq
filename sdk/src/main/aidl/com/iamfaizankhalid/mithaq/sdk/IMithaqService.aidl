@@ -29,7 +29,8 @@ interface IMithaqService {
 
     /**
      * 0 = registered, 1 = unavailable, 2 = waiting for the user to allow it
-     * in Mithaq. Contacts and streams are unavailable until approved.
+     * in Mithaq, 3 = suspended by Mithaq's universal shutdown switch. Contacts
+     * and streams are unavailable until approved.
      */
     int getApplicationState();
 

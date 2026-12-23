@@ -3,7 +3,7 @@ package com.iamfaizankhalid.mithaq.sdk;
 
 /** Events delivered from Mithaq to a registered application. */
 oneway interface IMithaqCallback {
-    /** 0 = registered, 1 = service unavailable. */
+    /** 0 = registered, 1 = unavailable, 2 = pending approval, 3 = suspended. */
     void onServiceStateChanged(int state);
 
     /** A peer opened a virtual stream for this application. */

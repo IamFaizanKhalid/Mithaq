@@ -3804,6 +3804,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         registered = STATE_REGISTERED,
         unavailable = STATE_UNAVAILABLE,
         pending = STATE_PENDING,
+        suspendedState = STATE_SUSPENDED,
     )
 
     fun isApplicationApproved(appId: String): Boolean =
@@ -4903,6 +4904,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         const val STATE_REGISTERED = 0
         const val STATE_UNAVAILABLE = 1
         const val STATE_PENDING = 2
+        const val STATE_SUSPENDED = 3
 
         const val STREAM_UNKNOWN = -1
         const val STREAM_CLOSED = -2

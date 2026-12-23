@@ -570,7 +570,8 @@ responder one DH. Mithaq therefore rejects it cheaply:
 - Approval is per app ID and is stored in Mithaq preferences. Apps are not
   granted access by merely binding to the service.
 - While the universal shutdown switch is on, an approved app's service state is
-  reported as `unavailable` and stream opens are refused.
+  reported as `suspended` (`APP_STATE_SUSPENDED = 3`) and stream opens are
+  refused.
 
 ### Universal shutdown switch
 
@@ -584,7 +585,7 @@ responder one DH. Mithaq therefore rejects it cheaply:
   and the MithaqDrop scan.
 - While suspended, the engine and connection manager refuse reachability
   probes, dials, pairing codes, invite/hotspot joins, nearby adds, scans,
-  diagnostics and app stream opens; app service state is `unavailable` and
+  diagnostics and app stream opens; app service state is `suspended` and
   reachability is reported unreachable. The UI keeps existing contacts and
   settings visible and shows a persistent "Connections suspended" banner plus a
   tinted top-bar icon.
@@ -610,7 +611,9 @@ byte count where a contact ID belongs, and the stream silently fails. An
 incompatible change requires a new API version, not a v1 edit.
 
 `IMithaqCallback` delivers service state, incoming streams, stream closure,
-contact reachability changes and direct/relayed type changes. The hint is
+contact reachability changes and direct/relayed type changes. Application
+state is `0` registered, `1` unavailable, `2` pending approval, or `3`
+suspended by the universal shutdown switch. The hint is
 deliberately small: `0` none, `1` direct (local Wi-Fi, Wi-Fi Direct,
 Bluetooth or direct Iroh), `2` relayed. It says nothing about encryption, and the
 type can change mid-session, so apps must react to the callback rather than

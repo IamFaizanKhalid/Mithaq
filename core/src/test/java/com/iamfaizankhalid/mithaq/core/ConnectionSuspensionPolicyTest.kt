@@ -39,9 +39,9 @@ class ConnectionSuspensionPolicyTest {
     }
 
     @Test
-    fun approvedAppIsUnavailableWhileSuspendedButPendingAndRevokedKeepMeaning() {
+    fun approvedAppIsSuspendedWhileSuspendedButPendingAndRevokedKeepMeaning() {
         assertEquals(
-            1,
+            3,
             ConnectionSuspensionPolicy.applicationState(
                 suspended = true,
                 revoked = false,
@@ -49,6 +49,7 @@ class ConnectionSuspensionPolicyTest {
                 registered = 0,
                 unavailable = 1,
                 pending = 2,
+                suspendedState = 3,
             ),
         )
         assertEquals(
@@ -60,6 +61,7 @@ class ConnectionSuspensionPolicyTest {
                 registered = 0,
                 unavailable = 1,
                 pending = 2,
+                suspendedState = 3,
             ),
         )
         assertEquals(
@@ -71,6 +73,7 @@ class ConnectionSuspensionPolicyTest {
                 registered = 0,
                 unavailable = 1,
                 pending = 2,
+                suspendedState = 3,
             ),
         )
         assertEquals(
@@ -82,6 +85,7 @@ class ConnectionSuspensionPolicyTest {
                 registered = 0,
                 unavailable = 1,
                 pending = 2,
+                suspendedState = 3,
             ),
         )
     }

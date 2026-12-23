@@ -28,6 +28,8 @@ object MithaqSdk {
     const val APP_STATE_REGISTERED: Int = 0
     const val APP_STATE_UNAVAILABLE: Int = 1
     const val APP_STATE_PENDING: Int = 2
+    /** Approved app, but Mithaq's universal shutdown switch stopped connections. */
+    const val APP_STATE_SUSPENDED: Int = 3
 
     const val REACHABILITY_UNKNOWN: Int = 0
     const val REACHABILITY_UNREACHABLE: Int = 1
