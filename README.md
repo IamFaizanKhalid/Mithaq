@@ -72,7 +72,7 @@ v1 scope, the frozen API contract, and the remaining release gates are in
   lowest-latency relay it can reach. Iroh's own DNS/pkarr address discovery is
   off by default. STUN is on by default, sends no key or contact ID, and stops
   probing when turned off. Custom relays must use `https://`.
-- Settings > **Internet** has **Iroh**, **Pairing** and **STUN** entries with on/off switches. **Iroh** contains Iroh, TCP fallback, Discovery and Relay.
+- Settings > **Internet** has **Iroh**, **Pairing**, **STUN** and **DHT** entries with on/off switches. **Iroh** contains Iroh, TCP fallback, Discovery and Relay. Under **DHT**, all bootstrap nodes are listed together; one or more can be selected (at least one stays selected) and `router.bittorrent.com:6881` is selected by default. `host:port` nodes can be added and removed. Selection changes apply immediately to later publishes and lookups.
 - Under **Iroh** > **Relay**, **Relay signaling** (on by default) lets the selected relays
   introduce a direct path even when Relay traffic is off; Mithaq waits for a
   direct path to be selected and rejects relayed traffic. With Relay off,

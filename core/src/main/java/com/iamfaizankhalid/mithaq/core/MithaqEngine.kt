@@ -22,6 +22,8 @@ import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.discovery.DiscoveredPeer
 import com.iamfaizankhalid.mithaq.core.discovery.LanDiscovery
 import com.iamfaizankhalid.mithaq.core.endpoint.DhtClient
+import com.iamfaizankhalid.mithaq.core.endpoint.DhtNode
+import com.iamfaizankhalid.mithaq.core.endpoint.DhtNodeStore
 import com.iamfaizankhalid.mithaq.core.endpoint.EndpointDirectory
 import com.iamfaizankhalid.mithaq.core.endpoint.LocalEndpoint
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
@@ -200,6 +202,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     @Volatile
     private var hotspotSharing = false
     private val stunStore = StunStore(appContext)
+    private val dhtNodeStore = DhtNodeStore(appContext)
     private val natDiagnostics = NatDiagnosticsService()
     private val natRun = AtomicInteger(0)
     private var natAutoJob: kotlinx.coroutines.Job? = null
@@ -213,7 +216,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     @Volatile
     private var stunPublicAtEpochMs = 0L
     private val iroh = IrohTransport(appContext, scope, ::log)
-    private val endpointDht = DhtClient(log = { message -> log(message) })
+    private val endpointDht = DhtClient(
+        bootstrap = configuredDhtBootstrap(),
+        log = { message -> log(message) },
+    )
     private val endpointDirectory = EndpointDirectory(
         identity = identity,
         contacts = contacts,
@@ -1295,6 +1301,51 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return removed
     }
 
+    // ---- DHT bootstrap nodes ---------------------------------------------------
+
+    fun dhtNodes(): List<DhtNode> = dhtNodeStore.nodes()
+
+    /** Always contains at least one node. */
+    fun selectedDhtNodes(): List<DhtNode> = dhtNodeStore.selected()
+
+    fun setDhtNodeSelected(node: DhtNode, selected: Boolean): Boolean {
+        if (!dhtNodeStore.setSelected(node, selected)) return false
+        applyDhtNodeSelection(republish = true)
+        val action = if (selected) "selected" else "unselected"
+        val active = selectedDhtNodes().joinToString(", ") { it.label() }
+        log("dht: $action ${node.label()}; active: $active")
+        refresh()
+        return true
+    }
+
+    fun addDhtNode(value: String): Boolean {
+        val parsed = DhtNode.parse(value) ?: return false
+        if (!dhtNodeStore.add(parsed)) return false
+        dhtNodeStore.setSelected(parsed, true)
+        applyDhtNodeSelection(republish = true)
+        log("dht: saved and selected ${parsed.label()}")
+        refresh()
+        return true
+    }
+
+    fun removeDhtNode(node: DhtNode): Boolean {
+        val normalized = DhtNode.parse(node.label()) ?: return false
+        val wasSelected = selectedDhtNodes().any { it.label() == normalized.label() }
+        if (!dhtNodeStore.remove(normalized)) return false
+        if (wasSelected) applyDhtNodeSelection(republish = true)
+        log("dht: removed ${normalized.label()}")
+        refresh()
+        return true
+    }
+
+    private fun configuredDhtBootstrap(): List<Pair<String, Int>> =
+        selectedDhtNodes().map { it.host to it.port }
+
+    private fun applyDhtNodeSelection(republish: Boolean) {
+        endpointDht.setBootstrap(configuredDhtBootstrap())
+        if (republish) publishEndpointRecords(reason = "DHT node")
+    }
+
     /** Invalidates an in-flight test and any result it may still produce. */
     private fun discardNatResult() {
         natRun.incrementAndGet()
@@ -1853,6 +1904,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .put("relays", relayStore.exportState())
             .put("servers", servers.exportState())
             .put("stun", stunStore.exportState())
+            .put("dht", dhtNodeStore.exportState())
             .put("appAccess", exportAppAccess())
     }
 
@@ -1866,6 +1918,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         settings.optJSONObject("relays")?.let { relayStore.importState(it) }
         settings.optJSONObject("servers")?.let { servers.importState(it) }
         settings.optJSONObject("stun")?.let { stunStore.importState(it) }
+        settings.optJSONObject("dht")?.let { dhtNodeStore.importState(it) }
         val values = settings.optJSONObject("mithaq")
         if (values != null) {
             val next = ConnectionOptions(
@@ -1911,6 +1964,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val appAccess = settings.optJSONObject("appAccess")
             ?.let(AppAccessPolicy::fromJson)
             ?: AppAccessPolicy()
+        applyDhtNodeSelection(republish = false)
         applyRestoredAppAccess(appAccess)
         ensureRelaySelection()
         syncRelays()

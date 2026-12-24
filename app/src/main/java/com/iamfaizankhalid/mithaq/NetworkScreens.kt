@@ -49,6 +49,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -124,6 +125,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -147,6 +149,7 @@ import com.iamfaizankhalid.mithaq.core.PhotoSyncMode
 import com.iamfaizankhalid.mithaq.core.ContactGroupView
 import com.iamfaizankhalid.mithaq.core.ContactView
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
+import com.iamfaizankhalid.mithaq.core.endpoint.DhtNode
 import com.iamfaizankhalid.mithaq.core.DiagCheck
 import com.iamfaizankhalid.mithaq.core.DiagStatus
 import com.iamfaizankhalid.mithaq.core.PathView
@@ -332,6 +335,7 @@ private enum class InternetPage(val title: String) {
     IROH("Iroh"),
     PAIRING("Pairing"),
     STUN("STUN"),
+    DHT("DHT"),
 }
 
 @Composable
@@ -345,6 +349,7 @@ internal fun InternetSettingsScreen(
     var newPairingServer by remember { mutableStateOf("") }
     var newRelay by remember { mutableStateOf("") }
     var newStunServer by remember { mutableStateOf("") }
+    var newDhtNode by remember { mutableStateOf("") }
     var pairingServerMenu by remember { mutableStateOf(false) }
     var stunServerMenu by remember { mutableStateOf(false) }
     var confirmIrohDiscovery by remember { mutableStateOf(false) }
@@ -362,6 +367,10 @@ internal fun InternetSettingsScreen(
     }
     val stunServers = remember(revision) { engine.stunServers() }
     val selectedStunServer = remember(revision) { engine.selectedStunServer() }
+    val dhtNodes = remember(revision) { engine.dhtNodes() }
+    val selectedDhtLabels = remember(revision) {
+        engine.selectedDhtNodes().map { it.label() }.toSet()
+    }
     val result = state.nat
 
     ScreenDialog(
@@ -419,6 +428,24 @@ internal fun InternetSettingsScreen(
                                 },
                                 onOpen = { page = InternetPage.STUN },
                                 iconRes = R.drawable.ic_lan,
+                            )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            TransportToggle(
+                                title = "DHT",
+                                subtitle = "Bootstrap nodes for Fresh addresses",
+                                enabled = state.options.endpointRefresh,
+                                available = state.options.iroh,
+                                onEnabled = { enabled ->
+                                    if (enabled) {
+                                        engine.setConnectionOptions(
+                                            state.options.copy(endpointRefresh = true),
+                                        )
+                                    } else {
+                                        confirmDisableDht = true
+                                    }
+                                },
+                                onOpen = { page = InternetPage.DHT },
+                                iconRes = R.drawable.ic_device_hub,
                             )
                         }
                     }
@@ -1045,6 +1072,117 @@ internal fun InternetSettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+                        }
+                        InternetPage.DHT -> {
+
+            item {
+                SectionLabel("Fresh addresses (DHT)")
+                SettingsCard {
+                    TransportToggle(
+                        title = "Fresh addresses (DHT)",
+                        subtitle = if (state.options.iroh) {
+                            "Publish and look up signed address records on the DHT"
+                        } else {
+                            "Needs Iroh"
+                        },
+                        enabled = state.options.endpointRefresh,
+                        available = state.options.iroh,
+                        onEnabled = { enabled ->
+                            if (enabled) {
+                                engine.setConnectionOptions(
+                                    state.options.copy(endpointRefresh = true),
+                                )
+                            } else {
+                                confirmDisableDht = true
+                            }
+                        },
+                    )
+                }
+            }
+            item {
+                Text(
+                    "Mithaq contacts the selected bootstrap nodes only when it publishes " +
+                        "or looks up a fresh address. It does not run a DHT node, listen " +
+                        "for DHT traffic, or send application data through the DHT. " +
+                        "Select one or more nodes; at least one stays selected.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            item {
+                SectionLabel("Nodes")
+                SettingsCard {
+                    dhtNodes.forEachIndexed { index, node ->
+                        val isSelected = node.label() in selectedDhtLabels
+                        if (index > 0) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                .toggleable(
+                                    value = isSelected,
+                                    role = Role.Checkbox,
+                                    onValueChange = { wanted ->
+                                        if (engine.setDhtNodeSelected(node, wanted)) {
+                                            revision++
+                                        } else {
+                                            onNotify("At least one node must stay selected")
+                                        }
+                                    },
+                                )
+                                .padding(start = 8.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = isSelected,
+                                onCheckedChange = null,
+                            )
+                            Text(
+                                node.label(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(onClick = {
+                                if (engine.removeDhtNode(node)) {
+                                    revision++
+                                    onNotify("DHT node removed")
+                                } else {
+                                    onNotify("At least one selected node must remain")
+                                }
+                            }) {
+                                Icon(
+                                    painterResource(R.drawable.ic_delete),
+                                    contentDescription = "Remove ${node.label()}",
+                                    tint = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                        OutlinedTextField(
+                            value = newDhtNode,
+                            onValueChange = { newDhtNode = it },
+                            label = { Text("Add DHT node") },
+                            placeholder = { Text("router.example.com:6881") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = {
+                            val value = newDhtNode.trim()
+                            if (DhtNode.parse(value) != null && engine.addDhtNode(value)) {
+                                newDhtNode = ""
+                                revision++
+                                onNotify("DHT node saved and selected")
+                            } else {
+                                onNotify("Enter a host or host:port that is not already listed")
+                            }
+                        }) { Text("Add node") }
+                    }
+                }
             }
                         }
                     }

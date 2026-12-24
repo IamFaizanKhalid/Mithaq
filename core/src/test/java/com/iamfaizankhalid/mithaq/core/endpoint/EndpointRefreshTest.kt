@@ -240,6 +240,56 @@ class EndpointRefreshTest {
     }
 
     @Test
+    fun switchingBootstrapTakesEffectImmediately() = runBlocking {
+        val alice = Identity.generate()
+        val bob = Identity.generate()
+        val aliceDirectory = DirectoryFixture(alice)
+        val bobDirectory = DirectoryFixture(bob)
+        FakeDht().use { first ->
+            FakeDht().use { second ->
+                val client = DhtClient(
+                    bootstrap = listOf("127.0.0.1" to first.port),
+                    allowPrivateNodes = true,
+                    queryTimeoutMs = 1_500,
+                    overallTimeoutMs = 5_000,
+                )
+                val aliceNode = EndpointDirectory(
+                    identity = alice,
+                    contacts = aliceDirectory.contacts,
+                    dht = client,
+                    clock = { now },
+                )
+                val bobNode = EndpointDirectory(
+                    identity = bob,
+                    contacts = bobDirectory.contacts,
+                    dht = client,
+                    clock = { now },
+                )
+                aliceDirectory.contacts.upsert(contactFor(bob, approved = true))
+                bobDirectory.contacts.upsert(contactFor(alice, approved = true))
+                val local = LocalEndpoint(
+                    endpointId = "ab".repeat(32),
+                    relay = null,
+                    relays = emptyList(),
+                    directAddresses = listOf("203.0.113.20:47822"),
+                    tcpAddresses = emptyList(),
+                )
+
+                assertEquals(1, aliceNode.publishAll(local).contacts)
+                assertEquals(1, first.storedCount())
+                assertEquals(0, second.storedCount())
+                assertNotNull(bobNode.lookup(bobDirectory.contacts.get(alice.contactId)!!))
+
+                client.setBootstrap(listOf("127.0.0.1" to second.port))
+                assertNull(bobNode.lookup(bobDirectory.contacts.get(alice.contactId)!!))
+                assertEquals(1, aliceNode.publishAll(local).contacts)
+                assertEquals(1, second.storedCount())
+                assertNotNull(bobNode.lookup(bobDirectory.contacts.get(alice.contactId)!!))
+            }
+        }
+    }
+
+    @Test
     fun restoredDeviceFindsPeerUsingPreRestoreKeyUntilAcknowledged() = runBlocking {
         val oldA07 = Identity.generate()
         val firstRestore = Identity.successorOf(oldA07)

@@ -146,8 +146,8 @@ no root/device split.
   pairs still needed by unsynced contacts, display name), Contacts (public
   keys, signing keys and labels, `knownLocalKeyId`/`awaitingMyRotation` for
   unsynced contacts, never runtime endpoints/tickets), Settings (Mithaq
-  preferences, relays, servers, STUN choices and the per-app access policy:
-  approved/revoked apps with approval timestamps) and Dependent app settings
+  preferences, relays, servers, STUN choices, DHT bootstrap nodes and the per-app
+  access policy: approved/revoked apps with approval timestamps) and Dependent app settings
   (opaque namespaced blobs).
 - A password is mandatory when Identity is included and optional for
   contacts/settings-only bundles. Identity entries require all four keys
@@ -265,7 +265,7 @@ no root/device split.
 ### Internet settings layout
 
 - Settings > Connectivity has one **Internet** entry. The Internet screen is
-  a menu with **Iroh**, **Pairing** and **STUN** entries. Each entry has a
+  a menu with **Iroh**, **Pairing**, **STUN** and **DHT** entries. Each entry has a
   short description and a switch; tapping the row opens its sub-screen. The
   header back arrow and system back return to the Internet menu before closing
   it.
@@ -282,23 +282,35 @@ no root/device split.
   added).
 - **STUN** contains the STUN switch, the STUN server selector, and the last
   measurement result.
+- **DHT** contains the Fresh addresses (DHT) switch and one unified node list
+  (no built-in/custom split and no Automatic option) with a checkbox on each
+  row, a remove button, and an add field. One or more nodes can be selected,
+  at least one always stays selected, and only `router.bittorrent.com:6881`
+  is selected by default; the other public routers start unselected. Removing
+  the last selected node is rejected. Nodes accept host, `host:port`,
+  `[ipv6]:port`, bare IPv6, or an optional `dht://`/`dht:` prefix; the default
+  port is 6881. The persistent `mithaq_dht` store keeps the full node list and
+  selected-node list, exports/imports with settings, and applies selection
+  changes immediately by clearing the DhtClient bootstrap cache.
 
 ### Authenticated endpoint refresh (on by default)
 
 - **Fresh addresses (DHT)** is on by default under Settings > Internet >
-  Iroh > Discovery (`useEndpointRefresh`, included in settings export/import).
-  Turning it off shows a warning and then stops publishing and lookups. It
-  requires Iroh (not Relay), so it still publishes and looks up signed direct
-  candidates while Relay is off, and lets a cold contact replace a stale
-  ticket without waiting for an inbound session. No Mithaq server is involved
-  and Iroh's n0 DNS/pkarr discovery stays off unless **Iroh address
-  discovery** is separately enabled under Discovery.
+  DHT (also shown under Iroh > Discovery; `useEndpointRefresh`, included in
+  settings export/import). Turning it off shows a warning and then stops
+  publishing and lookups. It requires Iroh (not Relay), so it still publishes
+  and looks up signed direct candidates while Relay is off, and lets a cold
+  contact replace a stale ticket without waiting for an inbound session. No
+  Mithaq server is involved and Iroh's n0 DNS/pkarr discovery stays off unless
+  **Iroh address discovery** is separately enabled under Discovery.
 - Transport is the public BitTorrent Mainline DHT (BEP 5 + BEP 44 mutable
-  items) using public bootstrap routers
+  items). The initial node list contains the public bootstrap routers
   (`router.bittorrent.com`, `router.utorrent.com`, `dht.transmissionbt.com`,
-  `dht.libtorrent.org`, `router.bitcomet.com`). Queries are short-lived UDP
-  requests from ephemeral sockets; there is no listening socket, routing table,
-  background loop or periodic republish timer.
+  `dht.libtorrent.org`, `router.bitcomet.com`), with only
+  `router.bittorrent.com` selected by default. The user can select any
+  combination of nodes (at least one) and add or remove nodes. Queries are
+  short-lived UDP requests from ephemeral sockets; there is no listening
+  socket, routing table, background loop or periodic republish timer.
 - **Pairwise target.** Both sides compute the X25519 shared secret from their
   identity keys and derive
   `salt = HMAC-SHA256(shared, "mithaq-endpoint-v1" || lowContactIdBytes || highContactIdBytes)` (lower/upper ordered by ContactID bytes).

@@ -41,16 +41,32 @@ data class MutableLookup(
  * target, signature and salt all verify.
  */
 class DhtClient(
-    private val bootstrap: List<Pair<String, Int>> = DEFAULT_BOOTSTRAP,
+    bootstrap: List<Pair<String, Int>> = DEFAULT_BOOTSTRAP,
     private val log: (String) -> Unit = {},
     private val allowPrivateNodes: Boolean = false,
     private val queryTimeoutMs: Int = 900,
     private val overallTimeoutMs: Long = 7_000,
 ) {
+    @Volatile
+    private var bootstrap: List<Pair<String, Int>> = bootstrap.toList()
     private val nodeId: ByteArray = randomBytes(20)
     private val transaction = AtomicInteger(1)
-    @Volatile private var resolvedAt = 0L
-    @Volatile private var resolvedBootstraps: List<InetSocketAddress> = emptyList()
+    @Volatile
+    private var resolvedAt = 0L
+    @Volatile
+    private var resolvedBootstraps: List<InetSocketAddress> = emptyList()
+
+    /**
+     * Replaces the bootstrap nodes used by later lookups and clears resolved
+     * addresses so a selection change takes effect immediately.
+     */
+    fun setBootstrap(nodes: List<Pair<String, Int>>) {
+        synchronized(this) {
+            bootstrap = nodes.toList()
+            resolvedBootstraps = emptyList()
+            resolvedAt = 0L
+        }
+    }
 
     /**
      * Fetches the newest valid mutable item under [target] whose key is
@@ -386,7 +402,7 @@ class DhtClient(
         }
     }
 
-    private fun resolveBootstrap(): List<InetSocketAddress> {
+    private fun resolveBootstrap(): List<InetSocketAddress> = synchronized(this) {
         val now = System.currentTimeMillis()
         val cached = resolvedBootstraps
         if (cached.isNotEmpty() && now - resolvedAt < BOOTSTRAP_CACHE_MS) return cached
@@ -399,7 +415,7 @@ class DhtClient(
         }
         resolvedBootstraps = result
         resolvedAt = now
-        return result
+        result
     }
 
     /** Kept separate so tests can feed compact node lists without sockets. */
@@ -439,13 +455,8 @@ class DhtClient(
         private const val MAX_PACKET = 16 * 1024
         private const val BOOTSTRAP_CACHE_MS = 10L * 60_000L
 
-        val DEFAULT_BOOTSTRAP: List<Pair<String, Int>> = listOf(
-            "router.bittorrent.com" to 6881,
-            "router.utorrent.com" to 6881,
-            "dht.transmissionbt.com" to 6881,
-            "dht.libtorrent.org" to 25401,
-            "router.bitcomet.com" to 6881,
-        )
+        val DEFAULT_BOOTSTRAP: List<Pair<String, Int>> =
+            listOf(DhtNode.DEFAULT.host to DhtNode.DEFAULT.port)
 
         internal fun compareDistance(a: ByteArray, b: ByteArray, target: ByteArray): Int {
             val size = minOf(a.size, b.size, target.size)
