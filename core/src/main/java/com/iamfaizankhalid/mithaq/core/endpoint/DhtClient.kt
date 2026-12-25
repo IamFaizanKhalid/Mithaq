@@ -49,6 +49,8 @@ class DhtClient(
 ) {
     @Volatile
     private var bootstrap: List<Pair<String, Int>> = bootstrap.toList()
+    @Volatile
+    private var configurationGeneration: Long = 0L
     private val nodeId: ByteArray = randomBytes(20)
     private val transaction = AtomicInteger(1)
     @Volatile
@@ -65,8 +67,12 @@ class DhtClient(
             bootstrap = nodes.toList()
             resolvedBootstraps = emptyList()
             resolvedAt = 0L
+            configurationGeneration++
         }
     }
+
+    /** Changes whenever the selected DHT nodes change, so caches can refresh. */
+    internal fun configurationGeneration(): Long = configurationGeneration
 
     /**
      * Fetches the newest valid mutable item under [target] whose key is

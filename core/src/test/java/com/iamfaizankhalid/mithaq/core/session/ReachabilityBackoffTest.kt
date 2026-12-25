@@ -29,6 +29,20 @@ class ReachabilityBackoffTest {
     }
 
     @Test
+    fun defaultBackoffReachesTenMinuteCap() {
+        var now = 1_000L
+        val backoff = ReachabilityBackoff(clock = { now })
+        val expected = listOf(30_000L, 60_000L, 120_000L, 240_000L, 480_000L, 600_000L, 600_000L)
+        expected.forEachIndexed { index, cooldown ->
+            assertEquals(index + 1, backoff.noteFailure("offline"))
+            assertEquals(cooldown, backoff.cooldownMs("offline"))
+            assertTrue(backoff.inCooldown("offline"))
+            now += cooldown
+            assertFalse(backoff.inCooldown("offline"))
+        }
+    }
+
+    @Test
     fun resetClearsCooldownImmediatelyAndSuccessResetsFailureCount() {
         var now = 5_000L
         val backoff = ReachabilityBackoff(clock = { now })

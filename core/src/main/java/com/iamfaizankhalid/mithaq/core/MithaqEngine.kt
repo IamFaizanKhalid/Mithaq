@@ -3764,6 +3764,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         announce: Boolean = false,
     ) {
         if (connectionsSuspended || identityLocked) return
+        if (!force && connections.inReachabilityCooldown(contactId)) {
+            // Still let the connection layer record the honest offline state,
+            // but skip the log and DHT publish work for a throttled app poll.
+            connections.requestReachability(contactId, force, announce)
+            return
+        }
         log("reachability: request $contactId force=$force announce=$announce")
         publishEndpointRecords("connect", ENDPOINT_REFRESH_MIN_INTERVAL_MS)
         connections.requestReachability(contactId, force, announce)
@@ -4007,8 +4013,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     suspend fun openStream(appId: String, contactId: String, streamName: String): Int {
         if (connectionsSuspended) throw IOException("Connections are suspended")
-        log("stream: open request app=$appId contact=$contactId")
-        publishEndpointRecords("stream", ENDPOINT_REFRESH_MIN_INTERVAL_MS)
         if (!isApplicationApproved(appId)) throw IOException("app access is not approved")
         val contact = contacts.get(contactId) ?: throw IOException("unknown contact")
         if (contact.blocked) throw IOException("contact is blocked")
@@ -4016,15 +4020,22 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (streams.values.count { it.contactId == contactId } >= MAX_STREAMS_PER_CONTACT) {
             throw IOException("too many open streams")
         }
-        // An explicit send must not be refused by reachability pacing left
-        // over from an earlier failed dial on another network.
-        var connection = connections.ensureConnection(contactId, force = true)
+        // Mithaq owns the retry pace for an offline contact. Apps may ask to
+        // open a stream as often as they like; a dial that just failed holds
+        // off the next full multi-transport attempt instead of repeating it.
+        val cooling = connections.inReachabilityCooldown(contactId) &&
+            connections.find(contactId)?.isAlive() != true
+        if (!cooling) {
+            log("stream: open request app=$appId contact=$contactId")
+            publishEndpointRecords("stream", ENDPOINT_REFRESH_MIN_INTERVAL_MS)
+        }
+        var connection = connections.ensureConnection(contactId)
         if (connectionsSuspended) throw IOException("Connections are suspended")
         if (!connection.isAlive()) {
             // A duplicate-session resolution or a failover can retire the
             // chosen link between the handshake and the first open. Dial the
             // replacement instead of failing the app's stream open.
-            connection = connections.ensureConnection(contactId, force = true)
+            connection = connections.ensureConnection(contactId)
             if (connectionsSuspended) throw IOException("Connections are suspended")
         }
         val globalId = nextStreamId.getAndIncrement()
@@ -4033,7 +4044,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             connection.openRemoteStream(appId, streamName, token)
         } catch (error: Exception) {
             if (connection.isAlive()) throw error
-            val replacement = connections.ensureConnection(contactId, force = true)
+            val replacement = connections.ensureConnection(contactId)
             replacement.openRemoteStream(appId, streamName, token)
         }
         if (connectionsSuspended) {

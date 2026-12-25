@@ -122,6 +122,27 @@ internal object RelayPolicy {
     fun fallbacksWhenOffline(urls: List<String>, online: Boolean): List<String> =
         if (online) emptyList() else fallbacks(urls)
 
+    /**
+     * Live-inserted fallback relays that may now be removed because the
+     * preferred relay is attached and no active stream is using them.
+     */
+    fun removableFallbacks(
+        selected: List<String>,
+        fallbackUrls: Collection<String>,
+        attached: Collection<String>,
+        inUseKeys: Set<String>,
+    ): List<String> {
+        val preferred = preferred(selected) ?: return emptyList()
+        val preferredKey = key(preferred)
+        val attachedKeys = attached.mapTo(HashSet(), ::key)
+        if (preferredKey !in attachedKeys) return emptyList()
+        return distinctByKey(fallbackUrls.toList())
+            .filter { url ->
+                val urlKey = key(url)
+                urlKey != preferredKey && urlKey !in inUseKeys
+            }
+    }
+
     /** The first [count] servers in nearest-first order, as selection keys. */
     fun defaultKeys(urls: List<String>, count: Int = 2): Set<String> =
         urls.take(count).map(::key).toSet()

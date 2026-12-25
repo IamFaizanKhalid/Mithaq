@@ -74,7 +74,15 @@ class WifiP2pTransport(
 
     @Volatile
     private var pendingGroup: CompletableDeferred<WifiP2pInfo?>? = null
-    private var discoverFailureLogged = false
+    private val limitedLogAt = ConcurrentHashMap<String, Long>()
+
+    private fun logLimited(key: String, intervalMs: Long = 60_000L, message: () -> String) {
+        val now = System.currentTimeMillis()
+        val previous = limitedLogAt[key]
+        if (previous != null && now - previous < intervalMs) return
+        limitedLogAt[key] = now
+        log(message())
+    }
 
     @Volatile
     private var published = false
@@ -178,31 +186,31 @@ class WifiP2pTransport(
     }
 
     @Synchronized
-    fun start() {
+    fun start(): Boolean {
         // A previous channel can die after the user rejects the system prompt.
         // Treat "running without a channel" as stopped so the next attempt can
         // open a fresh one instead of silently failing forever.
-        if (running && channel != null) return
+        if (running && channel != null) return true
         if (!supported()) {
-            log("wifi direct: not supported")
-            return
+            logLimited("start-unsupported") { "wifi direct: not supported" }
+            return false
         }
         if (!enabled()) {
-            log("wifi direct: Wi-Fi is off")
-            return
+            logLimited("start-wifi-off") { "wifi direct: Wi-Fi is off" }
+            return false
         }
         if (!permitted()) {
-            log("wifi direct: permission or location services missing")
-            return
+            logLimited("start-permission") { "wifi direct: permission or location services missing" }
+            return false
         }
         if (!discoverable()) {
-            log("wifi direct: hidden")
-            return
+            logLimited("start-hidden") { "wifi direct: hidden" }
+            return false
         }
-        val m = manager ?: return
+        val m = manager ?: return false
         val ch = runCatching {
             m.initialize(context, Looper.getMainLooper()) {
-                log("wifi direct: channel disconnected")
+                logLimited("channel-disconnected", 30_000L) { "wifi direct: channel disconnected" }
                 // A dead channel must not look like a running transport: the
                 // next dial would reuse it and fail without ever prompting.
                 running = false
@@ -217,10 +225,12 @@ class WifiP2pTransport(
                 channel = null
             }
         }.onFailure {
-            log("wifi direct: channel failed (${it.javaClass.simpleName}: ${it.message})")
+            logLimited("channel-failed") {
+                "wifi direct: channel failed (${it.javaClass.simpleName}: ${it.message})"
+            }
         }.getOrNull() ?: run {
-            log("wifi direct: could not open channel")
-            return
+            logLimited("open-channel-failed") { "wifi direct: could not open channel" }
+            return false
         }
         channel = ch
         groupInfo = null
@@ -230,7 +240,8 @@ class WifiP2pTransport(
         installServiceListeners(m, ch)
         running = true
         publishService(m, ch)
-        log("wifi direct: ready")
+        logLimited("ready", 30_000L) { "wifi direct: ready" }
+        return true
     }
 
     /** Hiding from nearby devices also stops P2P service discovery. */
@@ -287,7 +298,9 @@ class WifiP2pTransport(
                         // BUSY is normal while P2P starts; the search loop
                         // retries this call anyway.
                         if (reason != WifiP2pManager.BUSY) {
-                            log("wifi direct: add local service failed ($reason)")
+                            logLimited("publish-failed-$reason") {
+                                "wifi direct: add local service failed ($reason)"
+                            }
                             // The system declined to create the interface
                             // (usually a dismissed sharing-conflict dialog).
                             // Asking again immediately just reopens it.
@@ -298,7 +311,7 @@ class WifiP2pTransport(
             )
         }.onFailure {
             publishing = false
-            log("wifi direct: add local service failed (${it.message})")
+            logLimited("publish-threw") { "wifi direct: add local service failed (${it.message})" }
         }
     }
 
@@ -359,7 +372,9 @@ class WifiP2pTransport(
                 if (System.currentTimeMillis() < setupRetryAt) return@withContext null
                 publishService(m, ch)
                 val approveUntil = minOf(deadline, System.currentTimeMillis() + SETUP_WAIT_MS)
-                log("wifi direct: waiting for system approval")
+                logLimited("waiting-approval", 5 * 60_000L) {
+                    "wifi direct: waiting for system approval"
+                }
                 while (running && channel != null && !published &&
                     System.currentTimeMillis() < approveUntil &&
                     System.currentTimeMillis() >= setupRetryAt
@@ -368,13 +383,14 @@ class WifiP2pTransport(
                 }
                 if (!published) {
                     if (System.currentTimeMillis() < setupRetryAt) {
-                        log("wifi direct: setup not approved; backing off")
+                        logLimited("setup-backoff-$contactId", 5 * 60_000L) {
+                            "wifi direct: setup not approved; backing off"
+                        }
                     }
                     return@withContext null
                 }
             }
-            log("wifi direct: searching for $contactId")
-            discoverFailureLogged = false
+            logLimited("search-$contactId") { "wifi direct: searching for $contactId" }
             val peers = java.util.concurrent.atomic.AtomicReference<WifiP2pDeviceList?>()
             // One discovery round per search. Peer polling is enough to see
             // the other phone arrive later; re-issuing discovery every second
@@ -405,7 +421,9 @@ class WifiP2pTransport(
                 uniqueModelMatch(devices, expectedName)?.let { return@withContext it }
             }
             if (seen.isNotEmpty()) {
-                log("wifi direct: no match for $contactId among ${seen.joinToString(" | ")}")
+                logLimited("nomatch-$contactId", 5 * 60_000L) {
+                    "wifi direct: no match for $contactId among ${seen.joinToString(" | ")}"
+                }
             }
             null
         }
@@ -652,17 +670,14 @@ class WifiP2pTransport(
         m.discoverServices(
             ch,
             object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    discoverFailureLogged = false
-                }
+                override fun onSuccess() = Unit
 
                 override fun onFailure(reason: Int) {
                     // Some Samsung builds always answer ERROR here. Peer
-                    // discovery still works, so report it once, not every
-                    // retry of the search loop.
-                    if (!discoverFailureLogged) {
-                        discoverFailureLogged = true
-                        log("wifi direct: service discovery failed ($reason)")
+                    // discovery still works, so report it at most every few
+                    // minutes instead of on every search loop retry.
+                    logLimited("service-discovery-$reason", 5 * 60_000L) {
+                        "wifi direct: service discovery failed ($reason)"
                     }
                 }
             },
@@ -735,7 +750,9 @@ class WifiP2pTransport(
         override fun onSuccess() = Unit
 
         override fun onFailure(reason: Int) {
-            if (reason != WifiP2pManager.BUSY) log("wifi direct: $label failed ($reason)")
+            if (reason != WifiP2pManager.BUSY) {
+                logLimited("action-$label-$reason") { "wifi direct: $label failed ($reason)" }
+            }
         }
     }
 

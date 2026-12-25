@@ -139,6 +139,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.iamfaizankhalid.mithaq.core.AppConnectionView
 import com.iamfaizankhalid.mithaq.core.AppView
 import com.iamfaizankhalid.mithaq.core.ConnectionOptions
@@ -680,10 +681,16 @@ internal fun MithaqApp(
 
     // Nearby devices are refreshed only while the app is in front. Discovery
     // is passive: it updates addresses but never opens a connection by itself.
-    LaunchedEffect(Unit) {
-        while (true) {
-            engine.nearbyTick()
-            delay(3_000)
+    // Scope the loop to STARTED: a LaunchedEffect alone keeps composing while
+    // the activity is stopped, which kept broadcasting and probing in the
+    // background long after the user left the app.
+    val nearbyLifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(nearbyLifecycleOwner) {
+        nearbyLifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                engine.nearbyTick()
+                delay(3_000)
+            }
         }
     }
 

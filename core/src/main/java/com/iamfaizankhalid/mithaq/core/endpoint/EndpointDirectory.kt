@@ -15,6 +15,7 @@ import kotlinx.coroutines.ensureActive
 data class EndpointPublishResult(
     val contacts: Int,
     val stored: Int,
+    val skipped: Int = 0,
 )
 
 /**
@@ -69,46 +70,81 @@ class EndpointDirectory(
         return salts
     }
 
+    private data class PublishedRecord(
+        val ownContactId: String,
+        val target: ByteArray,
+        val record: EndpointRecord,
+        val dhtGeneration: Long,
+    )
+
+    private val publishedCache = HashMap<String, PublishedRecord>()
+    private val publishedCacheLock = Any()
+
+    private fun sameAddress(record: EndpointRecord, cached: EndpointRecord): Boolean =
+        record.contactId == cached.contactId &&
+            record.endpointId == cached.endpointId &&
+            record.relay == cached.relay &&
+            record.relays == cached.relays &&
+            record.directAddresses == cached.directAddresses &&
+            record.tcpAddresses == cached.tcpAddresses
+
+    private fun renewMarginMs(): Long = (recordTtlMs / 4).coerceAtLeast(1L)
+
     suspend fun publishAll(local: LocalEndpoint): EndpointPublishResult {
         val issuedAt = clock()
         // One signed record per local key pair in use: restored contacts may
         // still know an older pair and verify a record under that identity.
-        val records = HashMap<String, ByteArray?>()
-        fun valueFor(ownIdentity: Identity): ByteArray? {
+        val records = HashMap<String, EndpointRecord?>()
+        fun recordFor(ownIdentity: Identity): EndpointRecord? {
             if (records.containsKey(ownIdentity.contactId)) {
                 return records[ownIdentity.contactId]
             }
-            val value = runCatching {
+            val record = runCatching {
                 EndpointRecord.create(
                     identity = ownIdentity,
                     local = local,
                     issuedAt = issuedAt,
                     ttlMs = recordTtlMs,
-                ).toBytes()
+                )
             }.onFailure {
                 log("endpoint refresh: could not build record: ${it.message}")
             }.getOrNull()
-            if (value != null &&
-                Bencode.encode(value).size > Bep44.MAX_VALUE_BYTES
-            ) {
-                log("endpoint refresh: signed record is too large (${value.size} bytes)")
-                records[ownIdentity.contactId] = null
-                return null
+            if (record != null) {
+                val value = record.toBytes()
+                if (Bencode.encode(value).size > Bep44.MAX_VALUE_BYTES) {
+                    log("endpoint refresh: signed record is too large (${value.size} bytes)")
+                    records[ownIdentity.contactId] = null
+                    return null
+                }
             }
-            records[ownIdentity.contactId] = value
-            return value
+            records[ownIdentity.contactId] = record
+            return record
         }
         var published = 0
         var stored = 0
+        var skipped = 0
+        val generation = dht.configurationGeneration()
+        val renewBefore = renewMarginMs()
         for (contact in contacts.all()) {
             currentCoroutineContext().ensureActive()
             if (!contact.approved || contact.blocked || contact.unpaired) continue
             if (contact.signingKey == null) continue
             val ownIdentity = ownIdentityFor(contact)
             val salt = saltFor(ownIdentity, contact) ?: continue
-            val value = valueFor(ownIdentity)
-            if (value == null) continue
+            val record = recordFor(ownIdentity) ?: continue
             val target = EndpointLookup.dhtTarget(ownIdentity.signingPublicKey, salt)
+            val cached = synchronized(publishedCacheLock) { publishedCache[contact.contactId] }
+            if (cached != null &&
+                cached.dhtGeneration == generation &&
+                cached.ownContactId == ownIdentity.contactId &&
+                cached.target.contentEquals(target) &&
+                sameAddress(record, cached.record) &&
+                issuedAt < cached.record.expiresAt - renewBefore
+            ) {
+                skipped++
+                continue
+            }
+            val value = record.toBytes()
             val accepted = try {
                 val signature = Bep44.sign(
                     ownIdentity.signingPrivateKey,
@@ -133,15 +169,24 @@ class EndpointDirectory(
             if (accepted > 0) {
                 published++
                 stored += accepted
+                synchronized(publishedCacheLock) {
+                    publishedCache[contact.contactId] = PublishedRecord(
+                        ownContactId = ownIdentity.contactId,
+                        target = target.copyOf(),
+                        record = record,
+                        dhtGeneration = generation,
+                    )
+                }
             }
         }
-        if (published > 0) {
+        if (published > 0 || skipped > 0) {
             log(
                 "endpoint refresh: published current address for $published contact(s) " +
-                    "to $stored DHT node(s)",
+                    "to $stored DHT node(s)" +
+                    if (skipped > 0) ", skipped $skipped unchanged" else "",
             )
         }
-        return EndpointPublishResult(published, stored)
+        return EndpointPublishResult(published, stored, skipped)
     }
 
     /**

@@ -126,6 +126,33 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     @Volatile private var nextAdvertiseAttemptAt = 0L
     private var advertiseFailures = 0
 
+    /** Rate-limits repeated radio-state failures while the adapter stays unusable. */
+    @Volatile private var lastUnavailableLogAt = 0L
+    @Volatile private var lastUnavailableSummary = ""
+    private val limitedLogAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun logLimited(key: String, intervalMs: Long, message: () -> String) {
+        val now = System.currentTimeMillis()
+        val previous = limitedLogAt[key]
+        if (previous != null && now - previous < intervalMs) return
+        limitedLogAt[key] = now
+        log(message())
+    }
+
+    private fun logUnavailable() {
+        val now = System.currentTimeMillis()
+        val summary = "enabled=${enabled()}, connect=${canConnect()}, " +
+            "advertise=${canAdvertise()}, scan=${canScan()}"
+        if (summary == lastUnavailableSummary &&
+            now - lastUnavailableLogAt < UNAVAILABLE_LOG_INTERVAL_MS
+        ) {
+            return
+        }
+        lastUnavailableSummary = summary
+        lastUnavailableLogAt = now
+        log("bluetooth: unavailable ($summary)")
+    }
+
     /**
      * Scan requests arrive from the UI, the Drop tick and the discovery loop.
      * All of them funnel through one lock so a scan is never started twice
@@ -240,12 +267,16 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
     fun canScan(): Boolean = permitted(Manifest.permission.BLUETOOTH_SCAN)
     fun canAdvertise(): Boolean = permitted(Manifest.permission.BLUETOOTH_ADVERTISE)
 
-    fun start(accept: (BleChannel) -> Unit) {
-        if (!enabled() || !canConnect() || !canAdvertise() || !canScan()) {
-            log("bluetooth: unavailable (enabled=${enabled()}, connect=${canConnect()}, advertise=${canAdvertise()}, scan=${canScan()})")
-            return
+    fun canStart(): Boolean =
+        enabled() && canConnect() && canAdvertise() && canScan()
+
+    /** Opens the Bluetooth listeners. Safe to call repeatedly; returns false when unavailable. */
+    fun start(accept: (BleChannel) -> Unit): Boolean {
+        if (!canStart()) {
+            logUnavailable()
+            return false
         }
-        if (running) return
+        if (running) return true
         // L2CAP CoC is the fast path. RFCOMM stays open beside it so a chip or
         // stack that refuses the CoC still has a working Bluetooth path.
         val l2cap = runCatching { adapter!!.listenUsingInsecureL2capChannel() }.getOrNull()
@@ -253,8 +284,10 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             adapter!!.listenUsingInsecureRfcommWithServiceRecord(RFCOMM_NAME, RFCOMM_UUID)
         }.getOrNull()
         if (l2cap == null && rfcomm == null) {
-            log("bluetooth: could not open a Bluetooth service")
-            return
+            logLimited("open-failed", UNAVAILABLE_LOG_INTERVAL_MS) {
+                "bluetooth: could not open a Bluetooth service"
+            }
+            return false
         }
         running = true
         server = l2cap
@@ -329,6 +362,7 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             discoveryThread = this
             start()
         }
+        return true
     }
 
     /**
@@ -500,7 +534,9 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
                     scanning = false
                     scanKey = -1
                 }
-                log("bluetooth: scan failed ($errorCode)")
+                logLimited("scan-failed-$errorCode", UNAVAILABLE_LOG_INTERVAL_MS) {
+                    "bluetooth: scan failed ($errorCode)"
+                }
                 // Some chips reject extended/coded scanning; retry with the
                 // ordinary 1M settings on the next burst.
                 if (!longRangeScanRejected) {
@@ -518,9 +554,13 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         scanKey = key
         scanning = true
         runCatching { leScanner.startScan(emptyList(), settings, callback) }
-            .onSuccess { log("bluetooth: scanning") }
+            .onSuccess {
+                logLimited("scanning", 60_000L) { "bluetooth: scanning" }
+            }
             .onFailure {
-                log("bluetooth: scan unavailable (${it.message})")
+                logLimited("scan-unavailable", UNAVAILABLE_LOG_INTERVAL_MS) {
+                    "bluetooth: scan unavailable (${it.message})"
+                }
                 if (scanCallback === callback) {
                     scanCallback = null
                     scanning = false
@@ -858,6 +898,8 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
             context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
     companion object {
+        private const val UNAVAILABLE_LOG_INTERVAL_MS = 5 * 60_000L
+
         private const val MANUFACTURER_ID = 0x1234
         private const val ADVERTISE_RETRY_MS = 15_000L
         private const val LEGACY_NAME_BYTES = 13

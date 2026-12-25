@@ -476,6 +476,61 @@ class EndpointRefreshTest {
         }
     }
 
+    @Test
+    fun unchangedPublishIsSkippedUntilRenewalWindowOrAddressChange() = runBlocking {
+        val alice = Identity.generate()
+        val bob = Identity.generate()
+        val aliceDirectory = DirectoryFixture(alice)
+        val bobDirectory = DirectoryFixture(bob)
+        aliceDirectory.contacts.upsert(contactFor(bob, approved = true))
+        bobDirectory.contacts.upsert(contactFor(alice, approved = true))
+        FakeDht().use { dht ->
+            val client = DhtClient(
+                bootstrap = listOf("127.0.0.1" to dht.port),
+                allowPrivateNodes = true,
+                queryTimeoutMs = 500,
+                overallTimeoutMs = 2_000,
+            )
+            var clock = now
+            val directory = EndpointDirectory(
+                identity = alice,
+                contacts = aliceDirectory.contacts,
+                dht = client,
+                clock = { clock },
+            )
+            val local = LocalEndpoint(
+                endpointId = "ab".repeat(32),
+                relay = null,
+                relays = emptyList(),
+                directAddresses = listOf("203.0.113.30:47822"),
+                tcpAddresses = emptyList(),
+            )
+            val first = directory.publishAll(local)
+            assertEquals(1, first.contacts)
+            assertEquals(0, first.skipped)
+
+            val repeated = directory.publishAll(local)
+            assertEquals(0, repeated.contacts)
+            assertEquals(0, repeated.stored)
+            assertEquals(1, repeated.skipped)
+
+            // Default 12 min TTL renews inside the last quarter (3 min).
+            clock += 9 * 60_000L
+            val renewed = directory.publishAll(local)
+            assertEquals(1, renewed.contacts)
+            assertEquals(0, renewed.skipped)
+
+            val changed = local.copy(directAddresses = listOf("203.0.113.31:47822"))
+            val moved = directory.publishAll(changed)
+            assertEquals(1, moved.contacts)
+            assertEquals(0, moved.skipped)
+            clock += 1_000L
+            val afterMove = directory.publishAll(changed)
+            assertEquals(0, afterMove.contacts)
+            assertEquals(1, afterMove.skipped)
+        }
+    }
+
     private fun hex(text: String): ByteArray =
         ByteArray(text.length / 2) { index ->
             text.substring(index * 2, index * 2 + 2).toInt(16).toByte()

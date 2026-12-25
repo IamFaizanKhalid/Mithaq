@@ -95,31 +95,40 @@ class TcpTransport {
      * the single socket already accepts IPv4 peers. This is decided by actual
      * binds because Android SELinux hides /proc/sys from apps.
      */
-    private fun bindAll(): List<ServerSocket> {
-        val preferred = bindWildcard(InetAddress.getByName("::"), DEFAULT_PORT)
-            ?: bindWildcard(null, DEFAULT_PORT)
+    internal fun bindAll(desiredPort: Int = DEFAULT_PORT): List<ServerSocket> {
+        val preferred = bindWildcard(InetAddress.getByName("::"), desiredPort)
+            ?: bindWildcard(null, desiredPort)
         if (preferred == null) {
             return listOfNotNull(bindWildcard(null, 0)?.socket)
         }
         val sockets = mutableListOf(preferred.socket)
         listensOnIpv6 = preferred.ipv6
         // A second socket is only needed on a v6-only kernel; on dual-stack the
-        // same port is already taken and this quietly fails.
-        bindWildcard(InetAddress.getByName("0.0.0.0"), preferred.socket.localPort)
-            ?.let { sockets += it.socket }
+        // same port is already taken and this quietly fails. Never let this
+        // optional IPv4 bind fall back to an ephemeral port: that would leave a
+        // second wildcard listener on a random port for the process lifetime.
+        bindWildcard(
+            InetAddress.getByName("0.0.0.0"),
+            preferred.socket.localPort,
+            allowEphemeralFallback = false,
+        )?.let { sockets += it.socket }
         return sockets
     }
 
     private data class Bound(val socket: ServerSocket, val ipv6: Boolean)
 
-    private fun bindWildcard(address: InetAddress?, desired: Int): Bound? {
+    private fun bindWildcard(
+        address: InetAddress?,
+        desired: Int,
+        allowEphemeralFallback: Boolean = true,
+    ): Bound? {
         fun attempt(port: Int): Bound? = runCatching {
             val socket = ServerSocket()
             socket.reuseAddress = true
             socket.bind(InetSocketAddress(address, port))
             Bound(socket, address != null && address is java.net.Inet6Address)
         }.getOrNull()
-        return attempt(desired) ?: if (desired != 0) attempt(0) else null
+        return attempt(desired) ?: if (allowEphemeralFallback && desired != 0) attempt(0) else null
     }
 
     companion object {

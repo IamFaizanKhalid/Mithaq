@@ -173,6 +173,49 @@ class RelayPolicyTest {
     }
 
     @Test
+    fun fallbackRelaysAreRemovableOncePreferredIsAttachedAndUnused() {
+        val selected = listOf(aps1, euc1, use1)
+        assertEquals(
+            listOf(euc1, use1),
+            RelayPolicy.removableFallbacks(
+                selected = selected,
+                fallbackUrls = listOf(euc1, use1),
+                attached = listOf(aps1),
+                inUseKeys = emptySet(),
+            ),
+        )
+        // An active stream still using a fallback keeps it alive.
+        assertEquals(
+            listOf(use1),
+            RelayPolicy.removableFallbacks(
+                selected = selected,
+                fallbackUrls = listOf(euc1, use1),
+                attached = listOf(aps1, euc1),
+                inUseKeys = setOf(RelayPolicy.key(euc1)),
+            ),
+        )
+        // Nothing is removed while the preferred relay is not attached.
+        assertEquals(
+            emptyList<String>(),
+            RelayPolicy.removableFallbacks(
+                selected = selected,
+                fallbackUrls = listOf(euc1, use1),
+                attached = listOf(euc1),
+                inUseKeys = emptySet(),
+            ),
+        )
+        assertEquals(
+            emptyList<String>(),
+            RelayPolicy.removableFallbacks(
+                selected = listOf(euc1, use1),
+                fallbackUrls = listOf(euc1, use1),
+                attached = listOf(euc1, use1),
+                inUseKeys = emptySet(),
+            ),
+        )
+    }
+
+    @Test
     fun distinctByKeyCollapsesNormalizedDuplicates() {
         assertEquals(
             listOf(aps1, euc1),

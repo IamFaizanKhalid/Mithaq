@@ -219,7 +219,10 @@ class ConnectionManager(
             return
         }
         if (!ble.isRunning()) {
-            ble.stop()
+            // Do not tear down and rebuild the radio loop on every foreground
+            // tick while Bluetooth is off or a permission is missing. start()
+            // is already idempotent; only call it when it can succeed.
+            if (!ble.canStart()) return
             ble.start { channel -> handleInboundBle(channel) }
         }
     }
@@ -394,7 +397,8 @@ class ConnectionManager(
         }
     }
 
-    private fun inReachabilityCooldown(contactId: String): Boolean =
+    /** Whether background dials for [contactId] are still in their backoff window. */
+    fun inReachabilityCooldown(contactId: String): Boolean =
         reachabilityBackoff.inCooldown(contactId)
 
     private fun noteReachabilityFailure(contactId: String) {
@@ -974,14 +978,15 @@ class ConnectionManager(
         // Bluetooth may have been switched off while this attempt was being
         // prepared. Never restart the radio work the user just disabled.
         if (!options().bluetooth) throw IOException("Bluetooth is disabled")
+        if (!ble.isRunning()) {
+            if (!ble.canStart()) throw IOException("Bluetooth is not available")
+            if (!ble.start { channel -> handleInboundBle(channel) }) {
+                throw IOException("Bluetooth is not available")
+            }
+        }
         // A sighting may be stale or absent; scan fast for this attempt instead
         // of waiting for the next idle burst.
         ble.requestScanBoost(20_000)
-        if (!ble.isRunning()) {
-            ble.stop()
-            ble.start { channel -> handleInboundBle(channel) }
-            if (!ble.isRunning()) throw IOException("Bluetooth is not available")
-        }
         val tag = BleTransport.tagFor(contact.publicKey)
         val bluetoothDeadline = System.currentTimeMillis() + BLE_DISCOVERY_WAIT_MS
         val tried = HashSet<String>()
@@ -1276,9 +1281,11 @@ class ConnectionManager(
         val factories = networkCandidates().map { it.factory }
         for (endpoint in endpoints) {
             var explained = false
+            // Each endpoint is dialled once per physical network below; log the
+            // target once rather than repeating the same address per candidate.
+            host.onLog("tcp fallback: ${contact.displayName} at ${endpoint.label()}")
             for (factory in listOf<javax.net.SocketFactory?>(null) + factories) {
                 try {
-                    host.onLog("tcp fallback: ${contact.displayName} at ${endpoint.label()}")
                     return dialAndHandshake(
                         contact,
                         endpoint,
