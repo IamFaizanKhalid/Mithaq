@@ -3,6 +3,11 @@
 build/
 local.properties
 keystore.properties
+local.properties
+.env
+.env.*
+!.env.example
+*.asc
 .idea/
 *.iml
 .DS_Store

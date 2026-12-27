@@ -44,6 +44,15 @@ workflow needs these repository secrets:
 ./gradlew :core:testDebugUnitTest :sdk:assembleRelease publishAggregationToCentralPortal
 ```
 
+To publish from a local machine, copy `.env.example` to `.env`, fill in the
+Central Portal token and GPG key settings, and run:
+
+```sh
+./scripts/publish-sdk.sh
+```
+
+`.env` and `*.asc` are git-ignored; never commit secrets or signing keys.
+
 v1 scope, the frozen API contract, and the remaining release gates are in
 [`docs/V1.md`](docs/V1.md).
 
