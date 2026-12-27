@@ -33,7 +33,7 @@ android {
     }
 }
 
-val javadocJar by tasks.registering(Jar::class) {
+val javadocJar = tasks.register<Jar>("javadocJar") {
     archiveBaseName.set("sdk")
     archiveVersion.set("1.0.0")
     archiveClassifier.set("javadoc")
