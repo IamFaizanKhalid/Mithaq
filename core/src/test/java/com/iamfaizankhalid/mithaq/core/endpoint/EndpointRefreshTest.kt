@@ -531,6 +531,44 @@ class EndpointRefreshTest {
         }
     }
 
+    @Test
+    fun unconfirmedPublishCountsFailedContacts() = runBlocking {
+        val alice = Identity.generate()
+        val bob = Identity.generate()
+        val aliceDirectory = DirectoryFixture(alice)
+        aliceDirectory.contacts.upsert(contactFor(bob, approved = true))
+        // Hold then release a local UDP port so the DHT bootstrap points at
+        // a port where nobody answers.
+        val deadPort = DatagramSocket(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0)).use {
+            it.localPort
+        }
+        val client = DhtClient(
+            bootstrap = listOf("127.0.0.1" to deadPort),
+            allowPrivateNodes = true,
+            queryTimeoutMs = 150,
+            overallTimeoutMs = 500,
+        )
+        val directory = EndpointDirectory(
+            identity = alice,
+            contacts = aliceDirectory.contacts,
+            dht = client,
+            clock = { now },
+        )
+        val local = LocalEndpoint(
+            endpointId = "ab".repeat(32),
+            relay = null,
+            relays = emptyList(),
+            directAddresses = listOf("203.0.113.30:47822"),
+            tcpAddresses = emptyList(),
+        )
+        val result = directory.publishAll(local)
+        assertEquals(0, result.contacts)
+        assertEquals(0, result.stored)
+        assertEquals(0, result.skipped)
+        assertEquals(1, result.failed)
+        assertFalse(result.confirmed)
+    }
+
     private fun hex(text: String): ByteArray =
         ByteArray(text.length / 2) { index ->
             text.substring(index * 2, index * 2 + 2).toInt(16).toByte()

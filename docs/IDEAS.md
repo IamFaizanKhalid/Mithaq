@@ -54,3 +54,43 @@ no rotating beacon protocol.
   separate owner key hierarchy?
 
 **Related:** [`FUTURE.md`](FUTURE.md) sections on MithaqDrop and My devices.
+
+## Internet gateway for offline mesh peers (post-v1)
+
+**Status:** idea only, captured 2026-12. Explicitly out of v1 scope because
+Mithaq defers multi-hop routing across non-adjacent peers.
+
+**Concept:** an internet-connected Mithaq peer could act as a gateway for a
+nearby BLE-only peer, carrying signed messages to and from the internet (the
+role `bitchat-android` calls its Mesh Bridge and Internet Gateway). Adopting
+that role would change Mithaq's routing and threat model, not just add a
+transport, so it needs its own design and approval.
+
+**Patterns worth borrowing if it is ever pursued** (from
+`bitchat-android`'s `bridge/` and `docs/MESH_BRIDGE_AND_GATEWAY.md`):
+
+- Carry signed payloads end-to-end and authenticate them at the receiver; the
+  gateway only forwards what it cannot read or forge.
+- Keep bounded loop-prevention caches so an event learned from the mesh is
+  never echoed back, and a relay-delivered event is rebroadcast at most once.
+- Validate structure and deduplicate cheaply before verifying signatures, with
+  a bounded rate limit on expensive verification.
+- Apply per-peer and per-direction rate limits and short message freshness
+  windows so a gateway cannot be used to flood the mesh or the internet.
+- Jitter downlink broadcasts so multiple gateways in one area stand down
+  instead of doubling airtime.
+- Fail closed on malformed or unexpected packets, and gate the whole feature
+  behind an explicit opt-in with a clear privacy statement.
+
+**Tensions with the current design:**
+
+- Multi-hop routing is explicitly post-v1; Mithaq currently treats every
+  session as direct between paired contacts.
+- A gateway sees metadata (who sent when, roughly where nearby) and spends its
+  internet relay bandwidth for someone else.
+- It needs an abuse story (rate limits, blocking, consent) before it can be
+  enabled by default, if ever.
+
+**Not the same as:** Mithaq's existing internet transport (Iroh direct/relay,
+TCP fallback, DHT endpoint records), which stays peer-to-peer and does not
+forward other peers' traffic.

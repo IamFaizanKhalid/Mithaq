@@ -16,7 +16,15 @@ data class EndpointPublishResult(
     val contacts: Int,
     val stored: Int,
     val skipped: Int = 0,
-)
+    val failed: Int = 0,
+) {
+    /**
+     * True when every eligible contact is either confirmed by at least one
+     * DHT node or already current. One unconfirmed contact leaves the run
+     * unconfirmed so the caller can retry only what failed.
+     */
+    val confirmed: Boolean get() = failed == 0
+}
 
 /**
  * Publishes and resolves signed endpoint records on the public DHT.
@@ -123,6 +131,7 @@ class EndpointDirectory(
         var published = 0
         var stored = 0
         var skipped = 0
+        var failed = 0
         val generation = dht.configurationGeneration()
         val renewBefore = renewMarginMs()
         for (contact in contacts.all()) {
@@ -177,6 +186,8 @@ class EndpointDirectory(
                         dhtGeneration = generation,
                     )
                 }
+            } else {
+                failed++
             }
         }
         if (published > 0 || skipped > 0) {
@@ -186,7 +197,10 @@ class EndpointDirectory(
                     if (skipped > 0) ", skipped $skipped unchanged" else "",
             )
         }
-        return EndpointPublishResult(published, stored, skipped)
+        if (failed > 0) {
+            log("endpoint refresh: $failed contact(s) unconfirmed by any DHT node")
+        }
+        return EndpointPublishResult(published, stored, skipped, failed)
     }
 
     /**

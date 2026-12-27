@@ -25,6 +25,7 @@ import com.iamfaizankhalid.mithaq.core.endpoint.DhtClient
 import com.iamfaizankhalid.mithaq.core.endpoint.DhtNode
 import com.iamfaizankhalid.mithaq.core.endpoint.DhtNodeStore
 import com.iamfaizankhalid.mithaq.core.endpoint.EndpointDirectory
+import com.iamfaizankhalid.mithaq.core.endpoint.EndpointPublishRetry
 import com.iamfaizankhalid.mithaq.core.endpoint.LocalEndpoint
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
@@ -2200,6 +2201,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * connection/app events and foreground. Event-triggered refreshes are
      * throttled so frequent stream opens do not flood the DHT, while a record
      * is renewed well before its TTL expires.
+     *
+     * A publish that is not confirmed gets a few bounded retries with growing
+     * delays attached to this trigger. Any new trigger cancels the old job
+     * and starts fresh; stopping or suspending connections cancels it too.
      */
     private fun publishEndpointRecords(
         reason: String = "state",
@@ -2218,28 +2223,66 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             lastEndpointPublishStartedAt = now
             endpointPublishJob?.cancel()
             endpointPublishJob = scope.launch(Dispatchers.IO) {
-                log("endpoint refresh: publishing ($reason)")
-                if (connectionsSuspended) return@launch
-                if (!iroh.awaitReady(15_000)) {
-                    log("endpoint refresh: iroh not ready; skipping publish ($reason)")
-                    return@launch
+                val retry = EndpointPublishRetry()
+                while (true) {
+                    if (connectionsSuspended || identityLocked ||
+                        !options.endpointRefresh || !options.iroh
+                    ) {
+                        return@launch
+                    }
+                    log("endpoint refresh: publishing ($reason)")
+                    val confirmed = publishEndpointRecordOnce(reason)
+                    if (confirmed) {
+                        retry.reset()
+                        return@launch
+                    }
+                    if (connectionsSuspended || identityLocked ||
+                        !options.endpointRefresh || !options.iroh
+                    ) {
+                        return@launch
+                    }
+                    val waitMs = retry.nextDelayMs() ?: run {
+                        log("endpoint refresh: publish remains unconfirmed; retries exhausted ($reason)")
+                        return@launch
+                    }
+                    log("endpoint refresh: publish unconfirmed; retrying in ${waitMs / 1_000}s ($reason)")
+                    delay(waitMs)
                 }
-                // Never publish a relay-less record while Iroh is still waiting
-                // to attach a home relay; peers would overwrite their saved
-                // ticket and stop dialling the relay. A device whose preferred
-                // relay is unreachable needs time for the staged fallback relay
-                // to win home-relay selection, hence the longer bounded wait.
-                if (connectionsSuspended) return@launch
-                if (!iroh.awaitPublishReady(ENDPOINT_PUBLISH_READY_MS)) {
-                    log("endpoint refresh: relay not attached; skipping publish ($reason)")
-                    return@launch
-                }
-                if (connectionsSuspended) return@launch
-                val ticket = localIrohTicket() ?: return@launch
-                val local = localEndpointPublication(ticket) ?: return@launch
-                endpointDirectory.publishAll(local)
             }
         }
+    }
+
+    /** One publish attempt. Returns true only when every eligible contact is confirmed or already current. */
+    private suspend fun publishEndpointRecordOnce(reason: String): Boolean {
+        if (!iroh.awaitReady(15_000)) {
+            log("endpoint refresh: iroh not ready; publish unconfirmed ($reason)")
+            return false
+        }
+        if (connectionsSuspended) return false
+        // Never publish a relay-less record while Iroh is still waiting
+        // to attach a home relay; peers would overwrite their saved
+        // ticket and stop dialling the relay. A device whose preferred
+        // relay is unreachable needs time for the staged fallback relay
+        // to win home-relay selection, hence the longer bounded wait.
+        if (!iroh.awaitPublishReady(ENDPOINT_PUBLISH_READY_MS)) {
+            log("endpoint refresh: relay not attached; publish unconfirmed ($reason)")
+            return false
+        }
+        if (connectionsSuspended) return false
+        val ticket = localIrohTicket() ?: run {
+            log("endpoint refresh: no local ticket; publish unconfirmed ($reason)")
+            return false
+        }
+        val local = localEndpointPublication(ticket) ?: run {
+            log("endpoint refresh: could not build local endpoint; publish unconfirmed ($reason)")
+            return false
+        }
+        val result = endpointDirectory.publishAll(local)
+        if (!result.confirmed) {
+            log("endpoint refresh: ${result.failed} contact(s) unconfirmed ($reason)")
+            return false
+        }
+        return true
     }
 
     private fun localEndpointPublication(ticket: String): LocalEndpoint? = runCatching {

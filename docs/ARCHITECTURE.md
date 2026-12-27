@@ -329,9 +329,14 @@ no root/device split.
 - **Publishing.** When the option is on, the engine publishes for every
   approved, non-blocked, paired contact with a signing key. Events are engine
   start after Iroh is ready, network change/recovery after rebinding, relay
-  selection/options changes, and approval of a new contact. There is no timer
-  and no background refresh. A record older than its TTL is rejected by
-  receivers until the next publish event.
+  selection/options changes, foreground, explicit connection opening and
+  approval of a new contact. There is no timer and no background refresh.
+  Publication is confirmed only when every eligible contact is stored by at
+  least one DHT node or is already current in the publish cache. An
+  unconfirmed attempt gets up to three retries with growing delays (30 s,
+  60 s, 120 s) attached to the same trigger; a new trigger, shutdown switch,
+  stop or disabling the option cancels it. A record older than its TTL is
+  rejected by receivers until the next confirmed publish event.
 - **On-demand lookup.** A DHT lookup runs only during an explicit connection
   attempt, after a 1.5 s head start for local/cached paths, and is cancelled if
   any other path wins. The lookup walks toward the target and accepts the
