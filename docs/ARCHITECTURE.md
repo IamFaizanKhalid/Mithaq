@@ -419,6 +419,12 @@ no root/device split.
   is sent, so discovery still works on chips that drop group broadcast.
 - The transport is only dialed for an explicit request, like every other path,
   and the normal faster-path rule decides which link stays active.
+- `removeGroup()` is device-scoped: it removes whichever Wi-Fi Direct group is
+  current, including another app's. Mithaq records the exact network name and
+  owner role of a group it formed during its own connect attempt, keeps that
+  marker across process restarts, and removes a group only after a fresh
+  framework snapshot matches it. A group merely joined or already present is
+  never claimed, and a foreign or unverifiable group is left alone.
 
 ### Wi-Fi Aware transport
 
@@ -443,10 +449,11 @@ no root/device split.
 - The guest process stays bound to the hotspot for a few minutes so the
   handshake and first streams can open, then returns to its normal network.
 - The hotspot and Wi-Fi Direct compete for the same radio on phones without
-  AP+STA concurrency. Starting a hotspot releases any existing Wi-Fi Direct
-  group, and Android's `ERROR_INCOMPATIBLE_MODE` gets one retry after that
-  release. While a hotspot is shared, Wi-Fi Direct and Wi-Fi Aware are skipped
-  instead of tearing the user's hotspot down.
+  AP+STA concurrency. Starting a hotspot asks Mithaq to release its own
+  recorded Wi-Fi Direct group and waits for the framework to confirm; a group
+  belonging to another app is left alone. Android's `ERROR_INCOMPATIBLE_MODE`
+  gets one retry after that release. While a hotspot is shared, Wi-Fi Direct
+  and Wi-Fi Aware are skipped instead of tearing the user's hotspot down.
 
 ### Path upgrade and selection
 

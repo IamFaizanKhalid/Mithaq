@@ -198,7 +198,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val networkCandidates =
         com.iamfaizankhalid.mithaq.core.net.NetworkCandidates(appContext)
     private val hotspot = LocalHotspot(appContext, ::log).also { local ->
-        local.releaseWifiDirect = { wifiDirect.releaseGroup("local hotspot") }
+        local.releaseWifiDirect = { wifiDirect.releaseGroupAndWait("local hotspot") }
     }
     @Volatile
     private var hotspotSharing = false

@@ -20,8 +20,12 @@ import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest
 import android.os.Build
 import android.os.Looper
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -29,6 +33,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 
 /**
  * Wi-Fi Direct (peer-to-peer Wi-Fi) discovery and group formation.
@@ -74,7 +79,56 @@ class WifiP2pTransport(
 
     @Volatile
     private var pendingGroup: CompletableDeferred<WifiP2pInfo?>? = null
+
+    /** True once the framework accepted this attempt's connect request. */
+    @Volatile
+    private var connectAccepted = false
     private val limitedLogAt = ConcurrentHashMap<String, Long>()
+
+    /**
+     * The exact group Mithaq formed, surviving process death so an orphaned
+     * group from a previous run is still recognised as ours. Removal is
+     * device-scoped, so nothing here is treated as ours without a match.
+     */
+    private val groupPrefs =
+        context.applicationContext.getSharedPreferences("mithaq_wifi_direct", Context.MODE_PRIVATE)
+    private val ownedGroupLock = Any()
+
+    @Volatile
+    private var ownedGroup: OwnedP2pGroup? = loadOwnedGroup()
+
+    /** Cleanup launched after a non-suspend release or stop. */
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun loadOwnedGroup(): OwnedP2pGroup? {
+        val name = groupPrefs.getString(KEY_OWNED_GROUP_NAME, null)
+            ?.takeIf { it.isNotBlank() } ?: return null
+        return OwnedP2pGroup(name, groupPrefs.getBoolean(KEY_OWNED_GROUP_OWNER, false))
+    }
+
+    private fun currentOwnedGroup(): OwnedP2pGroup? = ownedGroup
+
+    private fun recordOwnedGroup(group: OwnedP2pGroup) {
+        synchronized(ownedGroupLock) {
+            ownedGroup = group
+            groupPrefs.edit()
+                .putString(KEY_OWNED_GROUP_NAME, group.networkName)
+                .putBoolean(KEY_OWNED_GROUP_OWNER, group.isGroupOwner)
+                .apply()
+        }
+    }
+
+    private fun clearOwnedGroupIfMatches(removed: OwnedP2pGroup?) {
+        synchronized(ownedGroupLock) {
+            if (WifiP2pGroupOwnership.shouldClear(ownedGroup, removed)) {
+                ownedGroup = null
+                groupPrefs.edit()
+                    .remove(KEY_OWNED_GROUP_NAME)
+                    .remove(KEY_OWNED_GROUP_OWNER)
+                    .apply()
+            }
+        }
+    }
 
     private fun logLimited(key: String, intervalMs: Long = 60_000L, message: () -> String) {
         val now = System.currentTimeMillis()
@@ -149,21 +203,142 @@ class WifiP2pTransport(
 
     /**
      * Gives the radio back when another feature needs it. Service discovery
-     * and the listener stay running; only the current group is torn down.
+     * and the listener stay running; only a group Mithaq recorded creating is
+     * torn down. A foreign or unrecorded group is left alone.
      */
     fun releaseGroup(reason: String) {
         val m = manager
         val ch = channel
         val hadGroup = groupInfo?.groupFormed == true || groupPeer != null
+        val expected = currentOwnedGroup()
+        clearGroupState()
+        if (m == null || ch == null) return
+        if (expected == null) {
+            if (hadGroup) {
+                logLimited("release-not-owned-$reason", 60_000L) {
+                    "wifi direct: leaving group alone ($reason: not Mithaq's)"
+                }
+            }
+            return
+        }
+        cleanupScope.launch {
+            removeOwnedGroupIfPresent(m, ch, reason, expected)
+        }
+    }
+
+    /**
+     * Same as [releaseGroup], but waits for the framework to confirm removal
+     * or refusal. Used before a local hotspot needs the radio so P2P is gone
+     * before the hotspot asks for it.
+     */
+    suspend fun releaseGroupAndWait(reason: String): Boolean {
+        val m = manager
+        val ch = channel
+        val hadGroup = groupInfo?.groupFormed == true || groupPeer != null
+        val expected = currentOwnedGroup()
+        clearGroupState()
+        if (m == null || ch == null) return false
+        if (expected == null) {
+            if (hadGroup) {
+                logLimited("release-not-owned-$reason", 60_000L) {
+                    "wifi direct: leaving group alone ($reason: not Mithaq's)"
+                }
+            }
+            return false
+        }
+        return removeOwnedGroupIfPresent(m, ch, reason, expected)
+    }
+
+    private fun clearGroupState() {
+        connectAccepted = false
         pendingGroup?.complete(null)
         pendingGroup = null
         groupInfo = null
         groupPeer = null
         groupPeerMac = null
-        if (m != null && ch != null && hadGroup) {
-            runCatching { m.removeGroup(ch, action("release group ($reason)")) }
-            log("wifi direct: released group ($reason)")
+    }
+
+    private data class GroupQuery(
+        val answered: Boolean,
+        val snapshot: P2pGroupSnapshot?,
+    )
+
+    private suspend fun queryGroup(
+        m: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        timeoutMs: Long = GROUP_QUERY_WAIT_MS,
+    ): GroupQuery {
+        val result = CompletableDeferred<GroupQuery>()
+        runCatching {
+            m.requestGroupInfo(ch) { group ->
+                result.complete(
+                    GroupQuery(
+                        answered = true,
+                        snapshot = group?.let {
+                            P2pGroupSnapshot(it.networkName, it.isGroupOwner)
+                        },
+                    ),
+                )
+            }
+        }.onFailure {
+            result.complete(GroupQuery(answered = false, snapshot = null))
         }
+        return withTimeoutOrNull(timeoutMs) { result.await() }
+            ?: GroupQuery(answered = false, snapshot = null)
+    }
+
+    /**
+     * Verifies the live framework group against the exact recorded identity
+     * immediately before device-scoped removal. Returns true only when that
+     * group was ours and the framework confirmed removal.
+     */
+    private suspend fun removeOwnedGroupIfPresent(
+        m: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        reason: String,
+        expected: OwnedP2pGroup,
+    ): Boolean {
+        val query = queryGroup(m, ch)
+        if (!query.answered) {
+            logLimited("remove-unanswered-$reason", 60_000L) {
+                "wifi direct: could not verify group before release ($reason); leaving it alone"
+            }
+            return false
+        }
+        val snapshot = query.snapshot
+        if (snapshot == null) return false
+        if (!WifiP2pGroupOwnership.matches(snapshot, expected)) {
+            logLimited("remove-foreign-$reason", 60_000L) {
+                "wifi direct: leaving group '${snapshot.networkName}' alone " +
+                    "($reason: not Mithaq's)"
+            }
+            return false
+        }
+        val removed = withTimeoutOrNull(REMOVE_WAIT_MS) {
+            suspendCancellableCoroutine<Boolean> { continuation ->
+                val listener = object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        if (continuation.isActive) continuation.resume(true)
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        if (continuation.isActive) continuation.resume(false)
+                    }
+                }
+                runCatching { m.removeGroup(ch, listener) }.onFailure {
+                    if (continuation.isActive) continuation.resume(false)
+                }
+            }
+        } ?: false
+        if (removed) {
+            clearOwnedGroupIfMatches(expected)
+            log("wifi direct: released group ($reason)")
+        } else {
+            logLimited("remove-failed-$reason", 60_000L) {
+                "wifi direct: group release failed ($reason)"
+            }
+        }
+        return removed
     }
 
     /** Phones without AP+STA concurrency cannot share a hotspot and stay online. */
@@ -217,6 +392,7 @@ class WifiP2pTransport(
                 published = false
                 publishing = false
                 setupRetryAt = 0L
+                connectAccepted = false
                 pendingGroup?.complete(null)
                 pendingGroup = null
                 groupInfo = null
@@ -233,6 +409,7 @@ class WifiP2pTransport(
             return false
         }
         channel = ch
+        connectAccepted = false
         groupInfo = null
         groupPeer = null
         groupPeerMac = null
@@ -323,28 +500,41 @@ class WifiP2pTransport(
         // The radio was released deliberately (Wi-Fi off, settings change),
         // so the next start may ask the system again.
         setupRetryAt = 0L
-        pendingGroup?.complete(null)
-        pendingGroup = null
-        groupInfo = null
-        groupPeer = null
-        groupPeerMac = null
         val m = manager
         val ch = channel
+        val expected = currentOwnedGroup()
+        clearGroupState()
         if (m != null && ch != null) {
             serviceRequest?.let {
                 runCatching { m.removeServiceRequest(ch, it, action("remove service request")) }
             }
             runCatching { m.clearLocalServices(ch, action("clear local services")) }
-            runCatching { m.removeGroup(ch, action("remove group")) }
         }
         serviceRequest = null
         receiver?.let { runCatching { context.unregisterReceiver(it) } }
         receiver = null
-        runCatching { ch?.close() }
         channel = null
         discovered.clear()
         names.clear()
         knownAddresses.clear()
+        if (m != null && ch != null && expected != null) {
+            // Verify ownership before removal, then release the old channel.
+            // The channel is no longer the transport's current one, so a new
+            // start can proceed while this cleanup finishes.
+            cleanupScope.launch {
+                try {
+                    removeOwnedGroupIfPresent(m, ch, "stop", expected)
+                } finally {
+                    closeChannel(ch)
+                }
+            }
+        } else {
+            ch?.let(::closeChannel)
+        }
+    }
+
+    private fun closeChannel(ch: WifiP2pManager.Channel) {
+        runCatching { ch.close() }
     }
 
     /**
@@ -525,19 +715,43 @@ class WifiP2pTransport(
             }
             if (groupInfo?.groupFormed == true) {
                 // A group for a different peer cannot be shared. Give its
-                // owner a moment to finish a stream open, then replace it.
+                // owner a moment to finish a stream open, then replace it only
+                // if it is still the group Mithaq recorded creating.
                 delay(1_000)
                 groupInfo?.takeIf { it.groupFormed && groupPeer == contactId }?.let {
                     return@withContext it
                 }
-                runCatching { m.removeGroup(ch, action("replace group")) }
-                groupInfo = null
-                groupPeer = null
-                groupPeerMac = null
             }
+            // Inspect the live device group before connecting. A foreign or
+            // unrecorded group is never removed; only an exact owned match may
+            // be replaced, and it is verified again right before removal.
+            val before = queryGroup(m, ch)
+            if (!before.answered) {
+                logLimited("group-before-unanswered", 60_000L) {
+                    "wifi direct: could not read current group before connecting"
+                }
+                return@withContext null
+            }
+            val existing = before.snapshot
+            if (existing != null) {
+                val owned = currentOwnedGroup()
+                if (owned == null || !WifiP2pGroupOwnership.matches(existing, owned)) {
+                    logLimited("group-foreign-$contactId", 30_000L) {
+                        "wifi direct: leaving existing group '${existing.networkName}' alone"
+                    }
+                    return@withContext null
+                }
+                if (!removeOwnedGroupIfPresent(m, ch, "replace group", owned)) {
+                    return@withContext null
+                }
+            }
+            groupInfo = null
+            groupPeer = null
+            groupPeerMac = null
             val config = groupConfig(deviceAddress, preferGroupOwner)
             val waiter = CompletableDeferred<WifiP2pInfo?>()
             pendingGroup = waiter
+            connectAccepted = false
             groupPeer = contactId
             log(
                 "wifi direct: forming group with $deviceAddress " +
@@ -545,9 +759,13 @@ class WifiP2pTransport(
             )
             try {
                 m.connect(ch, config, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() = Unit
+                    override fun onSuccess() {
+                        if (pendingGroup === waiter) connectAccepted = true
+                    }
 
                     override fun onFailure(reason: Int) {
+                        if (pendingGroup !== waiter) return
+                        connectAccepted = false
                         if (reason != WifiP2pManager.BUSY) {
                             log("wifi direct: connect failed ($reason)")
                             forgetDevice(contactId)
@@ -560,18 +778,55 @@ class WifiP2pTransport(
                 waiter.complete(null)
             }
             val info = withTimeoutOrNull(timeoutMs) { waiter.await() }
-            pendingGroup = null
             if (info == null) {
+                // The group may have appeared just as the wait expired. Since
+                // the framework accepted this attempt and no group existed
+                // before it, a group present while the attempt is still active
+                // is ours; record and remove it instead of leaving an orphan.
+                if (channel === ch && running && pendingGroup === waiter &&
+                    connectAccepted
+                ) {
+                    val late = queryGroup(m, ch)
+                    if (late.answered) {
+                        val claimed = WifiP2pGroupOwnership.claim(
+                            late.snapshot,
+                            ownConnectAttemptActive = pendingGroup === waiter,
+                        )
+                        if (claimed != null) {
+                            recordOwnedGroup(claimed)
+                            removeOwnedGroupIfPresent(m, ch, "abandoned connect", claimed)
+                        }
+                    }
+                }
+                connectAccepted = false
+                pendingGroup = null
                 groupPeer = null
+                groupInfo = null
+                groupPeerMac = null
                 forgetDevice(contactId)
                 // Leave the P2P state machine clean. A failed negotiation can
                 // otherwise sit in GroupNegotiation for minutes and silently
-                // reject every later attempt.
+                // reject every later attempt. Device-scoped removal is still
+                // gated by the exact ownership check above.
                 runCatching { m.cancelConnect(ch, action("cancel connect")) }
-                runCatching { m.removeGroup(ch, action("reset group")) }
                 log("wifi direct: group did not form")
             } else {
+                // The group appeared while our own connect attempt was in
+                // flight. Read its exact framework identity while the attempt
+                // is still marked active, then record it as ours.
+                if (channel === ch && running && pendingGroup === waiter && connectAccepted) {
+                    val formed = queryGroup(m, ch)
+                    if (formed.answered) {
+                        WifiP2pGroupOwnership.claim(
+                            formed.snapshot,
+                            ownConnectAttemptActive = pendingGroup === waiter,
+                        )?.let(::recordOwnedGroup)
+                    }
+                }
+                connectAccepted = false
+                pendingGroup = null
                 groupInfo = info
+                groupPeer = contactId
                 groupPeerMac = deviceAddress
             }
             info
@@ -687,13 +942,19 @@ class WifiP2pTransport(
     private fun registerReceiver(m: WifiP2pManager, ch: WifiP2pManager.Channel) {
         val listener = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
+                if (channel !== ch || !running) return
                 when (intent.action) {
                     WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
                         val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
                         if (state != WifiP2pManager.WIFI_P2P_STATE_ENABLED) {
+                            // The group cannot survive P2P being disabled.
                             groupInfo = null
                             groupPeer = null
+                            groupPeerMac = null
+                            connectAccepted = false
                             pendingGroup?.complete(null)
+                            pendingGroup = null
+                            clearOwnedGroupIfMatches(currentOwnedGroup())
                         }
                     }
                     WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
@@ -703,6 +964,7 @@ class WifiP2pTransport(
                             ?.isConnected == true
                         if (connected) {
                             m.requestConnectionInfo(ch) { info ->
+                                if (channel !== ch || !running) return@requestConnectionInfo
                                 if (info != null) {
                                     groupInfo = info
                                     pendingGroup?.complete(info)
@@ -710,9 +972,21 @@ class WifiP2pTransport(
                             }
                             // As group owner there is no connect() call, so the
                             // client's MAC only comes from the group record.
+                            // A group appearing while our own connect is
+                            // pending is also where its exact identity is
+                            // first read and recorded.
                             m.requestGroupInfo(ch) { group ->
+                                if (channel !== ch || !running) return@requestGroupInfo
                                 group?.clientList?.firstOrNull()?.deviceAddress?.let {
                                     groupPeerMac = it
+                                }
+                                if (pendingGroup != null && connectAccepted) {
+                                    WifiP2pGroupOwnership.claim(
+                                        group?.let {
+                                            P2pGroupSnapshot(it.networkName, it.isGroupOwner)
+                                        },
+                                        ownConnectAttemptActive = true,
+                                    )?.let(::recordOwnedGroup)
                                 }
                             }
                         } else if (groupInfo != null) {
@@ -722,6 +996,8 @@ class WifiP2pTransport(
                             // which used to abort the wait immediately.
                             groupInfo = null
                             groupPeer = null
+                            groupPeerMac = null
+                            connectAccepted = false
                             pendingGroup?.complete(null)
                         }
                     }
@@ -763,6 +1039,12 @@ class WifiP2pTransport(
         private const val SETUP_WAIT_MS = 20_000L
         /** Quiet period after the system refuses to create the interface. */
         private const val SETUP_RETRY_MS = 60_000L
+        /** How long to wait for a group-info snapshot before treating it as unknown. */
+        private const val GROUP_QUERY_WAIT_MS = 2_000L
+        /** How long to wait for removeGroup() to report its result. */
+        private const val REMOVE_WAIT_MS = 3_000L
+        private const val KEY_OWNED_GROUP_NAME = "owned_group_name"
+        private const val KEY_OWNED_GROUP_OWNER = "owned_group_is_owner"
 
         /**
          * Android normally gives the P2P interface an address in this subnet.

@@ -57,10 +57,11 @@ class LocalHotspot(
     /**
      * Called before starting and once more if Android reports
      * ERROR_INCOMPATIBLE_MODE. An existing Wi-Fi Direct group is the usual
-     * reason the radio refuses a hotspot, so the engine releases it here.
+     * reason the radio refuses a hotspot, so the engine releases its own
+     * recorded group here and waits for the framework to confirm.
      */
     @Volatile
-    var releaseWifiDirect: (() -> Unit)? = null
+    var releaseWifiDirect: (suspend () -> Unit)? = null
 
     private sealed interface Outcome {
         data class Started(val credentials: HotspotCredentials) : Outcome
