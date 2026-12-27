@@ -179,6 +179,8 @@ class PeerConnection(
     val transport: PeerTransport,
     val remotePublicKey: ByteArray,
     private val channel: DuplexChannel,
+    private val input: java.io.InputStream = channel.input,
+    private val output: java.io.OutputStream = channel.output,
     codec: EncryptedFrameCodec,
     private val handshakeHash: ByteArray,
     private val host: PeerConnectionHost,
@@ -351,7 +353,7 @@ class PeerConnection(
         if (!alive) return false
         synchronized(writeLock) {
             return try {
-                codec.write(channel.output, WireFrame(type, streamId, payload, offset))
+                codec.write(output, WireFrame(type, streamId, payload, offset))
                 true
             } catch (error: Exception) {
                 close("write failed: ${error.message}")
@@ -365,7 +367,7 @@ class PeerConnection(
             var windowStart = System.currentTimeMillis()
             var windowFrames = 0
             while (alive) {
-                val frame = codec.read(channel.input)
+                val frame = codec.read(input)
                 val now = System.currentTimeMillis()
                 lastInboundAtEpochMs = now
                 if (now - windowStart >= 1_000L) {

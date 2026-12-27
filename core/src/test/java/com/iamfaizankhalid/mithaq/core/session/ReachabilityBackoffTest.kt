@@ -18,8 +18,11 @@ class ReachabilityBackoffTest {
         assertEquals(30_000L, backoff.cooldownMs("alice"))
         assertTrue(backoff.inCooldown("alice"))
 
-        now += 30_000L
+        now += 12_000L
+        assertEquals(18_000L, backoff.cooldownRemainingMs("alice"))
+        now += 18_000L
         assertFalse(backoff.inCooldown("alice"))
+        assertEquals(0L, backoff.cooldownRemainingMs("alice"))
 
         assertEquals(2, backoff.noteFailure("alice"))
         assertEquals(60_000L, backoff.cooldownMs("alice"))

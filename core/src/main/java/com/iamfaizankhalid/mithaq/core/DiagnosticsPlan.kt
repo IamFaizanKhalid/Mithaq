@@ -11,8 +11,9 @@ import java.net.URL
  *
  * Sections follow the Wisp connection test, with plain names: Network, Pairing,
  * Nearby, Direct connections (which absorbs Iroh), then the Mithaq-only
- * Reachability section, and this device last. Wisp's Permissions section is
- * absent because Android has nothing separate to report.
+ * Reachability section, an Activity section of existing counters, and this
+ * device last. Wisp's Permissions section is absent because Android has
+ * nothing separate to report.
  */
 internal val DIAGNOSTIC_PLAN: List<Pair<String, String>> = listOf(
     "Network" to "Internet access",
@@ -32,6 +33,14 @@ internal val DIAGNOSTIC_PLAN: List<Pair<String, String>> = listOf(
     "Direct connections" to "Iroh endpoint",
     "Direct connections" to "Relay paths",
     "Direct connections" to "Why relayed",
+    // Read-only counters and state already gathered by the engine; these add
+    // no probes, timers or network traffic.
+    "Activity" to "Connection counters",
+    "Activity" to "Transport bytes",
+    "Activity" to "Path changes",
+    "Activity" to "Reachability state",
+    "Activity" to "Active paths",
+    "Activity" to "Endpoint publish",
     // Slow or network-dependent checks come last.
     "Reachability" to "STUN",
     "Reachability" to "Public address",

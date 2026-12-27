@@ -37,9 +37,13 @@ internal class ReachabilityBackoff(
         return cooldown.coerceAtMost(maxCooldownMs)
     }
 
-    fun inCooldown(contactId: String): Boolean {
-        val failed = failedAt[contactId] ?: return false
-        return clock() - failed < cooldownMs(contactId)
+    fun inCooldown(contactId: String): Boolean =
+        cooldownRemainingMs(contactId) > 0L
+
+    /** Milliseconds left in the current cooldown, or 0 when not cooling. */
+    fun cooldownRemainingMs(contactId: String): Long {
+        val failed = failedAt[contactId] ?: return 0L
+        return (cooldownMs(contactId) - (clock() - failed)).coerceAtLeast(0L)
     }
 
     /** Records a failed attempt and returns the new consecutive failure count. */

@@ -356,7 +356,8 @@ no root/device split.
 - **Diagnostics.** Successful lookups log
   `endpoint refresh: <name> record age=..s expiresIn=..s relay=.. relays=..
   addrs=.. tcp=.. nodes=.. <ms>ms`; rejections and no-record results log the
-  reason while the saved ticket stays in use.
+  reason while the saved ticket stays in use. The connection test also shows
+  the last publish attempt's confirmation, counts and retry state.
 
 ### Pairing codes and rendezvous
 
@@ -654,6 +655,35 @@ responder one DH. Mithaq therefore rejects it cheaply:
   icon again (or Resume on the banner) restarts the engine with the existing
   per-transport switches. A settings restore or clear preserves the current
   suspended flag instead of resuming connections as a side effect.
+
+### Connection test diagnostics
+
+The Connection test screen runs only when opened. Its **Activity** section is a
+read-only view of signals the engine already gathers; these rows add no probes,
+polling timers, background jobs or persistent counters.
+
+- **Connection counters** record dial attempts, successes and failures per
+  transport at each actual dial boundary. An Iroh dial starts as Iroh or relay
+  based on the request and is reclassified once the selected path is known.
+- **Transport bytes** count handshake, rejection, keepalive and app traffic at
+  the transport streams already used by Noise and `PeerConnection`, attributed
+  to the carrying transport. Iroh bytes follow the path selected at that moment,
+  so traffic on an upgraded or fallback relay is attributed to Relay. Counters
+  live only in memory and reset with the process.
+- **Path changes** record a live link switching to another transport (including
+  stream-triggered promotions) and separately count failovers where a warm
+  standby takes over after the active link closes.
+- **Reachability state** summarises approved contacts by current reachability
+  and shows how many are in background-dial cooldown with the next retry wait.
+- **Active paths** list the live transport mix, the active network route type
+  from `ConnectivityManager` (Wi-Fi, mobile data, Ethernet, Bluetooth or VPN)
+  and the relay name when a live link is currently relayed.
+- **Endpoint publish** shows the last publish attempt: confirmed or unconfirmed,
+  stored/skipped/failed contact counts, trigger reason, and whether the bounded
+  retry is waiting, scheduled, or exhausted. It reads the same status the
+  publishing job keeps.
+- While the universal shutdown switch is on, the connection test reports every
+  row as skipped and these counters are not consulted.
 
 ## AIDL contract (API version 1)
 

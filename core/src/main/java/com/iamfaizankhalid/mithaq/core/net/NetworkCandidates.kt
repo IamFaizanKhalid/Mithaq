@@ -45,6 +45,36 @@ class NetworkCandidates(
         return result.values.toList()
     }
 
+    /**
+     * Route kinds carrying the default network right now, including a VPN
+     * layer when one is active. Read-only; no request or callback is made.
+     */
+    fun activeRouteKinds(): List<String> {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return emptyList()
+        val network = runCatching { cm.activeNetwork }.getOrNull() ?: return emptyList()
+        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+            ?: return emptyList()
+        return buildList {
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) add("wifi")
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) add("cellular")
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) add("ethernet")
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)) add("bluetooth")
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) add("vpn")
+        }
+    }
+
+    companion object {
+        fun routeLabel(kind: String): String = when (kind) {
+            "wifi" -> "Wi-Fi"
+            "cellular" -> "Mobile data"
+            "ethernet" -> "Ethernet"
+            "bluetooth" -> "Bluetooth"
+            "vpn" -> "VPN"
+            else -> kind.replaceFirstChar { it.uppercase() }
+        }
+    }
+
     private fun kindOf(caps: NetworkCapabilities): String? = when {
         caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
         caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"

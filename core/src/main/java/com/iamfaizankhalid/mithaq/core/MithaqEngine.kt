@@ -46,8 +46,11 @@ import com.iamfaizankhalid.mithaq.core.session.ClosedStreamRetention
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
 import com.iamfaizankhalid.mithaq.core.session.PeerConnection
 import com.iamfaizankhalid.mithaq.core.session.PeerConnectionHost
+import com.iamfaizankhalid.mithaq.core.session.PeerTransport
 import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.core.session.StreamBuffer
+import com.iamfaizankhalid.mithaq.core.session.TransportMetrics
+import com.iamfaizankhalid.mithaq.core.session.TransportMetricsFormat
 import com.iamfaizankhalid.mithaq.core.rendezvous.PairingTicket
 import com.iamfaizankhalid.mithaq.core.rendezvous.RendezvousClient
 import com.iamfaizankhalid.mithaq.core.rendezvous.RelayStore
@@ -233,6 +236,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val endpointPublishLock = Any()
     @Volatile
     private var lastEndpointPublishStartedAt = 0L
+    @Volatile
+    private var lastEndpointPublish: EndpointPublishStatus? = null
+    private val transportMetrics = TransportMetrics()
     private val relayStore = RelayStore(appContext)
     private val builtInRelays: List<String> by lazy { iroh.defaultRelayServers() }
     /** Closest two regions, Asia Pacific and Europe, on until chosen. */
@@ -292,6 +298,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 ?.isInteractive ?: true
         },
         isSuspended = { connectionsSuspended },
+        metrics = transportMetrics,
     )
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
@@ -430,6 +437,29 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private data class RemoteStreamKey(val connection: PeerConnection, val streamId: Int)
 
+    /** Outcome of one endpoint-record publish attempt, for the connection test. */
+    private data class EndpointPublishAttempt(
+        val confirmed: Boolean,
+        val stored: Int = 0,
+        val skipped: Int = 0,
+        val failed: Int = 0,
+        val stage: String = "",
+    )
+
+    /** Last publish attempt plus whether its bounded retry is waiting. */
+    private data class EndpointPublishStatus(
+        val atEpochMs: Long,
+        val reason: String,
+        val confirmed: Boolean,
+        val stored: Int,
+        val skipped: Int,
+        val failed: Int,
+        val stage: String,
+        val retrying: Boolean = false,
+        val retryAtEpochMs: Long? = null,
+        val exhausted: Boolean = false,
+    )
+
     /**
      * One application-visible stream. Its physical connection can change while
      * the stream stays open, so an app never loses a conversation just because
@@ -562,6 +592,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         rotationSyncAttempts.clear()
         endpointPublishJob?.cancel()
         endpointPublishJob = null
+        clearEndpointPublishRetry()
         pathWatchJob?.cancel()
         pathWatchJob = null
         stopTransportMonitor()
@@ -2221,6 +2252,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 return
             }
             lastEndpointPublishStartedAt = now
+            clearEndpointPublishRetry()
             endpointPublishJob?.cancel()
             endpointPublishJob = scope.launch(Dispatchers.IO) {
                 val retry = EndpointPublishRetry()
@@ -2231,8 +2263,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                         return@launch
                     }
                     log("endpoint refresh: publishing ($reason)")
-                    val confirmed = publishEndpointRecordOnce(reason)
-                    if (confirmed) {
+                    val attempt = publishEndpointRecordOnce(reason)
+                    recordEndpointPublish(reason, attempt)
+                    if (attempt.confirmed) {
                         retry.reset()
                         return@launch
                     }
@@ -2241,10 +2274,17 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     ) {
                         return@launch
                     }
-                    val waitMs = retry.nextDelayMs() ?: run {
+                    val waitMs = retry.nextDelayMs()
+                    if (waitMs == null) {
+                        recordEndpointPublish(reason, attempt, exhausted = true)
                         log("endpoint refresh: publish remains unconfirmed; retries exhausted ($reason)")
                         return@launch
                     }
+                    val retryAt = System.currentTimeMillis() + waitMs
+                    lastEndpointPublish = lastEndpointPublish?.copy(
+                        retrying = true,
+                        retryAtEpochMs = retryAt,
+                    )
                     log("endpoint refresh: publish unconfirmed; retrying in ${waitMs / 1_000}s ($reason)")
                     delay(waitMs)
                 }
@@ -2252,13 +2292,40 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
-    /** One publish attempt. Returns true only when every eligible contact is confirmed or already current. */
-    private suspend fun publishEndpointRecordOnce(reason: String): Boolean {
+    private fun recordEndpointPublish(
+        reason: String,
+        attempt: EndpointPublishAttempt,
+        exhausted: Boolean = false,
+    ) {
+        lastEndpointPublish = EndpointPublishStatus(
+            atEpochMs = System.currentTimeMillis(),
+            reason = reason,
+            confirmed = attempt.confirmed,
+            stored = attempt.stored,
+            skipped = attempt.skipped,
+            failed = attempt.failed,
+            stage = attempt.stage,
+            retrying = false,
+            retryAtEpochMs = null,
+            exhausted = exhausted,
+        )
+    }
+
+    private fun clearEndpointPublishRetry() {
+        lastEndpointPublish = lastEndpointPublish?.let { status ->
+            if (!status.retrying) status else status.copy(retrying = false, retryAtEpochMs = null)
+        }
+    }
+
+    /** One publish attempt; confirmed only when every eligible contact is stored or already current. */
+    private suspend fun publishEndpointRecordOnce(reason: String): EndpointPublishAttempt {
         if (!iroh.awaitReady(15_000)) {
             log("endpoint refresh: iroh not ready; publish unconfirmed ($reason)")
-            return false
+            return EndpointPublishAttempt(false, stage = "iroh not ready")
         }
-        if (connectionsSuspended) return false
+        if (connectionsSuspended) {
+            return EndpointPublishAttempt(false, stage = "connections suspended")
+        }
         // Never publish a relay-less record while Iroh is still waiting
         // to attach a home relay; peers would overwrite their saved
         // ticket and stop dialling the relay. A device whose preferred
@@ -2266,23 +2333,36 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // to win home-relay selection, hence the longer bounded wait.
         if (!iroh.awaitPublishReady(ENDPOINT_PUBLISH_READY_MS)) {
             log("endpoint refresh: relay not attached; publish unconfirmed ($reason)")
-            return false
+            return EndpointPublishAttempt(false, stage = "relay not attached")
         }
-        if (connectionsSuspended) return false
+        if (connectionsSuspended) {
+            return EndpointPublishAttempt(false, stage = "connections suspended")
+        }
         val ticket = localIrohTicket() ?: run {
             log("endpoint refresh: no local ticket; publish unconfirmed ($reason)")
-            return false
+            return EndpointPublishAttempt(false, stage = "no local ticket")
         }
         val local = localEndpointPublication(ticket) ?: run {
             log("endpoint refresh: could not build local endpoint; publish unconfirmed ($reason)")
-            return false
+            return EndpointPublishAttempt(false, stage = "no local endpoint")
         }
         val result = endpointDirectory.publishAll(local)
         if (!result.confirmed) {
             log("endpoint refresh: ${result.failed} contact(s) unconfirmed ($reason)")
-            return false
+            return EndpointPublishAttempt(
+                confirmed = false,
+                stored = result.stored,
+                skipped = result.skipped,
+                failed = result.failed,
+                stage = "DHT unconfirmed",
+            )
         }
-        return true
+        return EndpointPublishAttempt(
+            confirmed = true,
+            stored = result.stored,
+            skipped = result.skipped,
+            stage = "confirmed",
+        )
     }
 
     private fun localEndpointPublication(ticket: String): LocalEndpoint? = runCatching {
@@ -2906,6 +2986,155 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 reason.summary,
             )
         }
+        run {
+            val snapshots = transportMetrics.snapshots()
+            val attempts = snapshots.sumOf { it.attempts }
+            val connectionDetail = TransportMetricsFormat.connectionCounts(snapshots)
+            add(
+                "Activity",
+                "Connection counters",
+                if (attempts > 0L) DiagStatus.PASS else DiagStatus.SKIP,
+                if (attempts > 0L) connectionDetail else "No connection attempts yet",
+            )
+            val byteDetail = TransportMetricsFormat.byteCounts(snapshots)
+            val anyBytes = snapshots.any { it.bytesSent > 0L || it.bytesReceived > 0L }
+            add(
+                "Activity",
+                "Transport bytes",
+                if (anyBytes) DiagStatus.PASS else DiagStatus.SKIP,
+                if (anyBytes) byteDetail else "No transport bytes recorded yet",
+            )
+            val changes = transportMetrics.pathChanges()
+            val failovers = transportMetrics.failovers()
+            add(
+                "Activity",
+                "Path changes",
+                if (changes > 0L || failovers > 0L) DiagStatus.PASS else DiagStatus.SKIP,
+                TransportMetricsFormat.pathChanges(
+                    changes,
+                    failovers,
+                    transportMetrics.lastPathChange(),
+                ),
+            )
+        }
+        run {
+            val approved = contacts.all().filter { it.approved }
+            if (approved.isEmpty()) {
+                add("Activity", "Reachability state", DiagStatus.SKIP, "No approved contacts")
+            } else {
+                val reachable = approved.count {
+                    connections.currentReachability(it.contactId) == Reachability.REACHABLE
+                }
+                val connecting = approved.count {
+                    connections.currentReachability(it.contactId) == Reachability.CONNECTING
+                }
+                val unreachable = approved.count {
+                    connections.currentReachability(it.contactId) == Reachability.UNREACHABLE
+                }
+                val unknown = approved.size - reachable - connecting - unreachable
+                val cooling = approved.map {
+                    connections.reachabilityCooldownRemainingMs(it.contactId)
+                }.filter { it > 0L }
+                val parts = buildList {
+                    if (reachable > 0) add("$reachable reachable")
+                    if (connecting > 0) add("$connecting connecting")
+                    if (unreachable > 0) add("$unreachable unreachable")
+                    if (unknown > 0) add("$unknown unknown")
+                    if (cooling.isNotEmpty()) {
+                        add(
+                            "${cooling.size} cooling (next retry in " +
+                                "${TransportMetricsFormat.duration(cooling.minOrNull() ?: 0L)})",
+                        )
+                    }
+                }
+                add(
+                    "Activity",
+                    "Reachability state",
+                    DiagStatus.PASS,
+                    parts.joinToString(" · "),
+                )
+            }
+        }
+        run {
+            val links = connections.activeLinks()
+            if (links.isEmpty()) {
+                add("Activity", "Active paths", DiagStatus.SKIP, "No active links")
+            } else {
+                val labels = LinkedHashMap<String, Int>()
+                var relayName: String? = null
+                links.forEach { link ->
+                    val path = link.connectionPath()
+                    val label = if (path.kind == "relay") "Relay" else link.transport.label
+                    labels[label] = (labels[label] ?: 0) + 1
+                    if (path.kind == "relay" && relayName == null) {
+                        relayName = shortRelay(path.address) ?: shortRelay(iroh.relayUrl())
+                    }
+                }
+                val transports = labels.entries.joinToString(", ") { (label, count) ->
+                    if (count > 1) "$label ×$count" else label
+                }
+                val routeKinds = networkCandidates.activeRouteKinds()
+                val routeText = routeKinds.takeIf { it.isNotEmpty() }
+                    ?.joinToString(" + ") { kind ->
+                        com.iamfaizankhalid.mithaq.core.net.NetworkCandidates.routeLabel(kind)
+                    }
+                    ?: "Unknown route"
+                add(
+                    "Activity",
+                    "Active paths",
+                    DiagStatus.PASS,
+                    "$transports · route $routeText" +
+                        (relayName?.let { " · relay $it" } ?: ""),
+                )
+            }
+        }
+        run {
+            val publish = lastEndpointPublish
+            when {
+                !options.iroh ->
+                    add("Activity", "Endpoint publish", DiagStatus.SKIP, "Off — Iroh disabled")
+                !options.endpointRefresh ->
+                    add(
+                        "Activity",
+                        "Endpoint publish",
+                        DiagStatus.SKIP,
+                        "Off — endpoint refresh disabled",
+                    )
+                publish == null ->
+                    add(
+                        "Activity",
+                        "Endpoint publish",
+                        DiagStatus.SKIP,
+                        "No publish attempt yet",
+                    )
+                else -> {
+                    val counts = "${publish.stored} stored · ${publish.skipped} skipped · " +
+                        "${publish.failed} failed"
+                    val now = System.currentTimeMillis()
+                    val state = when {
+                        publish.confirmed -> "Confirmed"
+                        publish.retrying && publish.retryAtEpochMs != null -> {
+                            val left = (publish.retryAtEpochMs - now).coerceAtLeast(0L)
+                            "Unconfirmed (${publish.stage}) · retry in " +
+                                TransportMetricsFormat.duration(left)
+                        }
+                        publish.exhausted ->
+                            "Unconfirmed (${publish.stage}) · retries exhausted"
+                        else -> "Unconfirmed (${publish.stage})"
+                    }
+                    add(
+                        "Activity",
+                        "Endpoint publish",
+                        when {
+                            publish.confirmed -> DiagStatus.PASS
+                            publish.exhausted -> DiagStatus.FAIL
+                            else -> DiagStatus.WARN
+                        },
+                        "$state · $counts · ${publish.reason}",
+                    )
+                }
+            }
+        }
         add(
             "Nearby",
             "Discovery listener",
@@ -3216,6 +3445,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (!next.endpointRefresh) {
                 endpointPublishJob?.cancel()
                 endpointPublishJob = null
+                clearEndpointPublishRetry()
             } else {
                 publishEndpointRecords()
             }

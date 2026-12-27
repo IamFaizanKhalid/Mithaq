@@ -59,6 +59,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.coroutineContext
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
@@ -124,6 +125,8 @@ class ConnectionManager(
     private val isInteractive: () -> Boolean = { true },
     /** Universal shutdown switch: no dials, listeners or inbound admits while true. */
     private val isSuspended: () -> Boolean = { false },
+    /** In-memory connection test counters; never persisted or polled. */
+    private val metrics: TransportMetrics = TransportMetrics(),
 ) : PeerConnectionHost {
 
     private val sessions = ConcurrentHashMap<String, PeerConnection>()
@@ -295,6 +298,46 @@ class ConnectionManager(
         reachability.clear()
     }
 
+    /** In-memory transport counters for the connection test. */
+    fun transportMetrics(): TransportMetrics = metrics
+
+    /** How the live channel currently attributes its bytes (Iroh can move to relay). */
+    private fun transportFor(
+        channel: DuplexChannel,
+        declared: PeerTransport,
+    ): () -> PeerTransport {
+        val irohChannel = channel as? IrohChannel
+        return if (irohChannel != null) {
+            { if (irohChannel.relayed) PeerTransport.RELAY else PeerTransport.IROH }
+        } else {
+            { declared }
+        }
+    }
+
+    private fun countingInput(
+        channel: DuplexChannel,
+        declared: PeerTransport,
+    ): InputStream = CountingInputStream(channel.input, metrics, transportFor(channel, declared))
+
+    private fun countingOutput(
+        channel: DuplexChannel,
+        declared: PeerTransport,
+    ): java.io.OutputStream =
+        CountingOutputStream(channel.output, metrics, transportFor(channel, declared))
+
+    private suspend fun <T> trackedDial(
+        transport: PeerTransport,
+        block: suspend () -> T,
+    ): T {
+        metrics.noteAttempt(transport)
+        return try {
+            block().also { metrics.noteSuccess(transport) }
+        } catch (error: Throwable) {
+            metrics.noteFailure(transport)
+            throw error
+        }
+    }
+
     fun activeEndpoint(contactId: String): Endpoint? =
         sessions[contactId]?.takeIf { it.isAlive() }?.endpoint
 
@@ -400,6 +443,10 @@ class ConnectionManager(
     /** Whether background dials for [contactId] are still in their backoff window. */
     fun inReachabilityCooldown(contactId: String): Boolean =
         reachabilityBackoff.inCooldown(contactId)
+
+    /** Remaining reachability backoff for [contactId], or zero outside a cooldown. */
+    fun reachabilityCooldownRemainingMs(contactId: String): Long =
+        reachabilityBackoff.cooldownRemainingMs(contactId)
 
     private fun noteReachabilityFailure(contactId: String) {
         val count = reachabilityBackoff.noteFailure(contactId)
@@ -1017,6 +1064,7 @@ class ConnectionManager(
         endpoint: Endpoint,
         transportKind: PeerTransport = PeerTransport.WI_FI,
         socketFactory: javax.net.SocketFactory? = null,
+        countAttempt: Boolean = true,
     ): PeerConnection {
         // The LAN discovery socket also runs on the Wi-Fi Direct interface.
         // An address on that interface is a P2P path even though it arrived
@@ -1029,10 +1077,13 @@ class ConnectionManager(
         } else {
             transportKind
         }
-        val channel = transport.dial(endpoint, timeoutMs = 3_000, socketFactory = socketFactory)
-        val session = handshake(contact, channel, endpoint, kind)
-        pathHealth.recordSuccess(endpoint.host)
-        return session
+        val dial: suspend () -> PeerConnection = {
+            val channel = transport.dial(endpoint, timeoutMs = 3_000, socketFactory = socketFactory)
+            val session = handshake(contact, channel, endpoint, kind)
+            pathHealth.recordSuccess(endpoint.host)
+            session
+        }
+        return if (countAttempt) trackedDial(kind, dial) else dial()
     }
 
     private suspend fun awaitEndpointRefresh(
@@ -1237,32 +1288,45 @@ class ConnectionManager(
             host.onLog("iroh: ${contact.displayName} refused unselected relay $relayOverride")
             throw IOException("relay is not selected: $relayOverride")
         }
-        val channel = try {
-            iroh.dial(
-                ticket,
-                timeoutMs = timeoutMs,
-                relayOnly = relayOnly,
-                relayOverride = allowedOverride,
-                directOnly = IrohDialPolicy.directOnly(current) && !relayOnly,
-                requireDirect = (IrohDialPolicy.requireDirect(current) || requireDirect) &&
-                    !relayOnly,
-            )
-        } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
-            // withTimeout reports a timeout as cancellation; this is a normal
-            // failed path, not a reason to cancel the whole connect attempt.
-            host.onLog("iroh: ${contact.displayName} dial failed: ${timeout.message}")
-            throw IOException(timeout.message ?: "iroh dial timed out", timeout)
-        } catch (error: Exception) {
-            host.onLog("iroh: ${contact.displayName} dial failed: ${error.message}")
+        var kind = if (relayOnly || allowedOverride != null) PeerTransport.RELAY else PeerTransport.IROH
+        metrics.noteAttempt(kind)
+        try {
+            val channel = try {
+                iroh.dial(
+                    ticket,
+                    timeoutMs = timeoutMs,
+                    relayOnly = relayOnly,
+                    relayOverride = allowedOverride,
+                    directOnly = IrohDialPolicy.directOnly(current) && !relayOnly,
+                    requireDirect = (IrohDialPolicy.requireDirect(current) || requireDirect) &&
+                        !relayOnly,
+                )
+            } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+                // withTimeout reports a timeout as cancellation; this is a normal
+                // failed path, not a reason to cancel the whole connect attempt.
+                host.onLog("iroh: ${contact.displayName} dial failed: ${timeout.message}")
+                throw IOException(timeout.message ?: "iroh dial timed out", timeout)
+            } catch (error: Exception) {
+                host.onLog("iroh: ${contact.displayName} dial failed: ${error.message}")
+                throw error
+            }
+            if (channel.relayed && !options().relay) {
+                runCatching { channel.close() }
+                throw IOException("relayed path disabled")
+            }
+            val actual = if (channel.relayed) PeerTransport.RELAY else PeerTransport.IROH
+            if (actual != kind) {
+                metrics.reclassifyAttempt(kind, actual)
+                kind = actual
+            }
+            host.onLog("iroh: ${contact.displayName} connected (${kind.label.lowercase()})")
+            val session = handshake(contact, channel, channel.remoteEndpoint, kind)
+            metrics.noteSuccess(kind)
+            return session
+        } catch (error: Throwable) {
+            metrics.noteFailure(kind)
             throw error
         }
-        if (channel.relayed && !options().relay) {
-            runCatching { channel.close() }
-            throw IOException("relayed path disabled")
-        }
-        val kind = if (channel.relayed) PeerTransport.RELAY else PeerTransport.IROH
-        host.onLog("iroh: ${contact.displayName} connected (${kind.label.lowercase()})")
-        return handshake(contact, channel, channel.remoteEndpoint, kind)
     }
 
     /**
@@ -1336,20 +1400,24 @@ class ConnectionManager(
         transportKind: PeerTransport,
     ): PeerConnection {
         try {
+            // Count handshake and session bytes through the same streams so
+            // the connection test sees every byte the transport carried.
+            val input = countingInput(channel, transportKind)
+            val output = countingOutput(channel, transportKind)
             // The first connection after a restore uses the key pair the
             // contact already knows. The handshake payload announces our
             // current pair so the contact can adopt it on this connection.
             val localIdentity = localIdentityFor(contact)
             val initiatorId = localIdentity.contactId
-            channel.output.write(Base32.decode(initiatorId))
-            channel.output.flush()
+            output.write(Base32.decode(initiatorId))
+            output.flush()
             val result = Noise.initiate(
                 local = localIdentity,
                 remotePublicKey = contact.publicKey,
                 initiatorContactId = initiatorId,
                 responderContactId = contact.contactId,
-                input = channel.input,
-                output = channel.output,
+                input = input,
+                output = output,
                 payload = announceOwnIdentity(),
             )
             val response = IdentityHandshake.decode(result.remotePayload)
@@ -1379,6 +1447,8 @@ class ConnectionManager(
                 transport = transportKind,
                 remotePublicKey = result.remoteStatic,
                 channel = channel,
+                input = input,
+                output = output,
                 codec = EncryptedFrameCodec(result.channel),
                 handshakeHash = result.handshakeHash,
                 host = this,
@@ -1420,15 +1490,17 @@ class ConnectionManager(
                 delay(200)
             }
         }
-        val peer = wifiAware.discover(
-            contact.contactId,
-            contact.displayName,
-            NAN_DISCOVERY_WAIT_MS,
-        ) ?: throw IOException("${contact.displayName} is not visible over Wi-Fi Aware")
-        val channel = wifiAware.dial(peer, NAN_DIAL_WAIT_MS)
-            ?: throw IOException("Wi-Fi Aware data path did not form")
-        host.onLog("connect: ${contact.displayName} over Wi-Fi Aware")
-        return handshake(contact, channel, channel.remoteEndpoint, PeerTransport.WIFI_AWARE)
+        return trackedDial(PeerTransport.WIFI_AWARE) {
+            val peer = wifiAware.discover(
+                contact.contactId,
+                contact.displayName,
+                NAN_DISCOVERY_WAIT_MS,
+            ) ?: throw IOException("${contact.displayName} is not visible over Wi-Fi Aware")
+            val channel = wifiAware.dial(peer, NAN_DIAL_WAIT_MS)
+                ?: throw IOException("Wi-Fi Aware data path did not form")
+            host.onLog("connect: ${contact.displayName} over Wi-Fi Aware")
+            handshake(contact, channel, channel.remoteEndpoint, PeerTransport.WIFI_AWARE)
+        }
     }
 
     /**
@@ -1488,6 +1560,16 @@ class ConnectionManager(
                 delay(200)
             }
         }
+        return trackedDial(PeerTransport.WIFI_DIRECT) {
+            dialWifiDirectAttempt(contact, localIsLower)
+        }
+    }
+
+    /** One Wi-Fi Direct group/dial attempt, counted by [dialWifiDirectNow]. */
+    private suspend fun dialWifiDirectAttempt(
+        contact: Contact,
+        localIsLower: Boolean,
+    ): PeerConnection {
         val device = wifiDirect.findDevice(
             contact.contactId,
             contact.displayName,
@@ -1531,6 +1613,7 @@ class ConnectionManager(
                                 contact,
                                 client.endpoint,
                                 PeerTransport.WIFI_DIRECT,
+                                countAttempt = false,
                             )
                             if (sessions[contact.contactId] === dialed) return dialed
                         } catch (rejected: HandshakeRejected) {
@@ -1553,24 +1636,30 @@ class ConnectionManager(
             contact,
             Endpoint(owner, transport.port),
             PeerTransport.WIFI_DIRECT,
+            countAttempt = false,
         )
     }
 
     /** One-tap pairing and connection over Bluetooth LE, no Wi-Fi needed. */
     suspend fun addBluetooth(peer: BlePeer, drop: Boolean = false): Pair<String, String> =
         withContext(Dispatchers.IO) {
+        metrics.noteAttempt(PeerTransport.BLUETOOTH)
         val contactId = runCatching {
             val channel = ble.dial(peer.mac, peer.psm)
             channel.setReadTimeout(5_000)
             try {
+                val input = countingInput(channel, PeerTransport.BLUETOOTH)
+                val output = countingOutput(channel, PeerTransport.BLUETOOTH)
                 // Type 3 tells the peer this is a MithaqDrop offer; without it
                 // an unknown initiator is only accepted while discoverable.
-                val card = exchangeCards(channel, if (drop) 3 else 1)
+                val card = exchangeCards(input, output, if (drop) 3 else 1)
                 if (card.contactId == identity.contactId) {
+                    metrics.noteFailure(PeerTransport.BLUETOOTH)
                     return@runCatching ""
                 }
                 val existing = contacts.get(card.contactId)
                 if (existing != null && !existing.publicKey.contentEquals(card.publicKey)) {
+                    metrics.noteFailure(PeerTransport.BLUETOOTH)
                     return@runCatching "!"
                 }
                 val offeredSigningKey = card.signingKey
@@ -1578,19 +1667,20 @@ class ConnectionManager(
                 if (existingSigningKey != null && offeredSigningKey != null &&
                     !existingSigningKey.contentEquals(offeredSigningKey)
                 ) {
+                    metrics.noteFailure(PeerTransport.BLUETOOTH)
                     return@runCatching "!"
                 }
                 channel.setReadTimeout(0)
-                channel.output.write(2)
-                channel.output.write(Base32.decode(identity.contactId))
-                channel.output.flush()
+                output.write(2)
+                output.write(Base32.decode(identity.contactId))
+                output.flush()
                 val result = Noise.initiate(
                     local = identity,
                     remotePublicKey = card.publicKey,
                     initiatorContactId = identity.contactId,
                     responderContactId = card.contactId,
-                    input = channel.input,
-                    output = channel.output,
+                    input = input,
+                    output = output,
                     payload = announceOwnIdentity(),
                 )
                 val response = IdentityHandshake.decode(result.remotePayload)
@@ -1599,6 +1689,7 @@ class ConnectionManager(
                     !existingSigningKey.contentEquals(signingKey)
                 ) {
                     runCatching { channel.close() }
+                    metrics.noteFailure(PeerTransport.BLUETOOTH)
                     return@runCatching "!"
                 }
                 val session = PeerConnection(
@@ -1608,6 +1699,8 @@ class ConnectionManager(
                     transport = PeerTransport.BLUETOOTH,
                     remotePublicKey = result.remoteStatic,
                     channel = channel,
+                    input = input,
+                    output = output,
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
                     host = this@ConnectionManager,
@@ -1634,12 +1727,14 @@ class ConnectionManager(
                     }
                 }
                 adopt(session)
+                metrics.noteSuccess(PeerTransport.BLUETOOTH)
                 card.contactId
             } catch (error: Exception) {
                 runCatching { channel.close() }
                 throw error
             }
         }.getOrElse { error ->
+            metrics.noteFailure(PeerTransport.BLUETOOTH)
             host.onLog("bluetooth: ${peer.name} failed: ${error.message}")
             return@withContext "" to (error.message ?: "Could not reach ${peer.name}")
         }
@@ -1651,67 +1746,73 @@ class ConnectionManager(
 
     private suspend fun dialBluetooth(contact: Contact, endpoint: Endpoint): PeerConnection =
         withContext(Dispatchers.IO) {
-            val peer = ble.freshest(BleTransport.tagFor(contact.publicKey))
-                ?: throw IOException("${contact.displayName} is not reachable over Bluetooth")
-            val channel = ble.dial(peer.mac, peer.psm)
-            channel.setReadTimeout(5_000)
-            try {
-                // The card is advisory; Noise pins the contact key we stored.
-                // A restored peer may advertise its fresh key in the card and
-                // still authenticate the old key pair we know.
-                exchangeCards(channel)
-                val localIdentity = localIdentityFor(contact)
-                val initiatorId = localIdentity.contactId
-                channel.setReadTimeout(0)
-                channel.output.write(2)
-                channel.output.write(Base32.decode(initiatorId))
-                channel.output.flush()
-                val result = Noise.initiate(
-                    local = localIdentity,
-                    remotePublicKey = contact.publicKey,
-                    initiatorContactId = initiatorId,
-                    responderContactId = contact.contactId,
-                    input = channel.input,
-                    output = channel.output,
-                    payload = announceOwnIdentity(),
-                )
-                val response = IdentityHandshake.decode(result.remotePayload)
-                val decision = InboundIdentity.acceptKnownContact(
-                    contacts = contacts,
-                    contact = contact,
-                    initiatorId = contact.contactId,
-                    remoteKey = result.remoteStatic,
-                    handshake = response,
-                    log = host::onLog,
-                )
-                if (!decision.accepted) {
+            trackedDial(PeerTransport.BLUETOOTH) {
+                val peer = ble.freshest(BleTransport.tagFor(contact.publicKey))
+                    ?: throw IOException("${contact.displayName} is not reachable over Bluetooth")
+                val channel = ble.dial(peer.mac, peer.psm)
+                channel.setReadTimeout(5_000)
+                try {
+                    // The card is advisory; Noise pins the contact key we stored.
+                    // A restored peer may advertise its fresh key in the card and
+                    // still authenticate the old key pair we know.
+                    exchangeCards(channel)
+                    val input = countingInput(channel, PeerTransport.BLUETOOTH)
+                    val output = countingOutput(channel, PeerTransport.BLUETOOTH)
+                    val localIdentity = localIdentityFor(contact)
+                    val initiatorId = localIdentity.contactId
+                    channel.setReadTimeout(0)
+                    output.write(2)
+                    output.write(Base32.decode(initiatorId))
+                    output.flush()
+                    val result = Noise.initiate(
+                        local = localIdentity,
+                        remotePublicKey = contact.publicKey,
+                        initiatorContactId = initiatorId,
+                        responderContactId = contact.contactId,
+                        input = input,
+                        output = output,
+                        payload = announceOwnIdentity(),
+                    )
+                    val response = IdentityHandshake.decode(result.remotePayload)
+                    val decision = InboundIdentity.acceptKnownContact(
+                        contacts = contacts,
+                        contact = contact,
+                        initiatorId = contact.contactId,
+                        remoteKey = result.remoteStatic,
+                        handshake = response,
+                        log = host::onLog,
+                    )
+                    if (!decision.accepted) {
+                        runCatching { channel.close() }
+                        throw IOException("Bluetooth peer identity could not be verified")
+                    }
+                    val sessionContactId = decision.contactId
+                    val remoteSigningKey = decision.signingKey
+                    if (contacts.get(sessionContactId)?.awaitingMyRotation == true) {
+                        contacts.markMyRotationDelivered(sessionContactId, identity.contactId)
+                    }
+                    contacts.updateEndpoint(sessionContactId, Endpoint(peer.mac, peer.psm))
+                    if (peer.kind != DeviceKind.UNKNOWN) {
+                        contacts.setDeviceKind(sessionContactId, peer.kind.id)
+                    }
+                    PeerConnection(
+                        contactId = sessionContactId,
+                        initiatedLocally = true,
+                        endpoint = Endpoint(peer.mac, peer.psm),
+                        transport = PeerTransport.BLUETOOTH,
+                        remotePublicKey = result.remoteStatic,
+                        channel = channel,
+                        input = input,
+                        output = output,
+                        codec = EncryptedFrameCodec(result.channel),
+                        handshakeHash = result.handshakeHash,
+                        host = this@ConnectionManager,
+                        remoteSigningKey = remoteSigningKey,
+                    ).let { adopt(it) }
+                } catch (error: Exception) {
                     runCatching { channel.close() }
-                    throw IOException("Bluetooth peer identity could not be verified")
+                    throw error
                 }
-                val sessionContactId = decision.contactId
-                val remoteSigningKey = decision.signingKey
-                if (contacts.get(sessionContactId)?.awaitingMyRotation == true) {
-                    contacts.markMyRotationDelivered(sessionContactId, identity.contactId)
-                }
-                contacts.updateEndpoint(sessionContactId, Endpoint(peer.mac, peer.psm))
-                if (peer.kind != DeviceKind.UNKNOWN) {
-                    contacts.setDeviceKind(sessionContactId, peer.kind.id)
-                }
-                PeerConnection(
-                    contactId = sessionContactId,
-                    initiatedLocally = true,
-                    endpoint = Endpoint(peer.mac, peer.psm),
-                    transport = PeerTransport.BLUETOOTH,
-                    remotePublicKey = result.remoteStatic,
-                    channel = channel,
-                    codec = EncryptedFrameCodec(result.channel),
-                    handshakeHash = result.handshakeHash,
-                    host = this@ConnectionManager,
-                    remoteSigningKey = remoteSigningKey,
-                ).let { adopt(it) }
-            } catch (error: Exception) {
-                runCatching { channel.close() }
-                throw error
             }
         }
 
@@ -1731,12 +1832,14 @@ class ConnectionManager(
                 if (!completed) runCatching { channel.close() }
             }
             try {
+                val input = countingInput(channel, PeerTransport.BLUETOOTH)
+                val output = countingOutput(channel, PeerTransport.BLUETOOTH)
                 // Both sides speak first, so a stale queued connection can
                 // never desynchronise a live one.
-                writeMagic(channel)
-                writeCard(channel, localCard())
-                readMagic(channel)
-                val type = channel.input.read()
+                writeMagic(output)
+                writeCard(output, localCard())
+                readMagic(input)
+                val type = input.read()
                 require(type == 1 || type == 3) { "not a Mithaq initiator ($type)" }
                 val dropOffer = type == 3
                 if (dropOffer && !dropEnabled()) {
@@ -1744,32 +1847,32 @@ class ConnectionManager(
                     channel.close()
                     return@launch
                 }
-                val card = readCard(channel)
-                val handshakeType = channel.input.read()
+                val card = readCard(input)
+                val handshakeType = input.read()
                 if (handshakeType != 2) {
                     host.onLog("bluetooth: unexpected handshake byte $handshakeType")
                     channel.close()
                     return@launch
                 }
-                val initiatorId = Base32.encode(readFully(channel.input, ContactId.BYTE_LENGTH))
+                val initiatorId = Base32.encode(readFully(input, ContactId.BYTE_LENGTH))
                 val contact = contacts.resolve(initiatorId)
                     ?: contacts.findRetiredContactId(initiatorId)
                     ?: contacts.resolve(card.contactId)
                 if (contact?.unpaired == true) {
                     host.onLog("bluetooth: unpaired backup contact $initiatorId")
-                    rejectInbound(channel, HandshakeRejection.NOT_A_CONTACT)
+                    rejectInbound(input, output, channel::setReadTimeout, HandshakeRejection.NOT_A_CONTACT)
                     channel.close()
                     return@launch
                 }
                 if (contact?.keyMismatch == true) {
                     host.onLog("bluetooth: rejected key-mismatched contact $initiatorId")
-                    rejectInbound(channel, HandshakeRejection.NOT_A_CONTACT)
+                    rejectInbound(input, output, channel::setReadTimeout, HandshakeRejection.NOT_A_CONTACT)
                     channel.close()
                     return@launch
                 }
                 if (contact?.blocked == true && !contact.pendingIncoming) {
                     host.onLog("bluetooth: blocked initiator $initiatorId")
-                    rejectInbound(channel, HandshakeRejection.BLOCKED)
+                    rejectInbound(input, output, channel::setReadTimeout, HandshakeRejection.BLOCKED)
                     channel.close()
                     return@launch
                 }
@@ -1779,8 +1882,8 @@ class ConnectionManager(
                     local = identity,
                     initiatorContactId = initiatorId,
                     responderContactId = identity.contactId,
-                    input = channel.input,
-                    output = channel.output,
+                    input = input,
+                    output = output,
                     alternativeLocals = responderAlternatives(contact),
                     acceptRemote = { remoteKey, payload ->
                         val handshake = IdentityHandshake.decode(payload)
@@ -1844,6 +1947,8 @@ class ConnectionManager(
                     transport = PeerTransport.BLUETOOTH,
                     remotePublicKey = result.remoteStatic,
                     channel = channel,
+                    input = input,
+                    output = output,
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
                     host = this@ConnectionManager,
@@ -1873,25 +1978,32 @@ class ConnectionManager(
         }
     }
 
-    private fun exchangeCards(channel: DuplexChannel, type: Int = 1): InviteCode.Parsed {
-        writeMagic(channel)
-        channel.output.write(type)
-        writeCard(channel, localCard())
-        readMagic(channel)
-        return readCard(channel)
+    private fun exchangeCards(channel: DuplexChannel, type: Int = 1): InviteCode.Parsed =
+        exchangeCards(channel.input, channel.output, type)
+
+    private fun exchangeCards(
+        input: InputStream,
+        output: OutputStream,
+        type: Int = 1,
+    ): InviteCode.Parsed {
+        writeMagic(output)
+        output.write(type)
+        writeCard(output, localCard())
+        readMagic(input)
+        return readCard(input)
     }
 
-    private fun writeMagic(channel: DuplexChannel) {
-        channel.output.write(BT_MAGIC)
-        channel.output.flush()
+    private fun writeMagic(output: OutputStream) {
+        output.write(BT_MAGIC)
+        output.flush()
     }
 
-    private fun readMagic(channel: DuplexChannel) {
-        val magic = readFully(channel.input, BT_MAGIC.size)
+    private fun readMagic(input: InputStream) {
+        val magic = readFully(input, BT_MAGIC.size)
         require(magic.contentEquals(BT_MAGIC)) { "not a Mithaq Bluetooth peer" }
     }
 
-    private fun writeCard(channel: DuplexChannel, code: String) {
+    private fun writeCard(output: OutputStream, code: String) {
         val bytes = code.toByteArray(Charsets.UTF_8)
         val header = byteArrayOf(
             (bytes.size ushr 24).toByte(),
@@ -1899,20 +2011,20 @@ class ConnectionManager(
             (bytes.size ushr 8).toByte(),
             bytes.size.toByte(),
         )
-        channel.output.write(header)
-        channel.output.write(bytes)
-        channel.output.flush()
+        output.write(header)
+        output.write(bytes)
+        output.flush()
     }
 
-    private fun readCard(channel: DuplexChannel): InviteCode.Parsed {
-        val header = readFully(channel.input, 4)
+    private fun readCard(input: InputStream): InviteCode.Parsed {
+        val header = readFully(input, 4)
         val length = ((header[0].toInt() and 0xff) shl 24) or
             ((header[1].toInt() and 0xff) shl 16) or
             ((header[2].toInt() and 0xff) shl 8) or
             (header[3].toInt() and 0xff)
         require(length in 1..8_192) { "invalid identity card" }
         val parsed = InviteCode.parse(
-            readFully(channel.input, length).toString(Charsets.UTF_8),
+            readFully(input, length).toString(Charsets.UTF_8),
         )
         require(ContactId.fromPublicKey(parsed.publicKey) == parsed.contactId) {
             "identity card key does not match id"
@@ -1996,11 +2108,20 @@ class ConnectionManager(
      * connection before the dialer can read the reason frame.
      */
     private fun rejectInbound(channel: DuplexChannel, rejection: HandshakeRejection) {
+        rejectInbound(channel.input, channel.output, channel::setReadTimeout, rejection)
+    }
+
+    private fun rejectInbound(
+        input: InputStream,
+        output: OutputStream,
+        setReadTimeout: (Int) -> Unit,
+        rejection: HandshakeRejection,
+    ) {
         runCatching {
-            channel.setReadTimeout(1_500)
-            Noise.drainFirstMessage(channel.input)
+            setReadTimeout(1_500)
+            Noise.drainFirstMessage(input)
         }
-        runCatching { Noise.writeRejection(channel.output, rejection) }
+        runCatching { Noise.writeRejection(output, rejection) }
         host.onLog("inbound: rejected handshake (${rejection.label})")
     }
 
@@ -2066,33 +2187,42 @@ class ConnectionManager(
         }
         scope.launch(Dispatchers.IO) {
             try {
+                val transportKind = when {
+                    channel is IrohChannel ->
+                        if (channel.relayed) PeerTransport.RELAY else PeerTransport.IROH
+                    WifiP2pTransport.isP2pRemote(remoteHost) -> PeerTransport.WIFI_DIRECT
+                    isPublicHost(remoteHost) -> PeerTransport.TCP
+                    else -> PeerTransport.WI_FI
+                }
+                val input = countingInput(channel, transportKind)
+                val output = countingOutput(channel, transportKind)
                 channel.setReadTimeout(10_000)
-                val initiatorBytes = readFully(channel.input, ContactId.BYTE_LENGTH)
+                val initiatorBytes = readFully(input, ContactId.BYTE_LENGTH)
                 val initiatorId = Base32.encode(initiatorBytes)
                 val contact = contacts.resolve(initiatorId)
                     ?: contacts.findRetiredContactId(initiatorId)
                 if (contact?.unpaired == true) {
                     host.onLog("inbound: unpaired backup contact $initiatorId")
-                    rejectInbound(channel, HandshakeRejection.NOT_A_CONTACT)
+                    rejectInbound(input, output, channel::setReadTimeout, HandshakeRejection.NOT_A_CONTACT)
                     channel.close()
                     return@launch
                 }
                 if (contact?.keyMismatch == true) {
                     host.onLog("inbound: rejected key-mismatched contact $initiatorId")
-                    rejectInbound(channel, HandshakeRejection.NOT_A_CONTACT)
+                    rejectInbound(input, output, channel::setReadTimeout, HandshakeRejection.NOT_A_CONTACT)
                     channel.close()
                     return@launch
                 }
                 if (contact?.blocked == true && !contact.pendingIncoming) {
                     host.onLog("inbound: blocked initiator $initiatorId")
-                    rejectInbound(channel, HandshakeRejection.BLOCKED)
+                    rejectInbound(input, output, channel::setReadTimeout, HandshakeRejection.BLOCKED)
                     channel.close()
                     return@launch
                 }
                 when (replayGuard.admit(initiatorId)) {
                     ReplayGuard.Decision.RATE_LIMITED -> {
                         host.onLog("inbound: rate limited $initiatorId")
-                        rejectInbound(channel, HandshakeRejection.RATE_LIMITED)
+                        rejectInbound(input, output, channel::setReadTimeout, HandshakeRejection.RATE_LIMITED)
                         channel.close()
                         return@launch
                     }
@@ -2104,8 +2234,8 @@ class ConnectionManager(
                     local = identity,
                     initiatorContactId = initiatorId,
                     responderContactId = identity.contactId,
-                    input = channel.input,
-                    output = channel.output,
+                    input = input,
+                    output = output,
                     alternativeLocals = responderAlternatives(contact),
                     acceptRemote = { remoteKey, payload ->
                         val handshake = IdentityHandshake.decode(payload)
@@ -2165,15 +2295,11 @@ class ConnectionManager(
                     contactId = resolvedContactId,
                     initiatedLocally = false,
                     endpoint = channel.remoteEndpoint,
-                    transport = when {
-                        channel is IrohChannel ->
-                            if (channel.relayed) PeerTransport.RELAY else PeerTransport.IROH
-                        WifiP2pTransport.isP2pRemote(remoteHost) -> PeerTransport.WIFI_DIRECT
-                        isPublicHost(remoteHost) -> PeerTransport.TCP
-                        else -> PeerTransport.WI_FI
-                    },
+                    transport = transportKind,
                     remotePublicKey = result.remoteStatic,
                     channel = channel,
+                    input = input,
+                    output = output,
                     codec = EncryptedFrameCodec(result.channel),
                     handshakeHash = result.handshakeHash,
                     host = this@ConnectionManager,
@@ -2282,6 +2408,11 @@ class ConnectionManager(
             )
         }
         if (becameActive && chosen === session) {
+            replaced?.let { previous ->
+                if (previous.transport != session.transport) {
+                    metrics.notePathChange(session.contactId, previous.transport, session.transport)
+                }
+            }
             val contact = contacts.get(session.contactId)
             val approved = contact?.approved == true && !contact.blocked
             if (approved) contacts.markConnected(session.contactId)
@@ -2591,6 +2722,7 @@ class ConnectionManager(
         }
         val from = previous ?: return
         val to = promoted ?: return
+        metrics.notePathChange(contactId, from.transport, to.transport)
         host.onLog(
             "session: $contactId moved to ${to.transport.label} for active streams",
         )
@@ -3337,6 +3469,11 @@ class ConnectionManager(
         if (wasActive) {
             val replacement = promoted
             if (replacement != null) {
+                metrics.noteFailover(
+                    connection.contactId,
+                    connection.transport,
+                    replacement.transport,
+                )
                 host.onLog(
                     "session: ${connection.contactId} failed over to " +
                         replacement.transport.label,
