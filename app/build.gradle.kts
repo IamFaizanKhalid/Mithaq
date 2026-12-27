@@ -1,9 +1,33 @@
+import java.io.File
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
+}
+
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+val hasReleaseKeystore = keystorePropertiesFile.isFile
+val normalizedKeystoreProperties = Properties().apply {
+    if (hasReleaseKeystore) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+    }
+}.entries.associate { (key, value) ->
+    key.toString().lowercase().replace(Regex("[^a-z0-9]"), "") to value.toString().trim()
+}
+
+fun keystoreProperty(vararg names: String): String? =
+    names.firstNotNullOfOrNull { name -> normalizedKeystoreProperties[name]?.takeIf { it.isNotBlank() } }
+
+fun resolveKeystorePath(raw: String): File {
+    val direct = File(raw)
+    if (direct.isAbsolute) return direct
+    val fromRoot = File(rootProject.projectDir, raw)
+    if (fromRoot.exists()) return fromRoot
+    val fromModule = File(project.projectDir, raw)
+    if (fromModule.exists()) return fromModule
+    return fromRoot
 }
 
 android {
@@ -15,12 +39,58 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = 1
-        versionName = "0.17.4"
+        versionName = "0.17.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                val storeFileValue = keystoreProperty(
+                    "storefile",
+                    "keystorefile",
+                    "keystore",
+                    "store",
+                )
+                val storePasswordValue = keystoreProperty(
+                    "storepassword",
+                    "keystorepassword",
+                )
+                val keyAliasValue = keystoreProperty("keyalias", "alias")
+                val keyPasswordValue = keystoreProperty(
+                    "keypassword",
+                    "keyaliaspassword",
+                    "aliaspassword",
+                    "keypass",
+                    "password",
+                ) ?: storePasswordValue
+                require(!storeFileValue.isNullOrBlank()) {
+                    "keystore.properties: storeFile is missing"
+                }
+                require(!storePasswordValue.isNullOrBlank()) {
+                    "keystore.properties: storePassword is missing"
+                }
+                require(!keyAliasValue.isNullOrBlank()) {
+                    "keystore.properties: keyAlias is missing"
+                }
+                require(!keyPasswordValue.isNullOrBlank()) {
+                    "keystore.properties: keyPassword is missing"
+                }
+                storeFile = resolveKeystorePath(storeFileValue)
+                storePassword = storePasswordValue
+                keyAlias = keyAliasValue
+                keyPassword = keyPasswordValue
+            }
+        }
     }
 
     buildTypes {
         release {
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
