@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -28,6 +29,11 @@ import java.util.concurrent.ConcurrentHashMap
  * Mithaq, its AIDL calls return empty data and cannot open or use streams.
  */
 class MithaqService : Service() {
+
+    private companion object {
+        // Matches MithaqEngine's closed-stream drain window.
+        const val STREAM_DRAIN_RETENTION_MS = 60_000L
+    }
 
     private val engine: MithaqEngine by lazy { MithaqEngine.get(this) }
     private val applications = ConcurrentHashMap<String, BoundApplication>()
@@ -131,7 +137,19 @@ class MithaqService : Service() {
                     }
 
                     override fun onStreamClosed(streamId: Int, reason: String?) {
-                        streamOwners.remove(streamId)
+                        val owner = streamOwners[streamId]
+                        if (reason == null && owner != null) {
+                            // The engine keeps a peer-closed stream readable
+                            // briefly so the app can drain an ACK that arrived
+                            // just before CLOSE. Keep ownership for that window
+                            // so those reads pass the access gate.
+                            requestScope.launch {
+                                delay(STREAM_DRAIN_RETENTION_MS)
+                                streamOwners.remove(streamId, owner)
+                            }
+                        } else {
+                            streamOwners.remove(streamId)
+                        }
                         deliver(appId, callback) { it.onStreamClosed(streamId, reason) }
                     }
 

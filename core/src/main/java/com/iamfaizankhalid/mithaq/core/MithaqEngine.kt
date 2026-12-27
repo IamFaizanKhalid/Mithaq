@@ -41,6 +41,7 @@ import com.iamfaizankhalid.mithaq.core.net.NatTraversal
 import com.iamfaizankhalid.mithaq.core.net.StunServer
 import com.iamfaizankhalid.mithaq.core.net.StunStore
 import com.iamfaizankhalid.mithaq.core.net.TcpFallback
+import com.iamfaizankhalid.mithaq.core.session.ClosedStreamRetention
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
 import com.iamfaizankhalid.mithaq.core.session.PeerConnection
 import com.iamfaizankhalid.mithaq.core.session.PeerConnectionHost
@@ -316,6 +317,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         )
     private val streams = ConcurrentHashMap<Int, StreamHandle>()
     private val streamsByRemote = ConcurrentHashMap<RemoteStreamKey, StreamHandle>()
+    // Peer-closed streams stay readable briefly so an ACK that arrived just
+    // before CLOSE is still handed to the app.
+    private val drainingStreams = ClosedStreamRetention<StreamHandle>(STREAM_DRAIN_RETENTION_MS)
     private val reconnectJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val inboundExpiryJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val streamResumeLock = Any()
@@ -612,6 +616,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private fun closeAllStreamHandles(reason: String) {
         streams.values.toList().forEach { closeStreamHandle(it, reason) }
+        drainingStreams.clear()
         streamsByRemote.clear()
     }
 
@@ -1726,6 +1731,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (selection.contacts) {
                 connections.disconnectAll("restored from backup")
                 streams.values.toList().forEach { closeStreamHandle(it, "restored from backup") }
+                drainingStreams.clear()
                 remoteApps.clear()
                 appLinkContacts.clear()
                 appConnectionTypes.clear()
@@ -3916,6 +3922,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             handle.buffer.close(reason)
             callbacks[handle.appId]?.callback?.onStreamClosed(handle.globalId, reason)
         }
+        drainingStreams.removeWhere { it.appId == appId }
     }
 
     private fun appViews(): List<AppView> {
@@ -4110,7 +4117,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     fun readStream(streamId: Int, maxBytes: Int, timeoutMs: Long): ByteArray? {
-        val handle = streams[streamId] ?: return null
+        val handle = streams[streamId] ?: drainingStreams.get(streamId) ?: return null
         val clamped = maxBytes.coerceIn(1, MAX_CHUNK)
         return handle.buffer.read(clamped, timeoutMs).also {
             if (it != null) touchApp(handle.appId)
@@ -4118,7 +4125,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     fun closeStream(streamId: Int) {
-        val handle = streams.remove(streamId) ?: return
+        val handle = streams.remove(streamId)
+        if (handle == null) {
+            // A peer-closed stream is kept drainable for a short window; the
+            // app closing it just ends that window. Its close callback was
+            // already delivered when the peer closed.
+            drainingStreams.remove(streamId)
+            return
+        }
         handle.connection?.let { connection ->
             streamsByRemote.remove(RemoteStreamKey(connection, handle.remoteStreamId))
             connection.closeRemoteStream(handle.remoteStreamId)
@@ -4338,10 +4352,21 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (handle.connection !== connection || handle.remoteStreamId != remoteStreamId) {
             return
         }
-        streams.remove(handle.globalId)
+        streams.remove(handle.globalId, handle)
+        handle.connection = null
+        handle.remoteStreamId = -1
         handle.buffer.close(reason ?: "peer closed the stream")
+        handle.clearWrites()
+        // The CLOSE frame can be read right behind a final DATA frame. Keep
+        // the handle addressable so the app can drain bytes that were already
+        // buffered before it gets the close callback.
+        drainingStreams.retain(handle.globalId, handle)
         callbacks[handle.appId]?.callback?.onStreamClosed(handle.globalId, reason)
         log("stream: #${handle.globalId} closed (${reason ?: "peer"})")
+        scope.launch {
+            delay(STREAM_DRAIN_RETENTION_MS)
+            drainingStreams.remove(handle.globalId, handle)
+        }
         refresh()
         notifyAppConnectionType(handle.contactId)
     }
@@ -4978,6 +5003,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val MAX_STREAMS_PER_CONTACT = 64
         private const val MAX_REPLAY_BYTES = 2 * 1024 * 1024
         private const val ACK_INTERVAL_BYTES = 8 * 1024L
+        private const val STREAM_DRAIN_RETENTION_MS = 60_000L
         private const val REBIND_TIMEOUT_MS = 26_000L
         private const val REALTIME_STREAM_MS = 1_500L
         private const val NEARBY_TTL_MS = 20_000L
