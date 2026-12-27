@@ -31,6 +31,19 @@ The SDK is published as:
 io.github.iamfaizankhalid.mithaq:sdk:1.0.0
 ```
 
+SDK releases are published to Maven Central from GitHub Actions
+(`.github/workflows/publish-sdk.yml`) on `sdk-v*` tags or manual dispatch. The
+workflow needs these repository secrets:
+
+- `MAVEN_CENTRAL_USERNAME` and `MAVEN_CENTRAL_PASSWORD`: a Central Portal user
+  token for the verified `io.github.iamfaizankhalid` namespace.
+- `MAVEN_SIGNING_KEY` and `MAVEN_SIGNING_PASSWORD`: an ASCII-armored GPG
+  private key and its passphrase for signing the SDK artifacts.
+
+```sh
+./gradlew :core:testDebugUnitTest :sdk:assembleRelease publishAggregationToCentralPortal
+```
+
 v1 scope, the frozen API contract, and the remaining release gates are in
 [`docs/V1.md`](docs/V1.md).
 

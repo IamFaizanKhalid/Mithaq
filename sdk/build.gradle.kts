@@ -3,7 +3,9 @@ import org.gradle.api.publish.maven.MavenPublication
 
 plugins {
     alias(libs.plugins.android.library)
+    id("com.gradleup.nmcp")
     `maven-publish`
+    signing
 }
 
 android {
@@ -31,6 +33,12 @@ android {
     }
 }
 
+val javadocJar by tasks.registering(Jar::class) {
+    archiveBaseName.set("sdk")
+    archiveVersion.set("1.0.0")
+    archiveClassifier.set("javadoc")
+}
+
 kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
@@ -45,6 +53,7 @@ afterEvaluate {
                 groupId = "io.github.iamfaizankhalid.mithaq"
                 artifactId = "sdk"
                 version = "1.0.0"
+                artifact(javadocJar)
                 pom {
                     name.set("Mithaq SDK")
                     description.set("Application-facing IPC contract for the Mithaq connectivity platform.")
@@ -55,8 +64,28 @@ afterEvaluate {
                             url.set("https://www.apache.org/licenses/LICENSE-2.0")
                         }
                     }
+                    developers {
+                        developer {
+                            id.set("iamfaizankhalid")
+                            name.set("Faizan Khalid")
+                            url.set("https://github.com/iamfaizankhalid")
+                        }
+                    }
+                    scm {
+                        connection.set("scm:git:https://github.com/iamfaizankhalid/Mithaq.git")
+                        developerConnection.set("scm:git:ssh://git@github.com/iamfaizankhalid/Mithaq.git")
+                        url.set("https://github.com/iamfaizankhalid/Mithaq")
+                    }
                 }
             }
+        }
+    }
+    val signingKey = providers.environmentVariable("MAVEN_SIGNING_KEY").orNull
+    val signingPassword = providers.environmentVariable("MAVEN_SIGNING_PASSWORD").orNull
+    if (!signingKey.isNullOrBlank() && !signingPassword.isNullOrBlank()) {
+        signing {
+            useInMemoryPgpKeys(signingKey, signingPassword)
+            sign(publishing.publications["release"])
         }
     }
 }
