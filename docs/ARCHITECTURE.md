@@ -15,7 +15,7 @@ virtual streams. It never interprets, stores, or acknowledges application data.
 
 Applications depend only on `:sdk`. `:sdk` has no dependency on `:core`, and no
 copyleft dependency. The SDK is published as
-`com.iamfaizankhalid.mithaq:sdk:1.0.0`.
+`io.github.iamfaizankhalid.mithaq:sdk:1.0.0`.
 
 ## Implemented stack (v1)
 

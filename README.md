@@ -13,7 +13,7 @@ parse, store, or acknowledge application data.
 | `:core` | no | Identity, contacts, discovery, transports, sessions, routing |
 | `:app` | no | Compose UI and the exported bound service |
 
-Applications depend only on `com.iamfaizankhalid.mithaq:sdk`. They never link
+Applications depend only on `io.github.iamfaizankhalid.mithaq:sdk`. They never link
 `:core`.
 
 ## Build
@@ -28,7 +28,7 @@ Requires JDK 21 and Android SDK platform 36.
 The SDK is published as:
 
 ```text
-com.iamfaizankhalid.mithaq:sdk:1.0.0
+io.github.iamfaizankhalid.mithaq:sdk:1.0.0
 ```
 
 v1 scope, the frozen API contract, and the remaining release gates are in

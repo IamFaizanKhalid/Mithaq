@@ -42,7 +42,7 @@ afterEvaluate {
         publications {
             create<MavenPublication>("release") {
                 from(components["release"])
-                groupId = "com.iamfaizankhalid.mithaq"
+                groupId = "io.github.iamfaizankhalid.mithaq"
                 artifactId = "sdk"
                 version = "1.0.0"
                 pom {
