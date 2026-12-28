@@ -31,7 +31,6 @@ import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
 import com.iamfaizankhalid.mithaq.core.session.PeerConnection
 import com.iamfaizankhalid.mithaq.core.session.PeerConnectionHost
 import com.iamfaizankhalid.mithaq.core.session.Reachability
-import com.iamfaizankhalid.mithaq.core.session.StreamBuffer
 import com.iamfaizankhalid.mithaq.core.rendezvous.PairingTicket
 import com.iamfaizankhalid.mithaq.core.rendezvous.RendezvousClient
 import com.iamfaizankhalid.mithaq.core.rendezvous.RelayStore
@@ -76,13 +75,35 @@ object AppConnectionType {
 /** Application-facing events from the Mithaq engine. */
 interface MithaqAppCallback {
     fun onServiceState(state: Int)
-    fun onIncomingStream(streamId: Int, appId: String, contactId: String, streamName: String)
-    fun onStreamClosed(streamId: Int, reason: String?)
+
+    /** A new incoming connection was accepted for a listening application. */
+    fun onIncomingConnection(handleId: Int, deviceId: String)
+
+    /** A connection ended because of a reset; buffered bytes are gone. */
+    fun onConnectionReset(handleId: Int)
+
     fun onContactChanged(contactId: String, reachability: Int)
 
-    /** Fires when a live contact switches between direct and relayed. */
+    /** Internal path change notice; the public SDK does not expose transport type. */
     fun onConnectionTypeChanged(contactId: String, type: Int)
 }
+
+/** Connection errors that the service maps onto standard Java socket errors. */
+object MithaqConnectError {
+    const val UNKNOWN_HOST = 1
+    const val REFUSED = 2
+    const val NO_ROUTE = 3
+    const val TIMEOUT = 4
+    const val SECURITY = 5
+}
+
+class MithaqConnectException(
+    val code: Int,
+    message: String? = null,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
+data class MithaqReadResult(val status: Int, val data: ByteArray? = null)
 
 data class ContactView(
     val contactId: String,

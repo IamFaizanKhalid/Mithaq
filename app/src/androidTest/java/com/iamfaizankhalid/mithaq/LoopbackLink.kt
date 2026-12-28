@@ -209,7 +209,6 @@ internal class RemotePeerHost(private val label: String) : PeerConnectionHost {
     data class Incoming(
         val streamId: Int,
         val appId: String,
-        val streamName: String,
         val token: Long,
     )
 
@@ -218,6 +217,8 @@ internal class RemotePeerHost(private val label: String) : PeerConnectionHost {
     private val incoming = mutableListOf<Incoming>()
     private val received = mutableMapOf<Int, ByteArrayOutputStream>()
     private val closed = mutableListOf<Pair<Int, String?>>()
+    private val fins = mutableSetOf<Int>()
+    private val resets = mutableListOf<Int>()
     private val gaps = mutableListOf<String>()
     private val availableApps = mutableListOf<List<String>>()
 
@@ -227,6 +228,10 @@ internal class RemotePeerHost(private val label: String) : PeerConnectionHost {
     @Volatile
     var acceptStreams: Boolean = true
 
+    /** When false a test must call [acknowledge] to release the engine's send window. */
+    @Volatile
+    var autoAck: Boolean = true
+
     /** Optional gate used by failover tests to hold an incoming open. */
     @Volatile
     var incomingGate: java.util.concurrent.CountDownLatch? = null
@@ -235,13 +240,12 @@ internal class RemotePeerHost(private val label: String) : PeerConnectionHost {
         connection: PeerConnection,
         remoteStreamId: Int,
         appId: String,
-        streamName: String,
         token: Long,
     ): Boolean {
         incomingGate?.await(5, java.util.concurrent.TimeUnit.SECONDS)
         synchronized(lock) {
             if (acceptStreams) {
-                incoming += Incoming(remoteStreamId, appId, streamName, token)
+                incoming += Incoming(remoteStreamId, appId, token)
             }
             lock.notifyAll()
             return acceptStreams
@@ -254,6 +258,7 @@ internal class RemotePeerHost(private val label: String) : PeerConnectionHost {
         offset: Long,
         data: ByteArray,
     ) {
+        val ackOffset: Long
         synchronized(lock) {
             val out = received.getOrPut(remoteStreamId) { ByteArrayOutputStream() }
             val current = out.size().toLong()
@@ -264,17 +269,22 @@ internal class RemotePeerHost(private val label: String) : PeerConnectionHost {
                 offset + data.size <= current -> Unit
                 else -> out.write(data, (current - offset).toInt(), (offset + data.size - current).toInt())
             }
+            ackOffset = out.size().toLong()
+            lock.notifyAll()
+        }
+        if (autoAck) connection.sendAck(remoteStreamId, ackOffset)
+    }
+
+    override fun onStreamFin(connection: PeerConnection, remoteStreamId: Int) {
+        synchronized(lock) {
+            if (fins.add(remoteStreamId)) closed += remoteStreamId to null
             lock.notifyAll()
         }
     }
 
-    override fun onStreamClosed(
-        connection: PeerConnection,
-        remoteStreamId: Int,
-        reason: String?,
-    ) {
+    override fun onStreamReset(connection: PeerConnection, remoteStreamId: Int, reason: String?) {
         synchronized(lock) {
-            closed += remoteStreamId to reason
+            resets += remoteStreamId
             lock.notifyAll()
         }
     }
@@ -292,15 +302,52 @@ internal class RemotePeerHost(private val label: String) : PeerConnectionHost {
 
     override fun onLog(message: String) = Unit
 
-    fun awaitIncoming(streamName: String, timeoutMs: Long = 5_000): Incoming =
-        await("incoming stream '$streamName'", timeoutMs) {
-            incoming.firstOrNull { it.streamName == streamName }
+    fun awaitIncoming(appId: String = "", timeoutMs: Long = 5_000): Incoming =
+        await("incoming stream for '$appId'", timeoutMs) {
+            incoming.firstOrNull { appId.isEmpty() || it.appId == appId }
         }
 
+    fun incomingCount(): Int = synchronized(lock) { incoming.size }
+
+    fun awaitIncomingAt(index: Int, timeoutMs: Long = 5_000): Incoming =
+        await("incoming stream #$index", timeoutMs) {
+            incoming.getOrNull(index)
+        }
+
+    fun acknowledge(streamId: Int, offset: Long) {
+        connection?.sendAck(streamId, offset)
+    }
+
+    fun receivedBytes(streamId: Int): ByteArray = synchronized(lock) {
+        received[streamId]?.toByteArray() ?: ByteArray(0)
+    }
+
+    fun awaitReceivedSize(streamId: Int, expected: Int, timeoutMs: Long = 5_000) {
+        await("stream #$streamId to contain $expected bytes", timeoutMs) {
+            val size = synchronized(lock) { received[streamId]?.size() ?: 0 }
+            if (size >= expected) Unit else null
+        }
+    }
+
+    fun awaitReset(streamId: Int, timeoutMs: Long = 5_000) {
+        await("reset for #$streamId", timeoutMs) {
+            if (streamId in resets) Unit else null
+        }
+    }
+
+    fun resetCount(): Int = synchronized(lock) { resets.size }
+
     fun awaitText(streamId: Int, expected: String, timeoutMs: Long = 5_000) {
-        await("stream #$streamId to contain '$expected'", timeoutMs) {
-            val text = receivedText(streamId)
-            if (text.contains(expected)) Unit else null
+        try {
+            await("stream #$streamId to contain '$expected'", timeoutMs) {
+                val text = receivedText(streamId)
+                if (text.contains(expected)) Unit else null
+            }
+        } catch (error: AssertionError) {
+            throw AssertionError(
+                "${error.message}; got '${receivedText(streamId)}'",
+                error,
+            )
         }
     }
 

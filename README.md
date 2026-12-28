@@ -2,14 +2,14 @@
 
 Mithaq is an application-agnostic peer-to-peer connectivity platform for
 Android. It owns identity, contacts, on-demand discovery, transport selection,
-Noise-authenticated sessions, generic virtual streams, and routing. It does not
+Noise-authenticated sessions, socket-equivalent byte-stream connections, and routing. It does not
 parse, store, or acknowledge application data.
 
 ## Modules
 
 | Module | Public | Contents |
 |---|---|---|
-| `:sdk` | yes | AIDL contract and client-facing constants |
+| `:sdk` | yes | Socket-equivalent client SDK, AIDL contract and constants |
 | `:core` | no | Identity, contacts, discovery, transports, sessions, routing |
 | `:app` | no | Compose UI and the exported bound service |
 
@@ -62,8 +62,8 @@ v1 scope, the frozen API contract, and the remaining release gates are in
 - `ACCESS_LOCAL_NETWORK` is intentionally **not** declared while targeting 36;
   it becomes mandatory at target 37.
 - Transports: LAN TCP/UDP and Wi-Fi Direct first, then Bluetooth LE L2CAP when
-  there is no shared network. All carry the same Noise-authenticated byte
-  stream. A Bluetooth session upgrades itself to the LAN when both devices
+  there is no shared network. All carry the same Noise-authenticated session.
+  A Bluetooth session upgrades itself to the LAN when both devices
   share a network; only one active path is kept. Iroh adds internet paths when
   the user turns it on.
 - Discovery uses UDP broadcast, IPv6 multicast and mDNS, so a network that
@@ -78,7 +78,7 @@ v1 scope, the frozen API contract, and the remaining release gates are in
   Per-app limits on mobile data, Wi-Fi and internet are not part of v1; see
   [`docs/V1.md`](docs/V1.md) and [`docs/FUTURE.md`](docs/FUTURE.md).
 - Adding someone sends an authenticated connection request. The new contact
-  stays blocked until the recipient taps **Allow**; no app streams,
+  stays blocked until the recipient taps **Allow**; no app connections,
   availability, or messages flow before that.
 - Unknown requesters must solve a small SHA-256 proof of work, and requests
   are rate-limited per identity, per source host, and globally. Pending

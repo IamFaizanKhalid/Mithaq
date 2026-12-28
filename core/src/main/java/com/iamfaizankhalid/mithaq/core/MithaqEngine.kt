@@ -42,13 +42,13 @@ import com.iamfaizankhalid.mithaq.core.net.NatTraversal
 import com.iamfaizankhalid.mithaq.core.net.StunServer
 import com.iamfaizankhalid.mithaq.core.net.StunStore
 import com.iamfaizankhalid.mithaq.core.net.TcpFallback
-import com.iamfaizankhalid.mithaq.core.session.ClosedStreamRetention
+import com.iamfaizankhalid.mithaq.core.session.ConnectionIo
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
+import com.iamfaizankhalid.mithaq.core.session.ConnectionState
 import com.iamfaizankhalid.mithaq.core.session.PeerConnection
 import com.iamfaizankhalid.mithaq.core.session.PeerConnectionHost
 import com.iamfaizankhalid.mithaq.core.session.PeerTransport
 import com.iamfaizankhalid.mithaq.core.session.Reachability
-import com.iamfaizankhalid.mithaq.core.session.StreamBuffer
 import com.iamfaizankhalid.mithaq.core.session.TransportMetrics
 import com.iamfaizankhalid.mithaq.core.session.TransportMetricsFormat
 import com.iamfaizankhalid.mithaq.core.rendezvous.PairingTicket
@@ -325,9 +325,21 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         )
     private val streams = ConcurrentHashMap<Int, StreamHandle>()
     private val streamsByRemote = ConcurrentHashMap<RemoteStreamKey, StreamHandle>()
-    // Peer-closed streams stay readable briefly so an ACK that arrived just
-    // before CLOSE is still handed to the app.
-    private val drainingStreams = ClosedStreamRetention<StreamHandle>(STREAM_DRAIN_RETENTION_MS)
+    // A graceful local close sends FIN and keeps a short-lived marker so late
+    // DATA from the peer is answered with RST instead of being silently lost.
+    private val closedRemoteStreams = ConcurrentHashMap<RemoteStreamKey, GracefulCloseMarker>()
+
+    /** Tracks bytes still arriving after our FIN so they are acknowledged, not reset. */
+    private class GracefulCloseMarker(startOffset: Long) {
+        private var nextOffset: Long = startOffset
+        @Synchronized
+        fun receive(offset: Long, size: Int): Long? {
+            if (offset > nextOffset) return null
+            val end = offset + size
+            if (end > nextOffset) nextOffset = end
+            return nextOffset
+        }
+    }
     private val reconnectJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val inboundExpiryJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val streamResumeLock = Any()
@@ -430,9 +442,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private data class RegisteredApp(
         val appId: String,
-        val protocolVersion: Int,
-        val discoverable: Boolean,
         val callback: MithaqAppCallback,
+        /** Registration opens the application's port; stopping closes only new arrivals. */
+        val listening: Boolean,
     )
 
     private data class RemoteStreamKey(val connection: PeerConnection, val streamId: Int)
@@ -469,58 +481,21 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val globalId: Int,
         val appId: String,
         val contactId: String,
-        val streamName: String,
         val token: Long,
         val incoming: Boolean,
     ) {
         val openedAtEpochMs: Long = System.currentTimeMillis()
-        val buffer = StreamBuffer()
+        val state = ConnectionState()
+        /** Serializes DATA/FIN/RST frames for this connection across path switches. */
+        val sendLock = Any()
+        /** Serializes calls to writeConnection so chunk offsets match call order. */
+        val writeMutex = Any()
         @Volatile var connection: PeerConnection? = null
         @Volatile var remoteStreamId: Int = -1
         @Volatile var unboundSinceEpochMs: Long = 0L
-
-        /** Bytes already delivered to the receiving app, across path changes. */
-        var receivedBytes: Long = 0L
-        var lastAckBytes: Long = 0L
-
-        class Chunk(val offset: Long, val data: ByteArray)
-
-        private val writes = ArrayDeque<Chunk>()
-        private var writeBytes = 0
-        private var writtenBytes = 0L
-
-        /** Returns the absolute stream offset at which this chunk starts. */
-        fun recordWrite(chunk: ByteArray): Long = synchronized(writes) {
-            val start = writtenBytes
-            while (writeBytes + chunk.size > MAX_REPLAY_BYTES && writes.isNotEmpty()) {
-                writeBytes -= writes.removeFirst().data.size
-            }
-            writes.addLast(Chunk(start, chunk))
-            writeBytes += chunk.size
-            writtenBytes += chunk.size
-            start
-        }
-
-        fun replayWrites(): List<Chunk> = synchronized(writes) { writes.toList() }
-
-        fun sentBytes(): Long = synchronized(writes) { writtenBytes }
-
-        /** Drops replay data the peer has confirmed it buffered. */
-        fun acknowledge(offset: Long) = synchronized(writes) {
-            while (writes.isNotEmpty() &&
-                writes.first().offset + writes.first().data.size <= offset
-            ) {
-                writeBytes -= writes.removeFirst().data.size
-            }
-        }
-
-        fun clearWrites() = synchronized(writes) {
-            writes.clear()
-            writeBytes = 0
-            writtenBytes = 0
-            receivedBytes = 0
-            lastAckBytes = 0
-        }
+        val ackedToPeer = java.util.concurrent.atomic.AtomicLong(0L)
+        val sentBytes = java.util.concurrent.atomic.AtomicLong(0L)
+        val receivedBytes = java.util.concurrent.atomic.AtomicLong(0L)
     }
 
     fun start() {
@@ -647,8 +622,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun isConnectionsSuspended(): Boolean = connectionsSuspended
 
     private fun closeAllStreamHandles(reason: String) {
-        streams.values.toList().forEach { closeStreamHandle(it, reason) }
-        drainingStreams.clear()
+        streams.values.toList().forEach { resetStreamHandle(it, reason) }
+        closedRemoteStreams.clear()
         streamsByRemote.clear()
     }
 
@@ -1762,8 +1737,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             val backupIdentity = bundle.identity
             if (selection.contacts) {
                 connections.disconnectAll("restored from backup")
-                streams.values.toList().forEach { closeStreamHandle(it, "restored from backup") }
-                drainingStreams.clear()
+                streams.values.toList().forEach { resetStreamHandle(it, "restored from backup") }
+                closedRemoteStreams.clear()
                 remoteApps.clear()
                 appLinkContacts.clear()
                 appConnectionTypes.clear()
@@ -2044,7 +2019,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         for ((appId, app) in callbacks) {
             val state = applicationState(appId)
             if (state != STATE_REGISTERED) {
-                closeStreamsFor(appId, "access restored")
+                resetStreamsForApp(appId, "access restored")
             }
             runCatching { app.callback.onServiceState(state) }
             if (state == STATE_REGISTERED) {
@@ -3663,6 +3638,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         if (blocked) {
             devicesOf(personId).forEach {
+                streams.values
+                    .filter { handle -> handle.contactId == it.contactId }
+                    .toList()
+                    .forEach { handle -> resetStreamHandle(handle, "contact blocked") }
                 connections.disconnect(it.contactId, "contact blocked")
             }
         }
@@ -3836,6 +3815,46 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                         JSONArray(remoteApps[contact.contactId] ?: emptyList<String>()),
                     ),
             )
+        }
+        return array.toString()
+    }
+
+    /**
+     * Application-facing phonebook: approved contacts only, grouped into
+     * Contact -> Device. Pending, blocked, mismatched devices and all internal
+     * endpoints/diagnostics stay inside Mithaq.
+     */
+    fun publicContactsJson(): String {
+        val groups = LinkedHashMap<String, JSONObject>()
+        val devices = LinkedHashMap<String, JSONArray>()
+        contacts.all().forEach { contact ->
+            if (!contact.approved || contact.blocked || contact.keyMismatch ||
+                contact.removedByPeer || contact.unpaired
+            ) return@forEach
+            val personId = contact.personId.ifBlank { contact.contactId }
+            val personName = persons.get(personId)?.name
+                ?.ifBlank { contact.personName }
+                ?: contact.personName.ifBlank { contact.displayName }
+            val group = groups.getOrPut(personId) {
+                devices[personId] = JSONArray()
+                JSONObject()
+                    .put("id", personId)
+                    .put("name", personName)
+            }
+            if ((group.optString("name")).isBlank() && personName.isNotBlank()) {
+                group.put("name", personName)
+            }
+            val device = JSONObject()
+                .put("id", contact.contactId)
+                .put("name", contact.alias.ifBlank { contact.displayName })
+                .put("available", reachability(contact.contactId) == Reachability.REACHABLE)
+            if (contact.deviceKind.isNotBlank()) device.put("kind", contact.deviceKind)
+            devices.getValue(personId).put(device)
+        }
+        val array = JSONArray()
+        groups.values.forEach { group ->
+            group.put("devices", devices.getValue(group.getString("id")))
+            array.put(group)
         }
         return array.toString()
     }
@@ -4082,6 +4101,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
+    /** True only for approved, usable contacts exposed through the public book. */
+    fun isPublicDevice(deviceId: String): Boolean {
+        val contact = contacts.get(deviceId) ?: return false
+        return contact.approved && !contact.blocked && !contact.keyMismatch &&
+            !contact.removedByPeer && !contact.unpaired
+    }
+
     fun reachability(contactId: String): Int = ConnectionSuspensionPolicy.reachability(
         suspended = connectionsSuspended,
         current = connections.currentReachability(contactId),
@@ -4092,38 +4118,28 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun registerApplication(
         appId: String,
-        protocolVersion: Int,
-        discoverable: Boolean,
         callback: MithaqAppCallback,
     ) {
         require(appId.isNotBlank()) { "appId must not be blank" }
-        callbacks[appId] = RegisteredApp(appId, protocolVersion, discoverable, callback)
+        callbacks[appId] = RegisteredApp(appId, callback, listening = true)
         appLastActive[appId] = System.currentTimeMillis()
+        val state = applicationState(appId)
         when {
-            revokedApps.contains(appId) -> {
-                log("app: denied revoked $appId")
-                callback.onServiceState(STATE_UNAVAILABLE)
-            }
-            !isApplicationApproved(appId) -> {
-                log("app: $appId is waiting for approval")
-                callback.onServiceState(STATE_PENDING)
-            }
-            connectionsSuspended -> {
-                log("app: registered $appId v$protocolVersion (connections suspended)")
-                callback.onServiceState(STATE_UNAVAILABLE)
-            }
-            else -> {
-                log("app: registered $appId v$protocolVersion")
-                callback.onServiceState(STATE_REGISTERED)
-                connections.broadcastAvailability()
-                // Seed the new app with whatever is already connected.
-                connections.allSessions().forEach { session ->
-                    runCatching {
-                        callback.onConnectionTypeChanged(
-                            session.contactId,
-                            connectionType(session.contactId),
-                        )
-                    }
+            revokedApps.contains(appId) -> log("app: denied revoked $appId")
+            !isApplicationApproved(appId) -> log("app: $appId is waiting for approval")
+            connectionsSuspended -> log("app: registered $appId (connections suspended)")
+            else -> log("app: registered $appId")
+        }
+        callback.onServiceState(state)
+        if (state == STATE_REGISTERED) {
+            connections.broadcastAvailability()
+            // Seed the new app with whatever is already connected.
+            connections.allSessions().forEach { session ->
+                runCatching {
+                    callback.onConnectionTypeChanged(
+                        session.contactId,
+                        connectionType(session.contactId),
+                    )
                 }
             }
         }
@@ -4131,14 +4147,42 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
+    /** Re-opens an existing registration's port for new incoming connections. */
+    fun startListening(appId: String) {
+        val app = callbacks[appId] ?: return
+        if (app.listening) return
+        callbacks[appId] = app.copy(listening = true)
+        log("app: listening $appId")
+        connections.broadcastAvailability()
+        refresh()
+    }
+
+    /** Stops accepting new incoming connections; existing connections stay. */
+    fun stopListening(appId: String) {
+        val app = callbacks[appId] ?: return
+        if (!app.listening) return
+        callbacks[appId] = app.copy(listening = false)
+        log("app: stopped listening $appId")
+        connections.broadcastAvailability()
+        refresh()
+    }
+
+    fun isApplicationListening(appId: String): Boolean =
+        callbacks[appId]?.listening == true && isApplicationApproved(appId)
+
     fun unregisterApplication(appId: String) {
+        resetStreamsForApp(appId, "app unregistered")
         callbacks.remove(appId)
         log("app: unregistered $appId")
         connections.broadcastAvailability()
         refresh()
     }
 
-    fun registeredAppIds(): List<String> = callbacks.keys.filter { isApplicationApproved(it) }.sorted()
+    fun registeredAppIds(): List<String> =
+        callbacks.values
+            .filter { it.listening && isApplicationApproved(it.appId) }
+            .map { it.appId }
+            .sorted()
 
     fun applicationState(appId: String): Int = ConnectionSuspensionPolicy.applicationState(
         suspended = connectionsSuspended,
@@ -4160,7 +4204,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         prefs.edit().remove(KEY_APP_APPROVED_AT_PREFIX + appId).apply()
         persistAppAccess()
         appLastActive[appId] = System.currentTimeMillis()
-        closeStreamsFor(appId, "access revoked")
+        resetStreamsForApp(appId, "access revoked")
         callbacks[appId]?.callback?.onServiceState(STATE_UNAVAILABLE)
         log("app: revoked $appId")
         connections.broadcastAvailability()
@@ -4188,18 +4232,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .apply()
     }
 
-    private fun closeStreamsFor(appId: String, reason: String) {
-        streams.values.filter { it.appId == appId }.forEach { handle ->
-            handle.connection?.let { connection ->
-                streamsByRemote.remove(RemoteStreamKey(connection, handle.remoteStreamId))
-                connection.closeRemoteStream(handle.remoteStreamId)
+    private fun resetStreamsForApp(appId: String, reason: String) {
+        streams.values
+            .filter { it.appId == appId }
+            .toList()
+            .forEach { handle ->
+                resetStreamHandle(handle, reason, notifyApp = !handle.state.isLocalClosed)
             }
-            streams.remove(handle.globalId)
-            handle.clearWrites()
-            handle.buffer.close(reason)
-            callbacks[handle.appId]?.callback?.onStreamClosed(handle.globalId, reason)
-        }
-        drainingStreams.removeWhere { it.appId == appId }
     }
 
     private fun appViews(): List<AppView> {
@@ -4214,7 +4253,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             val appStreams = streams.values.filter { it.appId == appId }
             AppView(
                 appId = appId,
-                protocolVersion = app?.protocolVersion ?: 0,
+                protocolVersion = if (app != null) 1 else 0,
                 lastActiveEpochMs = appLastActive[appId] ?: 0L,
                 openStreams = appStreams.size,
                 activeContacts = appStreams.mapTo(HashSet()) { it.contactId }.size,
@@ -4241,11 +4280,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 appId = handle.appId,
                 contactId = handle.contactId,
                 displayName = contacts.get(handle.contactId)?.displayName ?: handle.contactId.take(10),
-                streamName = handle.streamName,
+                streamName = if (handle.incoming) "incoming" else "outgoing",
                 incoming = handle.incoming,
                 transport = connection?.transport?.label ?: "Waiting",
                 openForMs = (now - handle.openedAtEpochMs).coerceAtLeast(0),
-                bytes = handle.sentBytes() + handle.receivedBytes,
+                bytes = handle.sentBytes.get() + handle.receivedBytes.get(),
                 streamOpen = true,
                 activeLink = connection?.isAlive() == true,
             )
@@ -4280,74 +4319,200 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         )
     }
 
-    // ---- Virtual streams -------------------------------------------------------
+    // ---- Virtual connections ---------------------------------------------------
 
     /**
-     * A stream that has stayed open for more than a moment is a call, a file
-     * transfer or another live session; a one-shot message send opens and
-     * closes too quickly to count. Only those long-lived streams are worth
+     * A connection that has stayed open for more than a moment is a call, a
+     * file transfer or another live session; a one-shot message send opens and
+     * closes too quickly to count. Only those long-lived connections are worth
      * moving off a low-capacity local link.
      */
     private fun hasOpenStreams(contactId: String): Boolean {
         val now = System.currentTimeMillis()
         return streams.values.any {
-            it.contactId == contactId && now - it.openedAtEpochMs >= REALTIME_STREAM_MS
+            it.contactId == contactId && !it.state.isLocalClosed &&
+                now - it.openedAtEpochMs >= REALTIME_STREAM_MS
         }
     }
 
-    suspend fun openStream(appId: String, contactId: String, streamName: String): Int {
-        if (connectionsSuspended) throw IOException("Connections are suspended")
-        if (!isApplicationApproved(appId)) throw IOException("app access is not approved")
-        val contact = contacts.get(contactId) ?: throw IOException("unknown contact")
-        if (contact.blocked) throw IOException("contact is blocked")
-        if (!contact.approved) throw IOException("contact has not approved the connection")
-        if (streams.values.count { it.contactId == contactId } >= MAX_STREAMS_PER_CONTACT) {
-            throw IOException("too many open streams")
+    /**
+     * Opens the app's port on a contact device. Device IDs are addresses and
+     * the calling package is the port; the app never chooses a path or a
+     * stream name. Failures use standard socket meanings via [MithaqConnectError].
+     */
+    suspend fun connect(appId: String, deviceId: String, timeoutMs: Long): Int {
+        ensureConnectAllowed(appId, deviceId)
+        if (streams.values.count { it.contactId == deviceId } >= MAX_STREAMS_PER_CONTACT) {
+            throw MithaqConnectException(MithaqConnectError.REFUSED, "too many connections")
         }
-        // Mithaq owns the retry pace for an offline contact. Apps may ask to
-        // open a stream as often as they like; a dial that just failed holds
-        // off the next full multi-transport attempt instead of repeating it.
-        val cooling = connections.inReachabilityCooldown(contactId) &&
-            connections.find(contactId)?.isAlive() != true
+        val deadline = if (timeoutMs > 0L) {
+            System.currentTimeMillis() + timeoutMs
+        } else {
+            Long.MAX_VALUE
+        }
+        // Mithaq owns the retry pace for an offline contact. Apps may ask as
+        // often as they like; a dial that just failed holds off the next full
+        // multi-transport attempt instead of repeating it.
+        val cooling = connections.inReachabilityCooldown(deviceId) &&
+            connections.find(deviceId)?.isAlive() != true
         if (!cooling) {
-            log("stream: open request app=$appId contact=$contactId")
+            log("connect: open request app=$appId device=$deviceId")
             publishEndpointRecords("stream", ENDPOINT_REFRESH_MIN_INTERVAL_MS)
         }
-        var connection = connections.ensureConnection(contactId)
-        if (connectionsSuspended) throw IOException("Connections are suspended")
-        if (!connection.isAlive()) {
-            // A duplicate-session resolution or a failover can retire the
-            // chosen link between the handshake and the first open. Dial the
-            // replacement instead of failing the app's stream open.
-            connection = connections.ensureConnection(contactId)
-            if (connectionsSuspended) throw IOException("Connections are suspended")
+        var retriedDeadPath = false
+        while (true) {
+            ensureConnectAllowed(appId, deviceId)
+            val remaining = remainingMs(deadline)
+            if (remaining == 0L) {
+                throw MithaqConnectException(MithaqConnectError.TIMEOUT, "connect timed out")
+            }
+            val connection = ensureConnectionForConnect(deviceId, deadline)
+            ensureConnectAllowed(appId, deviceId)
+            val globalId = nextStreamId.getAndIncrement()
+            val token = newStreamToken()
+            val handle = StreamHandle(
+                globalId = globalId,
+                appId = appId,
+                contactId = deviceId,
+                token = token,
+                incoming = false,
+            )
+            var allocated = -1
+            val openTimeout = when {
+                remaining == Long.MAX_VALUE -> 8_000L
+                else -> minOf(8_000L, remaining)
+            }
+            try {
+                val remoteId = connection.openRemoteStream(appId, token, openTimeout) { id ->
+                    allocated = id
+                    handle.connection = connection
+                    handle.remoteStreamId = id
+                    streams[globalId] = handle
+                    streamsByRemote[RemoteStreamKey(connection, id)] = handle
+                }
+                if (connectionsSuspended || !isApplicationApproved(appId)) {
+                    resetStreamHandle(handle, "access changed while connecting", notifyApp = false)
+                    throw MithaqConnectException(MithaqConnectError.SECURITY)
+                }
+                if (handle.connection !== connection || handle.remoteStreamId != remoteId) {
+                    handle.connection = connection
+                    handle.remoteStreamId = remoteId
+                }
+                handle.unboundSinceEpochMs = 0L
+                appStreamsOpened.computeIfAbsent(appId) { AtomicInteger() }.incrementAndGet()
+                noteAppLink(appId, deviceId)
+                touchApp(appId)
+                log("connect: app=$appId device=$deviceId handle=$globalId")
+                refresh()
+                connections.reviewStreamPaths(deviceId)
+                return globalId
+            } catch (error: PeerConnection.StreamOpenException) {
+                cleanupFailedOpen(connection, handle, allocated, globalId)
+                if (error.failure == PeerConnection.OpenFailure.REJECTED) {
+                    throw MithaqConnectException(
+                        MithaqConnectError.REFUSED,
+                        "peer application is not listening",
+                        error,
+                    )
+                }
+                if (error.failure == PeerConnection.OpenFailure.DISCONNECTED) {
+                    if (!retriedDeadPath && remainingMs(deadline) != 0L) {
+                        retriedDeadPath = true
+                        continue
+                    }
+                    throw MithaqConnectException(
+                        if (remainingMs(deadline) == 0L) MithaqConnectError.TIMEOUT
+                        else MithaqConnectError.NO_ROUTE,
+                        "no path to device",
+                        error,
+                    )
+                }
+                throw MithaqConnectException(MithaqConnectError.TIMEOUT, "connect timed out", error)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                cleanupFailedOpen(connection, handle, allocated, globalId)
+                throw error
+            } catch (error: Exception) {
+                cleanupFailedOpen(connection, handle, allocated, globalId)
+                if (error is MithaqConnectException) throw error
+                throw MithaqConnectException(
+                    MithaqConnectError.NO_ROUTE,
+                    "no path to device",
+                    error,
+                )
+            }
         }
-        val globalId = nextStreamId.getAndIncrement()
-        val token = newStreamToken()
-        val remoteId = try {
-            connection.openRemoteStream(appId, streamName, token)
-        } catch (error: Exception) {
-            if (connection.isAlive()) throw error
-            val replacement = connections.ensureConnection(contactId)
-            replacement.openRemoteStream(appId, streamName, token)
-        }
+    }
+
+    private fun ensureConnectAllowed(appId: String, deviceId: String) {
         if (connectionsSuspended) {
-            runCatching { connection.closeRemoteStream(remoteId) }
-            throw IOException("Connections are suspended")
+            throw MithaqConnectException(MithaqConnectError.SECURITY, "connections are suspended")
         }
-        val registered = registerOutgoing(
-            connection,
-            remoteId,
-            appId,
-            contactId,
-            streamName,
-            globalId,
-            token,
-        )
-        // A live stream needs capacity now; move it off Bluetooth if a routed
-        // path is already warm, or start looking for one immediately.
-        connections.reviewStreamPaths(contactId)
-        return registered
+        if (!isApplicationApproved(appId)) {
+            throw MithaqConnectException(MithaqConnectError.SECURITY, "app access is not approved")
+        }
+        val contact = contacts.get(deviceId)
+        if (contact == null || contact.blocked || contact.keyMismatch ||
+            !contact.approved || contact.removedByPeer || contact.unpaired
+        ) {
+            throw MithaqConnectException(MithaqConnectError.UNKNOWN_HOST, "unknown device")
+        }
+    }
+
+    private fun remainingMs(deadline: Long): Long = when (deadline) {
+        Long.MAX_VALUE -> Long.MAX_VALUE
+        else -> (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
+    }
+
+    private suspend fun ensureConnectionForConnect(
+        deviceId: String,
+        deadline: Long,
+    ): PeerConnection {
+        val remaining = remainingMs(deadline)
+        if (remaining == 0L) {
+            throw MithaqConnectException(MithaqConnectError.TIMEOUT, "connect timed out")
+        }
+        val connection = try {
+            if (remaining == Long.MAX_VALUE) {
+                connections.ensureConnection(deviceId)
+            } else {
+                withTimeoutOrNull(remaining) { connections.ensureConnection(deviceId) }
+                    ?: throw MithaqConnectException(MithaqConnectError.TIMEOUT, "connect timed out")
+            }
+        } catch (error: MithaqConnectException) {
+            throw error
+        } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
+            throw MithaqConnectException(MithaqConnectError.TIMEOUT, "connect timed out", error)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            if (connectionsSuspended) {
+                throw MithaqConnectException(MithaqConnectError.SECURITY, "connections are suspended", error)
+            }
+            val contact = contacts.get(deviceId)
+            if (contact == null || contact.blocked || contact.keyMismatch ||
+                !contact.approved || contact.removedByPeer || contact.unpaired
+            ) {
+                throw MithaqConnectException(MithaqConnectError.UNKNOWN_HOST, "unknown device", error)
+            }
+            throw MithaqConnectException(MithaqConnectError.NO_ROUTE, "no path to device", error)
+        }
+        if (!connection.isAlive()) {
+            throw MithaqConnectException(MithaqConnectError.NO_ROUTE, "no path to device")
+        }
+        return connection
+    }
+
+    private fun cleanupFailedOpen(
+        connection: PeerConnection,
+        handle: StreamHandle,
+        allocated: Int,
+        globalId: Int,
+    ) {
+        streams.remove(globalId, handle)
+        if (allocated > 0) {
+            streamsByRemote.remove(RemoteStreamKey(connection, allocated), handle)
+            if (connection.isAlive()) runCatching { connection.sendReset(allocated) }
+        }
     }
 
     private fun newStreamToken(): Long {
@@ -4356,23 +4521,45 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return token
     }
 
-    fun writeStream(streamId: Int, data: ByteArray): Int {
-        val handle = streams[streamId] ?: return STREAM_UNKNOWN
-        // Keep the bytes so they can be replayed if the path changes before
-        // the peer receives them. Each chunk carries its absolute offset, so
-        // the peer can discard a prefix it already consumed and never sees a
-        // duplicate or a hole.
-        val start = handle.recordWrite(data)
-        countBytes(appBytesSent, handle.appId, data.size)
-        countBytes(contactBytesSent, handle.contactId, data.size)
-        synchronized(handle) {
-            val connection = handle.connection?.takeIf { it.isAlive() }
-            if (connection != null && handle.remoteStreamId > 0) {
-                sendChunks(connection, handle.remoteStreamId, data, start)
+    /**
+     * Writes all bytes, blocking while the peer's receive window is full. The
+     * bytes are retained for replay after a path switch until the peer's
+     * application consumes them; nothing is silently dropped.
+     */
+    fun writeConnection(handleId: Int, appId: String, data: ByteArray): Int {
+        val handle = streams[handleId] ?: return ConnectionIo.UNKNOWN
+        if (handle.appId != appId) return ConnectionIo.UNKNOWN
+        if (data.isEmpty()) return handle.state.writeStatus()
+        synchronized(handle.writeMutex) {
+            var offset = 0
+            while (offset < data.size) {
+                val length = minOf(MAX_CHUNK, data.size - offset)
+                val chunk = data.copyOfRange(offset, offset + length)
+                val grant = handle.state.writeChunk(chunk)
+                if (grant.status != ConnectionIo.OK) return grant.status
+                val sent = sendReservedChunk(handle, grant.offset, chunk)
+                if (sent != ConnectionIo.OK) return sent
+                countBytes(appBytesSent, handle.appId, length)
+                countBytes(contactBytesSent, handle.contactId, length)
+                handle.sentBytes.addAndGet(length.toLong())
+                offset += length
             }
         }
         touchApp(handle.appId)
-        return data.size
+        return ConnectionIo.OK
+    }
+
+    private fun sendReservedChunk(handle: StreamHandle, startOffset: Long, data: ByteArray): Int {
+        synchronized(handle.sendLock) {
+            // A reserved chunk was accepted before any later close/shutdown, so
+            // it must still go out before that FIN. Only RST drops it.
+            if (handle.state.isReset) return ConnectionIo.RESET
+            val connection = handle.connection ?: return ConnectionIo.OK
+            val remote = handle.remoteStreamId
+            if (remote <= 0 || !connection.isAlive()) return ConnectionIo.OK
+            sendChunks(connection, remote, data, startOffset)
+            return ConnectionIo.OK
+        }
     }
 
     private fun sendChunks(
@@ -4393,43 +4580,157 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
-    fun readStream(streamId: Int, maxBytes: Int, timeoutMs: Long): ByteArray? {
-        val handle = streams[streamId] ?: drainingStreams.get(streamId) ?: return null
+    fun readConnection(
+        handleId: Int,
+        appId: String,
+        maxBytes: Int,
+        timeoutMs: Long,
+    ): MithaqReadResult {
+        val handle = streams[handleId] ?: return MithaqReadResult(ConnectionIo.UNKNOWN)
+        if (handle.appId != appId) return MithaqReadResult(ConnectionIo.UNKNOWN)
         val clamped = maxBytes.coerceIn(1, MAX_CHUNK)
-        return handle.buffer.read(clamped, timeoutMs).also {
-            if (it != null) touchApp(handle.appId)
+        val result = handle.state.read(clamped, timeoutMs.coerceAtLeast(0L))
+        if (result.status == ConnectionIo.OK) {
+            touchApp(handle.appId)
+            sendPendingAck(handle, force = false)
         }
+        return MithaqReadResult(result.status, result.data)
     }
 
-    fun closeStream(streamId: Int) {
-        val handle = streams.remove(streamId)
-        if (handle == null) {
-            // A peer-closed stream is kept drainable for a short window; the
-            // app closing it just ends that window. Its close callback was
-            // already delivered when the peer closed.
-            drainingStreams.remove(streamId)
+    private fun sendPendingAck(handle: StreamHandle, force: Boolean) {
+        val offset = handle.state.readOffset
+        if (offset <= 0L) return
+        val previous = handle.ackedToPeer.get()
+        // Never let a small read that emptied the buffer leave the peer's
+        // window closed: it may be the only thing blocking the next byte.
+        val empty = handle.state.available() == 0
+        if (!force && offset - previous < ACK_BATCH_BYTES && !empty) return
+        val connection = handle.connection ?: return
+        val remote = handle.remoteStreamId
+        if (remote <= 0 || !connection.isAlive()) return
+        handle.ackedToPeer.set(offset)
+        connection.sendAck(remote, offset)
+    }
+
+    fun availableConnection(handleId: Int, appId: String): Int {
+        val handle = streams[handleId] ?: return -1
+        if (handle.appId != appId) return -1
+        return handle.state.available()
+    }
+
+    /** Half-closes local output after every byte accepted so far. */
+    fun shutdownConnectionOutput(handleId: Int, appId: String): Int {
+        val handle = streams[handleId] ?: return ConnectionIo.UNKNOWN
+        if (handle.appId != appId) return ConnectionIo.UNKNOWN
+        // Mark output finished first so a writer blocked on the receive window
+        // wakes with broken pipe instead of deadlocking this call.
+        val change = handle.state.finishOutput()
+        if (change.status != ConnectionIo.OK) return change.status
+        if (change.changed) {
+            synchronized(handle.writeMutex) {
+                synchronized(handle.sendLock) {
+                    val connection = handle.connection
+                    val remote = handle.remoteStreamId
+                    if (connection != null && remote > 0 && connection.isAlive() &&
+                        handle.state.isOutputFinished
+                    ) {
+                        connection.sendFin(remote)
+                    }
+                }
+            }
+        }
+        touchApp(appId)
+        return ConnectionIo.OK
+    }
+
+    /** Discards buffered and future inbound bytes; local output stays open. */
+    fun shutdownConnectionInput(handleId: Int, appId: String): Int {
+        val handle = streams[handleId] ?: return ConnectionIo.UNKNOWN
+        if (handle.appId != appId) return ConnectionIo.UNKNOWN
+        val result = handle.state.discardInput()
+        if (result.status != ConnectionIo.OK) return result.status
+        if (result.ackOffset != null) sendPendingAck(handle, force = true)
+        touchApp(appId)
+        return ConnectionIo.OK
+    }
+
+    /**
+     * Graceful full close. Already-written bytes are delivered before FIN; if
+     * no path is live the handle stays internally until a path returns or the
+     * normal failover timeout ends it, while the app still sees a closed socket.
+     */
+    fun closeConnection(handleId: Int, appId: String) {
+        val handle = streams[handleId] ?: return
+        if (handle.appId != appId) return
+        val outputWasFinished = handle.state.isOutputFinished
+        if (handle.state.localClose() != ConnectionIo.OK) return
+        var finSent = false
+        var connection: PeerConnection? = null
+        var remote = -1
+        // Wait for a chunk that was already reserved to finish sending so FIN
+        // can never overtake accepted bytes. A blocked writer wakes on close.
+        synchronized(handle.writeMutex) {
+            synchronized(handle.sendLock) {
+                connection = handle.connection
+                remote = handle.remoteStreamId
+                val live = connection
+                if (live != null && remote > 0 && live.isAlive()) {
+                    // shutdownOutput() already sent FIN on a live path (or a
+                    // rebind did); a second FIN is unnecessary.
+                    finSent = if (outputWasFinished) true else live.sendFin(remote)
+                }
+            }
+        }
+        if (finSent) {
+            // Close discards unread inbound bytes; acknowledge them so a peer
+            // writer blocked on the receive window is released, then finish.
+            sendPendingAck(handle, force = true)
+            finalizeGracefulClose(handle, connection, remote)
             return
         }
-        handle.connection?.let { connection ->
-            streamsByRemote.remove(RemoteStreamKey(connection, handle.remoteStreamId))
-            connection.closeRemoteStream(handle.remoteStreamId)
+        // Keep the closed handle only for replay/FIN if the physical path can
+        // still be recovered. It is already invisible to the app.
+        synchronized(handle.sendLock) {
+            if (handle.connection?.isAlive() != true) {
+                val old = handle.connection
+                val oldRemote = handle.remoteStreamId
+                if (old != null && oldRemote > 0) {
+                    streamsByRemote.remove(RemoteStreamKey(old, oldRemote), handle)
+                }
+                handle.connection = null
+                handle.remoteStreamId = -1
+                handle.unboundSinceEpochMs = System.currentTimeMillis()
+            }
         }
-        handle.clearWrites()
-        handle.buffer.close("closed locally")
-        callbacks[handle.appId]?.callback?.onStreamClosed(streamId, "closed locally")
-        log("stream: #$streamId closed (closed locally)")
+        if (handle.incoming) scheduleInboundExpiry(handle.contactId) else scheduleRebind(handle.contactId)
+        log("stream: #${handle.globalId} close waiting for a path")
         refresh()
         notifyAppConnectionType(handle.contactId)
     }
 
-    fun closeAllStreamsFor(connection: PeerConnection, reason: String) {
-        val affected = streams.values.filter { it.connection === connection }
-        affected.forEach {
-            streams.remove(it.globalId)
-            streamsByRemote.remove(RemoteStreamKey(it.connection ?: connection, it.remoteStreamId))
-            it.buffer.close(reason)
-            callbacks[it.appId]?.callback?.onStreamClosed(it.globalId, reason)
+    private fun finalizeGracefulClose(
+        handle: StreamHandle,
+        connection: PeerConnection?,
+        remote: Int,
+    ) {
+        handle.state.finishClose()
+        streams.remove(handle.globalId, handle)
+        if (connection != null && remote > 0) {
+            streamsByRemote.remove(RemoteStreamKey(connection, remote), handle)
+            if (connection.isAlive()) {
+                closedRemoteStreams[RemoteStreamKey(connection, remote)] =
+                    GracefulCloseMarker(handle.state.receivedOffset)
+            }
         }
+        log("stream: #${handle.globalId} closed (closed locally)")
+        refresh()
+        notifyAppConnectionType(handle.contactId)
+    }
+
+    /** Force-closes a connection from Mithaq's own diagnostics UI. */
+    fun closeStream(streamId: Int) {
+        val handle = streams[streamId] ?: return
+        resetStreamHandle(handle, "closed by Mithaq")
     }
 
     private fun touchApp(appId: String) {
@@ -4441,41 +4742,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             System.currentTimeMillis()
     }
 
-    private fun countBytes(map: ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>, appId: String, bytes: Int) {
+    private fun countBytes(
+        map: ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>,
+        appId: String,
+        bytes: Int,
+    ) {
         if (bytes <= 0) return
         map.computeIfAbsent(appId) { java.util.concurrent.atomic.AtomicLong() }.addAndGet(bytes.toLong())
-    }
-
-    private fun registerOutgoing(
-        connection: PeerConnection,
-        remoteId: Int,
-        appId: String,
-        contactId: String,
-        streamName: String,
-        globalId: Int,
-        token: Long,
-    ): Int {
-        if (connectionsSuspended) {
-            runCatching { connection.closeRemoteStream(remoteId) }
-            throw IOException("Connections are suspended")
-        }
-        val handle = StreamHandle(
-            globalId = globalId,
-            appId = appId,
-            contactId = contactId,
-            streamName = streamName,
-            token = token,
-            incoming = false,
-        )
-        handle.connection = connection
-        handle.remoteStreamId = remoteId
-        streams[globalId] = handle
-        streamsByRemote[RemoteStreamKey(connection, remoteId)] = handle
-        appStreamsOpened.computeIfAbsent(appId) { AtomicInteger() }.incrementAndGet()
-        noteAppLink(appId, contactId)
-        touchApp(appId)
-        refresh()
-        return globalId
     }
 
     // ---- PeerConnectionHost ----------------------------------------------------
@@ -4484,68 +4757,49 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         connection: PeerConnection,
         remoteStreamId: Int,
         appId: String,
-        streamName: String,
         token: Long,
     ): Boolean {
         if (connectionsSuspended) {
             log("stream: rejected ${connection.contactId}/$appId (connections suspended)")
             return false
         }
-        if (streams.values.count { it.connection === connection } >= MAX_STREAMS_PER_CONTACT) {
-            log("stream: rejected ${connection.contactId}/$appId (too many streams)")
-            return false
-        }
-        val app = callbacks[appId]?.takeIf { isApplicationApproved(appId) } ?: run {
-            // The peer asked for an app that is not running on this phone.
-            // This is not a path problem, so say so instead of implying the
-            // contact or the connection was rejected.
-            log("stream: rejected ${connection.contactId}/$appId (app not running)")
-            return false
-        }
-        // The peer may be reopening a stream it had before the previous path
-        // died. The token identifies the same virtual stream even if two
-        // streams with the same app and name exist at once.
+        // Existing connections survive stopListening, including their failover
+        // resumptions. Only brand-new arrivals need an open listening port.
         val resumed = synchronized(streamResumeLock) {
             streams.values.firstOrNull {
                 it.incoming &&
                     it.contactId == connection.contactId &&
                     it.token == token &&
-                    it.appId == appId &&
-                    it.streamName == streamName
+                    it.appId == appId
             }?.also { handle ->
-                synchronized(handle) {
-                    handle.connection?.let { old ->
-                        streamsByRemote.remove(RemoteStreamKey(old, handle.remoteStreamId))
-                    }
-                    handle.connection = connection
-                    handle.remoteStreamId = remoteStreamId
-                    handle.unboundSinceEpochMs = 0L
-                    streamsByRemote[RemoteStreamKey(connection, remoteStreamId)] = handle
-                    // The app may have written while the path was down; send
-                    // those bytes before letting new writes through, otherwise
-                    // the peer would see a higher offset first and call a gap.
-                    handle.replayWrites().forEach { chunk ->
-                        if (connection.isAlive()) {
-                            sendChunks(connection, remoteStreamId, chunk.data, chunk.offset)
-                        }
-                    }
-                }
+                bindAndReplay(handle, connection, remoteStreamId)
             }
         }
         if (resumed != null) {
             touchApp(appId)
-            log("stream: #${resumed.globalId} resumed ${connection.contactId}/$appId/$streamName")
-            connections.setReachability(connection.contactId, Reachability.REACHABLE)
-            notifyAppConnectionType(connection.contactId)
+            log("stream: #${resumed.globalId} resumed ${connection.contactId}/$appId")
+            if (!resumed.state.isLocalClosed && !resumed.state.isReset) {
+                connections.setReachability(connection.contactId, Reachability.REACHABLE)
+                notifyAppConnectionType(connection.contactId)
+            }
             refresh()
             return true
+        }
+        if (streams.values.count { it.connection === connection } >= MAX_STREAMS_PER_CONTACT) {
+            log("stream: rejected ${connection.contactId}/$appId (too many connections)")
+            return false
+        }
+        val app = callbacks[appId]?.takeIf {
+            it.listening && isApplicationApproved(appId)
+        } ?: run {
+            log("stream: rejected ${connection.contactId}/$appId (app not listening)")
+            return false
         }
         val globalId = nextStreamId.getAndIncrement()
         val handle = StreamHandle(
             globalId = globalId,
             appId = appId,
             contactId = connection.contactId,
-            streamName = streamName,
             token = token,
             incoming = true,
         )
@@ -4556,10 +4810,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         appStreamsOpened.computeIfAbsent(appId) { AtomicInteger() }.incrementAndGet()
         noteAppLink(appId, connection.contactId)
         touchApp(appId)
-        log("stream: incoming #$globalId ${connection.contactId}/$appId/$streamName")
+        log("stream: incoming #$globalId ${connection.contactId}/$appId")
         refresh()
         notifyAppConnectionType(connection.contactId)
-        app.callback.onIncomingStream(globalId, appId, connection.contactId, streamName)
+        app.callback.onIncomingConnection(globalId, connection.contactId)
         connections.reviewStreamPaths(connection.contactId)
         return true
     }
@@ -4570,80 +4824,74 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         offset: Long,
         data: ByteArray,
     ) {
-        val handle = streamsByRemote[RemoteStreamKey(connection, remoteStreamId)] ?: return
-        var gap = false
-        val deliver = synchronized(handle) {
-            val expected = handle.receivedBytes
-            if (offset > expected) {
-                // The sender discarded bytes we never saw (replay buffer
-                // overflow). Continuing would hand the app a corrupt stream.
-                gap = true
-                null
-            } else {
-                val skip = expected - offset
-                if (skip >= data.size) {
-                    null // duplicate prefix already delivered
-                } else {
-                    val bytes = if (skip > 0) data.copyOfRange(skip.toInt(), data.size) else data
-                    handle.receivedBytes = expected + bytes.size
-                    countBytes(appBytesReceived, handle.appId, bytes.size)
-                    countBytes(contactBytesReceived, handle.contactId, bytes.size)
-                    bytes
+        val key = RemoteStreamKey(connection, remoteStreamId)
+        val handle = streamsByRemote[key]
+        if (handle == null) {
+            val marker = closedRemoteStreams[key] ?: return
+            // The peer was still writing when our close sent FIN. Acknowledge
+            // and discard, without turning a graceful close into a reset.
+            val ack = marker.receive(offset, data.size)
+            if (ack == null) {
+                closedRemoteStreams.remove(key, marker)
+                if (connection.isAlive()) runCatching { connection.sendReset(remoteStreamId) }
+            } else if (connection.isAlive()) {
+                runCatching { connection.sendAck(remoteStreamId, ack) }
+            }
+            return
+        }
+        val result = handle.state.receiveData(offset, data)
+        when (result.status) {
+            ConnectionIo.OK -> {
+                if (result.acceptedBytes > 0) {
+                    countBytes(appBytesReceived, handle.appId, result.acceptedBytes)
+                    countBytes(contactBytesReceived, handle.contactId, result.acceptedBytes)
+                    handle.receivedBytes.addAndGet(result.acceptedBytes.toLong())
                 }
+                if (result.ackOffset != null) sendPendingAck(handle, force = true)
+            }
+            ConnectionIo.DUPLICATE -> {
+                if (result.ackOffset != null) sendPendingAck(handle, force = true)
+            }
+            ConnectionIo.DATA_GAP -> {
+                log("stream: #${handle.globalId} data gap at offset $offset")
+                resetStreamHandle(handle, "stream data gap")
+            }
+            ConnectionIo.WINDOW_OVERFLOW -> {
+                log("stream: #${handle.globalId} exceeded the receive window")
+                resetStreamHandle(handle, "stream receive window exceeded")
+            }
+            ConnectionIo.CLOSED -> {
+                // Raced with a local close: behave as if the handle was already
+                // gone, acknowledging the bytes so the peer's write completes.
+                val ack = offset + data.size
+                if (connection.isAlive()) runCatching { connection.sendAck(remoteStreamId, ack) }
             }
         }
-        if (gap) {
-            log(
-                "stream: #${handle.globalId} data gap at ${handle.receivedBytes} -> " +
-                    "$offset (incoming=${handle.incoming} token=${handle.token})",
-            )
-            closeStreamHandle(handle, "stream data gap")
-            return
-        }
-        if (deliver == null) return
-        handle.buffer.push(deliver)
-        if (handle.buffer.isDropped) {
-            log("stream: #${handle.globalId} overflowed; closing")
-            closeStream(handle.globalId)
-            return
-        }
-        val ack = synchronized(handle) {
-            if (handle.receivedBytes - handle.lastAckBytes >= ACK_INTERVAL_BYTES) {
-                handle.lastAckBytes = handle.receivedBytes
-                handle.receivedBytes
-            } else {
-                null
-            }
-        }
-        if (ack != null) connection.sendAck(remoteStreamId, ack)
     }
 
     override fun onStreamAck(connection: PeerConnection, remoteStreamId: Int, offset: Long) {
-        streamsByRemote[RemoteStreamKey(connection, remoteStreamId)]?.acknowledge(offset)
+        streamsByRemote[RemoteStreamKey(connection, remoteStreamId)]?.state?.acknowledge(offset)
     }
 
-    override fun onStreamClosed(connection: PeerConnection, remoteStreamId: Int, reason: String?) {
-        val handle = streamsByRemote.remove(RemoteStreamKey(connection, remoteStreamId)) ?: return
-        // A stream that already moved to a newer path keeps running; this is
-        // just the old path saying goodbye.
-        if (handle.connection !== connection || handle.remoteStreamId != remoteStreamId) {
-            return
-        }
+    override fun onStreamFin(connection: PeerConnection, remoteStreamId: Int) {
+        val key = RemoteStreamKey(connection, remoteStreamId)
+        closedRemoteStreams.remove(key)
+        val handle = streamsByRemote[key] ?: return
+        val status = handle.state.receiveFin()
+        if (status == ConnectionIo.CLOSED || status == ConnectionIo.RESET) return
+    }
+
+    override fun onStreamReset(connection: PeerConnection, remoteStreamId: Int, reason: String?) {
+        val key = RemoteStreamKey(connection, remoteStreamId)
+        closedRemoteStreams.remove(key)
+        val handle = streamsByRemote.remove(key) ?: return
         streams.remove(handle.globalId, handle)
-        handle.connection = null
-        handle.remoteStreamId = -1
-        handle.buffer.close(reason ?: "peer closed the stream")
-        handle.clearWrites()
-        // The CLOSE frame can be read right behind a final DATA frame. Keep
-        // the handle addressable so the app can drain bytes that were already
-        // buffered before it gets the close callback.
-        drainingStreams.retain(handle.globalId, handle)
-        callbacks[handle.appId]?.callback?.onStreamClosed(handle.globalId, reason)
-        log("stream: #${handle.globalId} closed (${reason ?: "peer"})")
-        scope.launch {
-            delay(STREAM_DRAIN_RETENTION_MS)
-            drainingStreams.remove(handle.globalId, handle)
+        val wasLocallyClosed = handle.state.isLocalClosed
+        handle.state.receiveReset()
+        if (!wasLocallyClosed) {
+            callbacks[handle.appId]?.callback?.onConnectionReset(handle.globalId)
         }
+        log("stream: #${handle.globalId} reset by peer${reason?.let { " ($it)" }.orEmpty()}")
         refresh()
         notifyAppConnectionType(handle.contactId)
     }
@@ -4718,7 +4966,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         streams.values
             .filter { it.contactId == contactId }
             .toList()
-            .forEach { closeStreamHandle(it, "contact removed") }
+            .forEach { resetStreamHandle(it, "contact removed") }
     }
 
     override fun onActiveConnectionChanged(
@@ -4727,10 +4975,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         current: PeerConnection,
     ) {
         if (connectionsSuspended) return
-        // The previous link is still alive as a backup. Keep every stream on
-        // it while the new path is prepared, then replay from the last
-        // acknowledged offset under the handle lock. Nothing is detached and
-        // no write is lost while the switch is in flight.
+        // The previous link is still alive as a backup. Keep every connection
+        // on it while the new path is prepared, then replay from the last
+        // acknowledged offset under the send lock. Nothing is detached and no
+        // accepted byte is lost while the switch is in flight.
         if (previous.isAlive() && current.isAlive()) {
             notifyAppConnectionType(contactId)
             refresh()
@@ -4745,14 +4993,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         val incoming = contactStreams.filter { it.incoming }
         val outgoing = contactStreams.filter { !it.incoming }
-        incoming.forEach {
-            it.connection = null
-            it.remoteStreamId = -1
-            it.unboundSinceEpochMs = System.currentTimeMillis()
-        }
-        outgoing.forEach {
-            it.connection = null
-            it.remoteStreamId = -1
+        (incoming + outgoing).forEach {
+            unlinkConnection(it, previous)
         }
         if (incoming.isNotEmpty()) scheduleInboundExpiry(contactId)
         if (outgoing.isNotEmpty()) scheduleRebind(contactId)
@@ -4760,11 +5002,78 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         notifyAppConnectionType(contactId)
     }
 
+    private fun unlinkConnection(handle: StreamHandle, connection: PeerConnection) {
+        synchronized(handle.sendLock) {
+            if (handle.connection !== connection) return
+            val oldRemote = handle.remoteStreamId
+            if (oldRemote > 0) {
+                streamsByRemote.remove(RemoteStreamKey(connection, oldRemote), handle)
+            }
+            handle.connection = null
+            handle.remoteStreamId = -1
+            handle.unboundSinceEpochMs = System.currentTimeMillis()
+            handle.ackedToPeer.set(0L)
+        }
+    }
+
     /**
-     * Moves this device's outgoing streams to [current] one at a time. Until
-     * each open is accepted the stream keeps writing on [previous], so a live
-     * call keeps its audio; once accepted the replay buffer covers the gap and
-     * late frames from the old path are de-duplicated by offset.
+     * Installs a new physical path for [handle], replays every byte the peer
+     * has not consumed, and resends a pending FIN. Frames stay ordered by the
+     * per-handle send lock, so DATA can never overtake replay or FIN.
+     */
+    private fun bindAndReplay(
+        handle: StreamHandle,
+        connection: PeerConnection,
+        remoteId: Int,
+        expectedOld: PeerConnection? = null,
+    ): Boolean {
+        var finSent = false
+        var abandoned = false
+        synchronized(handle.sendLock) {
+            if (handle.state.isReset) {
+                abandoned = true
+            } else if (expectedOld != null && handle.connection !== expectedOld) {
+                streamsByRemote.remove(RemoteStreamKey(connection, remoteId), handle)
+                abandoned = true
+            } else {
+                val oldConnection = handle.connection
+                val oldRemote = handle.remoteStreamId
+                if (oldConnection != null && oldRemote > 0 &&
+                    (oldConnection !== connection || oldRemote != remoteId)
+                ) {
+                    streamsByRemote.remove(RemoteStreamKey(oldConnection, oldRemote), handle)
+                }
+                handle.connection = connection
+                handle.remoteStreamId = remoteId
+                handle.unboundSinceEpochMs = 0L
+                streamsByRemote[RemoteStreamKey(connection, remoteId)] = handle
+                if (connection.isAlive()) {
+                    for (chunk in handle.state.replayChunks()) {
+                        if (!connection.isAlive() || handle.state.isReset) break
+                        sendChunks(connection, remoteId, chunk.data, chunk.offset)
+                    }
+                    if (connection.isAlive() && !handle.state.isReset && handle.state.isOutputFinished) {
+                        finSent = connection.sendFin(remoteId)
+                    }
+                }
+            }
+        }
+        if (abandoned) {
+            if (connection.isAlive()) runCatching { connection.sendReset(remoteId) }
+            return false
+        }
+        sendPendingAck(handle, force = true)
+        if (finSent && handle.state.isLocalClosed) {
+            finalizeGracefulClose(handle, connection, remoteId)
+        }
+        return true
+    }
+
+    /**
+     * Moves this device's outgoing connections to [current] one at a time.
+     * Until each open is accepted the connection keeps using [previous], so a
+     * live call keeps its audio; once accepted replay covers the gap and late
+     * frames from the old path are de-duplicated by offset.
      */
     private suspend fun moveOutgoingStreams(
         contactId: String,
@@ -4772,46 +5081,28 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         current: PeerConnection,
     ) {
         val outgoing = streams.values.filter {
-            it.contactId == contactId && !it.incoming && it.connection === previous
+            it.contactId == contactId && !it.incoming && it.connection === previous &&
+                !it.state.isReset
         }
         for (handle in outgoing) {
             if (connectionsSuspended || !current.isAlive()) return
             var allocated = -1
             val remote = runCatching {
-                current.openRemoteStream(handle.appId, handle.streamName, handle.token) { id ->
+                current.openRemoteStream(handle.appId, handle.token) { id ->
                     allocated = id
-                    // Map before the peer can replay so early frames are not
-                    // mistaken for a gap on the new path.
+                    // Map before the peer can replay so early frames are
+                    // accepted and de-duplicated by their stream offsets.
                     streamsByRemote[RemoteStreamKey(current, id)] = handle
                 }
             }.getOrNull()
             if (remote == null) {
                 if (allocated > 0) {
-                    streamsByRemote.remove(RemoteStreamKey(current, allocated))
-                    current.closeRemoteStream(allocated)
+                    streamsByRemote.remove(RemoteStreamKey(current, allocated), handle)
+                    if (current.isAlive()) runCatching { current.sendReset(allocated) }
                 }
                 continue
             }
-            var switched = false
-            synchronized(handle) {
-                if (handle.connection === previous) {
-                    handle.connection = current
-                    handle.remoteStreamId = remote
-                    streamsByRemote[RemoteStreamKey(current, remote)] = handle
-                    switched = true
-                    handle.replayWrites().forEach { chunk ->
-                        if (current.isAlive()) {
-                            sendChunks(current, remote, chunk.data, chunk.offset)
-                        }
-                    }
-                }
-            }
-            if (!switched) {
-                // Another path already took this stream over.
-                streamsByRemote.remove(RemoteStreamKey(current, remote))
-                current.closeRemoteStream(remote)
-                continue
-            }
+            if (!bindAndReplay(handle, current, remote, expectedOld = previous)) continue
             log("stream: #${handle.globalId} moved to ${current.transport.label}")
         }
         if (streams.values.none { it.contactId == contactId && it.connection == null }) {
@@ -4826,28 +5117,23 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         streamsByRemote.keys
             .filter { it.connection === connection }
             .forEach { streamsByRemote.remove(it) }
+        closedRemoteStreams.keys
+            .filter { it.connection === connection }
+            .forEach { closedRemoteStreams.remove(it) }
 
         val contactStreams = streams.values.filter {
             it.contactId == contactId && it.connection === connection
         }
+        contactStreams.forEach { unlinkConnection(it, connection) }
         val incoming = contactStreams.filter { it.incoming }
         val outgoing = contactStreams.filter { !it.incoming }
-        // Keep inbound streams open too: if the peer reconnects it reopens the
-        // same stream and the app's reader continues without a close event.
-        incoming.forEach {
-            it.connection = null
-            it.remoteStreamId = -1
-            it.unboundSinceEpochMs = System.currentTimeMillis()
-        }
-        outgoing.forEach {
-            it.connection = null
-            it.remoteStreamId = -1
-        }
 
         if (connectionsSuspended) {
             // The shutdown switch closed the session on purpose; never queue
             // a reconnect or expiry job while connections are suspended.
-            (incoming + outgoing).forEach { closeStreamHandle(it, "connections suspended") }
+            contactStreams.forEach {
+                resetStreamHandle(it, "connections suspended", notifyApp = !it.state.isLocalClosed)
+            }
             connections.setReachability(contactId, Reachability.UNREACHABLE)
             refresh()
             notifyAppConnectionType(contactId)
@@ -4856,8 +5142,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (incoming.isNotEmpty()) scheduleInboundExpiry(contactId)
         if (outgoing.isNotEmpty()) scheduleRebind(contactId)
         if (incoming.isNotEmpty() || outgoing.isNotEmpty()) {
-            // The virtual streams still exist, but there is no physical path
-            // right now. Report that honestly instead of claiming reachable.
+            // The virtual connections still exist, but there is no physical
+            // path right now. Report that honestly instead of claiming reachable.
             connections.setReachability(contactId, Reachability.CONNECTING)
         } else {
             val replacement = connections.find(contactId)
@@ -4871,8 +5157,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
-     * Inbound streams wait for the peer to reopen them on a new path. If no
-     * path is found, they close after the same grace period as outbound ones.
+     * Inbound connections wait for the peer to reopen them on a new path. If
+     * no path is found, they reset after the same grace period as outbound ones.
      */
     private fun scheduleInboundExpiry(contactId: String) {
         if (connectionsSuspended) return
@@ -4886,7 +5172,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                                 it.connection == null &&
                                 it.unboundSinceEpochMs > 0L
                         }
-                        .forEach { closeStreamHandle(it, "contact unreachable") }
+                        .forEach {
+                            resetStreamHandle(it, "contact unreachable", notifyApp = !it.state.isLocalClosed)
+                        }
                     if (streams.values.none { it.contactId == contactId }) {
                         if (connections.find(contactId) == null) {
                             connections.disconnect(contactId, "contact unreachable")
@@ -4907,9 +5195,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
-     * Reattaches every outbound virtual stream to a fresh physical session and
-     * replays bytes that were written while the path was down. Applications
-     * keep the same stream ID and reader throughout.
+     * Reattaches every outbound virtual connection to a fresh physical session
+     * and replays bytes that were written while the path was down. Applications
+     * keep the same handle and reader throughout.
      */
     private fun scheduleRebind(contactId: String) {
         if (connectionsSuspended) return
@@ -4924,7 +5212,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                             }.getOrNull()
                         if (connection != null && connection.isAlive()) {
                             val unbound = streams.values.filter {
-                                it.contactId == contactId && !it.incoming && it.connection == null
+                                it.contactId == contactId && !it.incoming &&
+                                    it.connection == null && !it.state.isReset
                             }
                             if (unbound.isEmpty()) {
                                 connections.setReachability(contactId, Reachability.REACHABLE)
@@ -4936,18 +5225,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                                 val opened = runCatching {
                                     connection.openRemoteStream(
                                         handle.appId,
-                                        handle.streamName,
                                         handle.token,
                                     ) { id ->
-                                        // Map the new stream before the peer
-                                        // accepts it: the peer replays its
-                                        // unacknowledged bytes immediately,
-                                        // and those frames arrive before this
-                                        // call returns. Without the mapping
-                                        // they would be dropped and the first
-                                        // delivered frame would look like a
-                                        // hole, closing a live call.
                                         allocated = id
+                                        // Map before the peer can replay: early
+                                        // frames are accepted and de-duplicated
+                                        // by offset before this call returns.
                                         streamsByRemote[RemoteStreamKey(connection, id)] = handle
                                     }
                                 }
@@ -4956,28 +5239,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                                     if (allocated > 0) {
                                         streamsByRemote.remove(
                                             RemoteStreamKey(connection, allocated),
+                                            handle,
                                         )
+                                        if (connection.isAlive()) {
+                                            runCatching { connection.sendReset(allocated) }
+                                        }
                                     }
                                     continue
                                 }
-                                // Bind and replay under the handle lock so a
-                                // concurrent app write cannot jump ahead of
-                                // the replay and look like a gap.
-                                synchronized(handle) {
-                                    handle.connection = connection
-                                    handle.remoteStreamId = remote
-                                    streamsByRemote[RemoteStreamKey(connection, remote)] = handle
-                                    handle.replayWrites().forEach { chunk ->
-                                        if (connection.isAlive()) {
-                                            sendChunks(
-                                                connection,
-                                                remote,
-                                                chunk.data,
-                                                chunk.offset,
-                                            )
-                                        }
-                                    }
-                                }
+                                if (!bindAndReplay(handle, connection, remote)) continue
                                 log("stream: #${handle.globalId} resumed on ${connection.transport.label}")
                             }
                             if (streams.values.none {
@@ -4992,10 +5262,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                         delay(1_000)
                     }
                     // Every path has failed for long enough that the app must
-                    // see the stream close, exactly as a socket would.
+                    // see the connection reset, exactly as a socket would.
                     streams.values
-                        .filter { it.contactId == contactId && !it.incoming }
-                        .forEach { closeStreamHandle(it, "contact unreachable") }
+                        .filter {
+                            it.contactId == contactId && !it.incoming &&
+                                it.connection == null
+                        }
+                        .forEach {
+                            resetStreamHandle(it, "contact unreachable", notifyApp = !it.state.isLocalClosed)
+                        }
                     if (streams.values.none { it.contactId == contactId }) {
                         connections.disconnect(contactId, "contact unreachable")
                     }
@@ -5008,21 +5283,37 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
-    private fun closeStreamHandle(handle: StreamHandle, reason: String) {
-        streams.remove(handle.globalId)
-        handle.connection?.let { connection ->
-            streamsByRemote.remove(RemoteStreamKey(connection, handle.remoteStreamId))
-            // Tell the peer while the link is still there, so a stream that
-            // fails locally (data gap, overflow, removal) does not leave the
-            // other app believing the stream is alive.
-            if (connection.isAlive()) {
-                runCatching { connection.closeRemoteStream(handle.remoteStreamId) }
+    /**
+     * Aborts a connection: buffered data is discarded immediately, blocked
+     * operations wake, and the peer receives RST so its side fails too.
+     */
+    private fun resetStreamHandle(
+        handle: StreamHandle,
+        reason: String,
+        notifyPeer: Boolean = true,
+        notifyApp: Boolean = true,
+    ) {
+        val wasLocalClosed = handle.state.isLocalClosed
+        val wasActive = streams.remove(handle.globalId, handle)
+        handle.state.receiveReset()
+        streamsByRemote.keys.filter { streamsByRemote[it] === handle }.forEach {
+            streamsByRemote.remove(it)
+        }
+        synchronized(handle.sendLock) {
+            val connection = handle.connection
+            val remote = handle.remoteStreamId
+            handle.connection = null
+            handle.remoteStreamId = -1
+            if (notifyPeer && connection != null && remote > 0 && connection.isAlive()) {
+                runCatching { connection.sendReset(remote) }
             }
         }
-        handle.clearWrites()
-        handle.buffer.close(reason)
-        callbacks[handle.appId]?.callback?.onStreamClosed(handle.globalId, reason)
+        if (!wasActive) return
+        if (notifyApp && !wasLocalClosed) {
+            callbacks[handle.appId]?.callback?.onConnectionReset(handle.globalId)
+        }
         log("stream: #${handle.globalId} closed ($reason)")
+        refresh()
         notifyAppConnectionType(handle.contactId)
     }
 
@@ -5276,6 +5567,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         const val STREAM_UNKNOWN = -1
         const val STREAM_CLOSED = -2
         const val MAX_CHUNK = 128 * 1024
+
+        /**
+         * Coalesce application-read ACKs while unread bytes remain buffered so
+         * a byte-at-a-time reader cannot exceed the peer's frame-rate limit
+         * with one ACK per byte. Draining the buffer, window close, shutdown
+         * and failover paths still acknowledge promptly.
+         */
+        const val ACK_BATCH_BYTES = 32 * 1024
         private const val APP_LINK_TTL_MS = 30L * 60_000
         private const val MAX_STREAMS_PER_CONTACT = 64
         private const val MAX_REPLAY_BYTES = 2 * 1024 * 1024

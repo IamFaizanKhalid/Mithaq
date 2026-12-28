@@ -2,15 +2,16 @@
 
 Mithaq is an application-agnostic peer-to-peer connectivity platform. It owns
 identity, contacts, discovery, connection management, transport selection,
-application registration/availability, reachability on request, and generic
-virtual streams. It never interprets, stores, or acknowledges application data.
+application registration/availability, reachability on request, and
+socket-equivalent virtual connections. It never interprets, stores, or
+acknowledges application data.
 
 ## Modules
 
 | Module | Public | Responsibility |
 |---|---|---|
-| `:sdk` | **yes** | AIDL contract, client helper, API constants. Apache-2.0. |
-| `:core` | no | Identity, contacts, discovery, transports, Noise sessions, streams. |
+| `:sdk` | **yes** | AIDL contract, socket-equivalent client SDK, API constants. Apache-2.0. |
+| `:core` | no | Identity, contacts, discovery, transports, Noise sessions, virtual connections. |
 | `:app` | no | Compose UI and the exported bound service. |
 
 Applications depend only on `:sdk`. `:sdk` has no dependency on `:core`, and no
@@ -31,8 +32,8 @@ Iroh        IrohTransport (QUIC; direct or selected relays, mapped UDP port)
             → DuplexChannel
             → Noise_IK_25519_ChaChaPoly_BLAKE2s (prologue: MTHQ|v1|suite1|initiator|responder)
             → EncryptedFrameCodec (length-prefixed encrypted records)
-            → PeerConnection (HELLO / AVAILABILITY / OPEN / OPEN_ACK / OPEN_REJECT / DATA / CLOSE / ERROR)
-            → MithaqEngine stream buffers → AIDL
+            → PeerConnection (HELLO / AVAILABILITY / OPEN / OPEN_ACK / OPEN_REJECT / DATA / ACK / FIN / RST / ERROR)
+            → MithaqEngine connection state and receive windows → AIDL
 ```
 
 No socket or Noise type escapes a transport adapter. `MithaqEngine` is a
@@ -247,8 +248,8 @@ no root/device split.
   direct paths only, but saved tickets and Fresh addresses (DHT) still try
   direct Iroh candidates. When Relay signaling is on, the selected relays only
   introduce the two devices so they can try a direct path; a relay-selected
-  connection is kept open only while hole punching runs, and the Mithaq stream
-  is not opened or read until a direct IP path is selected. A live path that
+  connection is kept open only while hole punching runs, and the Mithaq
+  connection is not opened or read until a direct IP path is selected. A live path that
   later falls back to a relay is closed when Relay traffic is off. When Relay
   signaling is also off, the endpoint binds with relays disabled and dial
   targets carry direct addresses only. Relay signaling is on by default and
@@ -417,7 +418,7 @@ no root/device split.
 
 - A single switch, on by default, allows Wi-Fi Direct without requiring a
   shared access point. The group owner opens the same TCP listener; both sides
-  then run the ordinary Noise handshake and virtual streams.
+  then run the ordinary Noise handshake and virtual connections.
 - Group formation asks for a 5 GHz group when the phone supports it, and a
   6 GHz group on Android 16+ when supported, so the path avoids the crowded
   2.4 GHz band. Unsupported devices keep the framework's automatic choice.
@@ -453,7 +454,7 @@ no root/device split.
   not the full network picker), dials the host, and sends the usual contact
   request.
 - The guest process stays bound to the hotspot for a few minutes so the
-  handshake and first streams can open, then returns to its normal network.
+  handshake and first connections can open, then returns to its normal network.
 - The hotspot and Wi-Fi Direct compete for the same radio on phones without
   AP+STA concurrency. Starting a hotspot asks Mithaq to release its own
   recorded Wi-Fi Direct group and waits for the framework to confirm; a group
@@ -474,18 +475,18 @@ no root/device split.
   decides which live link carries traffic, so the first path to answer is not
   necessarily the one that stays active.
 - Paths are ranked by speed and capability, not simply local-over-internet.
-  With an application stream active the order is Wi-Fi (70) > Wi-Fi Aware (60)
-  > Wi-Fi Direct (50) > direct Iroh (40) > TCP (30) > Relay (25) > Bluetooth
-  (15). Without a stream, only Relay and Bluetooth trade places: Bluetooth (20)
+  With an application connection active the order is Wi-Fi (70) > Wi-Fi Aware
+  (60) > Wi-Fi Direct (50) > direct Iroh (40) > TCP (30) > Relay (25) >
+  Bluetooth (15). Without one, only Relay and Bluetooth trade places: Bluetooth (20)
   is preferred over spending relay bandwidth, while Iroh and TCP still outrank
   Bluetooth. Every LAN path outranks every internet path, so a peer on Iroh or
   Relay keeps looking for a shared Wi-Fi network or a P2P Wi-Fi link.
 - Bluetooth is never allowed to supersede an active internet path while a
-  stream is open, and a routed path may supersede an active Bluetooth link as
-  soon as it is available. A warm relay and direct Iroh backup are kept while
-  an internet stream runs so a route change becomes a rebind rather than a cold
-  dial; `reviewStreamPaths` promotes the best warm standby after a stream has
-  stayed open briefly.
+  connection is open, and a routed path may supersede an active Bluetooth link
+  as soon as it is available. A warm relay and direct Iroh backup are kept
+  while an internet connection runs so a route change becomes a rebind rather
+  than a cold dial; `reviewStreamPaths` promotes the best warm standby after a
+  connection has stayed open briefly.
 - No active session is treated as final. Every slower local or internet link
   keeps probing for a shared Wi-Fi network (the only path above Wi-Fi Direct),
   and Wi-Fi Direct is tried for Bluetooth, Iroh and Relay sessions even without
@@ -497,13 +498,16 @@ no root/device split.
   closed; the lexicographically smaller ContactID keeps its outbound
   connection. This prevents two simultaneous dials from leaving two active
   sessions or a same-transport standby fighting the winner.
-- A stream is reopened by token across a path change. `closeStreamHandle`
-  sends `CLOSE` to the peer while the link is still alive, so a local failure
-  (data gap, overflow, removal) closes the matching stream on the other side
-  instead of leaving it active. The connection-type hint reports `none` while
-  any stream for the contact is unbound; it returns to direct or relayed only
-  after the stream is attached to a live path, which lets both call apps enter
-  and leave reconnect together.
+- A connection is reopened by token across a path change, replaying every
+  unacknowledged chunk and resending a pending FIN in order. A local failure
+  (data gap, contact removal, revocation, shutdown switch, expired failover)
+  resets the connection handle (`resetStreamHandle`), sending `RST` while a
+  path is still alive so the matching connection fails on the other side
+  instead of staying active.
+  For internal UI diagnostics the connection-type hint reports `none` while
+  any connection for the contact is unbound; it returns to direct or relayed
+  only after the connection is attached to a live path. The public SDK does
+  not expose transport type; path changes are transparent to applications.
 
 ### Authentication and session admission
 
@@ -523,7 +527,8 @@ no root/device split.
   mismatch closes the connection. This is a cheap cross-check on top of the
   Noise transcript.
 - Application frames are accepted only after the connection is adopted, and a
-  virtual stream is opened only for a registered app ID.
+  new virtual connection is opened only for an approved app that is
+  registered and listening.
 
 ### Contact requests and approval
 
@@ -533,8 +538,8 @@ no root/device split.
   pendingIncoming=true` and shows it under "Connection requests" with
   **Allow** and **Block**. A local notification is posted when permission is
   granted.
-- Nothing is shared before approval: `AVAILABILITY`, stream opens, and
-  incoming stream requests are rejected while a contact is unapproved. The
+- Nothing is shared before approval: `AVAILABILITY`, connection opens, and
+  incoming connection requests are rejected while a contact is unapproved. The
   requester sees "Waiting for approval"; the recipient sees "Wants to
   connect". Contacts restored without identity are `unpaired` and rejected on
   inbound until they pair again.
@@ -568,17 +573,31 @@ responder one DH. Mithaq therefore rejects it cheaply:
   source host; excess connections are closed before Noise. Unknown sessions
   that never send a contact request are closed after 12 s.
 - Each connection accepts at most 1,000 frames/s; exceeding the window closes
-  the connection. A contact is limited to 64 concurrent streams.
+  the connection. A contact is limited to 64 concurrent virtual connections.
 - Rejections are logged and the socket is closed.
 
-### Virtual streams
+### Virtual connections
 
-- Stream IDs are per connection; the dialer uses odd IDs, the responder even
-  IDs. `OPEN` carries `{appId, streamName}`, `OPEN_ACK`/`OPEN_REJECT` complete
-  the open, `DATA` carries opaque bytes, `CLOSE` ends the stream.
-- Each stream has a bounded (2 MiB) ordered buffer with back-pressure. Overflow
-  closes the stream instead of growing without bound.
-- `AVAILABILITY` advertises the registered app IDs to the peer.
+- Device IDs are addresses and the calling package is the connection's
+  implicit port. A registered application opens its port by listening; stopping
+  listening refuses new arrivals while existing connections stay alive,
+  including across failover.
+- Stream IDs are per physical connection; the dialer uses odd IDs, the responder
+  even IDs. `OPEN` carries `{appId, token}`, `OPEN_ACK`/`OPEN_REJECT` complete
+  the open, `DATA` carries opaque bytes at a byte offset, `ACK` reports bytes
+  consumed by the receiving application, and `FIN` closes one direction
+  gracefully. `RST` aborts both directions and discards buffered bytes.
+- Each connection is an ordered, duplicate-free byte stream with independent
+  output and input shutdown. A sender blocks when its unacknowledged bytes
+  reach the receiver's 256 KiB window; bytes are never silently dropped. The
+  receiver acknowledges only bytes the application read or explicitly
+  discarded, so an unread buffer back-pressures the writer.
+- Unacknowledged chunks are retained for replay across a path change together
+  with pending FIN/RST state. Half-closed directions survive failover; only
+  after every path fails for the rebind window does the connection reset.
+- A graceful local close delivers accepted writes and FIN; unread inbound data
+  is acknowledged and discarded rather than turned into a reset.
+- `AVAILABILITY` advertises approved app IDs that are currently listening.
 - Simultaneous dials are resolved deterministically: the better transport
   wins; between links of the same kind the lexicographically smaller
   ContactID keeps its outbound connection and the duplicate loser is closed on
@@ -587,16 +606,15 @@ responder one DH. Mithaq therefore rejects it cheaply:
 ### Application access
 
 - A registered application starts as **pending**. Mithaq shows it in the Apps
-  tab with an **Allow** action; until the user allows it, `listContacts` is not
-  read by well-behaved clients, `openStream` is refused, incoming streams are
-  rejected, and the app is not advertised in `AVAILABILITY`.
-- Revoking an application closes its open streams and persists the denial.
+  tab with an **Allow** action; until the user allows it, contact and identity
+  calls are empty, `connect` is refused with `SecurityException`/error, incoming
+  connections are rejected, and the app is not advertised in `AVAILABILITY`.
+- Revoking an application resets its open connections and persists the denial.
   Allowing it again restores access and notifies the live callback.
 - Approval is per app ID and is stored in Mithaq preferences. Apps are not
   granted access by merely binding to the service.
 - While the universal shutdown switch is on, an approved app's service state is
-  reported as `suspended` (`APP_STATE_SUSPENDED = 3`) and stream opens are
-  refused.
+  reported as `suspended` (`APP_STATE_SUSPENDED = 3`) and connections reset.
 
 ### Updates
 
@@ -639,14 +657,14 @@ responder one DH. Mithaq therefore rejects it cheaply:
 - The power icon beside the QR action is a persistent, process-wide switch
   stored in engine preferences as `connectionsSuspended` and exposed in
   `EngineSnapshot`. Tapping it while active shows a short confirmation; turning
-  it on immediately closes every app stream and peer session, then cancels
+  it on immediately closes every app connection and peer session, then cancels
   reconnect, reachability, rebind, rotation-sync, endpoint-publish, transport
   monitor, NAT/STUN and MithaqDrop jobs and stops LAN discovery, TCP/BLE/Wi-Fi
   Direct/Wi-Fi Aware listeners, Iroh/relays/DHT, NAT mappings, hotspot sharing
   and the MithaqDrop scan.
 - While suspended, the engine and connection manager refuse reachability
   probes, dials, pairing codes, invite/hotspot joins, nearby adds, scans,
-  diagnostics and app stream opens; app service state is `suspended` and
+  diagnostics and app connections; app service state is `suspended` and
   reachability is reported unreachable. The UI keeps existing contacts and
   settings visible and shows a persistent "Connections suspended" banner plus a
   tinted top-bar icon.
@@ -688,30 +706,48 @@ polling timers, background jobs or persistent counters.
 ## AIDL contract (API version 1)
 
 `IMithaqService` exposes application registration/approval state, identity,
-the contact list, reachability request/get, a connection-type hint, and stream
-open/write/read/close. The calling package identifies the application, so no
-app ID is trusted from the caller. Lists and contact views are JSON arrays so
-the surface stays stable while fields are added. API version is 1.
+the approved contact phonebook, reachability request/get, listener start/stop,
+and connection handle operations `connect`, `readConnection`,
+`writeConnection`, `shutdownOutput`, `shutdownInput`, `closeConnection` and
+`available`. The calling package identifies both the application and its
+implicit port; no app ID is supplied by the caller. Operations that return data
+plus status use the small `MithaqResult` parcelable. Contacts and devices are
+returned as a filtered JSON phonebook containing only approved contacts:
+`{id, name, devices: [{id, name, kind?, available}]}`. Pending, blocked,
+removed, mismatched and unpaired entries and all internal endpoints,
+diagnostics and transport types stay inside Mithaq.
 
-API version 1 is **frozen for Mithaq v1**; see [`V1.md`](V1.md). Binder
-transaction IDs follow declaration order, so new methods go only at the end of
-the interface. Inserting one earlier hands its slot to an existing call from an
-already-installed app: a stray `writeStream` then lands in `openStream` with a
-byte count where a contact ID belongs, and the stream silently fails. An
-incompatible change requires a new API version, not a v1 edit.
+API version 1 is the Mithaq v1 contract; see [`V1.md`](V1.md). New binder
+methods go only at the end of the interface, because transaction IDs follow
+declaration order. Incompatible changes require a new API version, not a v1
+edit.
 
-`IMithaqCallback` delivers service state, incoming streams, stream closure,
-contact reachability changes and direct/relayed type changes. Application
-state is `0` registered, `1` unavailable, `2` pending approval, or `3`
-suspended by the universal shutdown switch. The hint is
-deliberately small: `0` none, `1` direct (local Wi-Fi, Wi-Fi Direct,
-Bluetooth or direct Iroh), `2` relayed. It says nothing about encryption, and the
-type can change mid-session, so apps must react to the callback rather than
-cache the value. During path failover the hint drops to `none` while any stream
-for that contact is unbound and is reported again only after the stream is
-reopened on a live path (or closed), so apps can enter reconnect even when the
-replacement session has the same direct/relayed kind. Callbacks run on binder
-threads and must not block.
+`IMithaqCallback` delivers service state, incoming connections (handle plus
+device ID), connection resets and approved-device reachability changes.
+Application state is `0` registered, `1` unavailable, `2` pending approval, or
+`3` suspended by the universal shutdown switch. There is deliberately no
+transport-type callback or public stream ID or name: path changes and
+repacketization are invisible to applications. Callbacks run on binder threads
+and must not block.
+
+The public SDK in `:sdk` maps this handle surface onto a blocking
+socket-equivalent `Connection`: blocking `read`/`write`/`flush`/`close`,
+`InputStream`/`OutputStream`, read timeout, `shutdownOutput` (FIN awaiting
+EOF after buffered bytes) and `shutdownInput` (discard inbound direction).
+Errors follow standard Java meanings: `UnknownHostException` for unknown,
+malformed, blocked or non-contact device IDs; `ConnectException` when the peer
+application is not listening; `NoRouteToHostException` when no path exists in
+the connect window; `SocketTimeoutException` for connect or read timeouts;
+`SocketException("Connection reset")` for peer RST, contact removal/block,
+shutdown switch, revocation or exhausted failover;
+`SocketException("Socket closed")` after local close;
+`SocketException("Broken pipe")` on writes after reset or output shutdown;
+plain EOF as `read() == -1`; and `SecurityException` when the calling app is
+not approved or connections are suspended.
+
+Unlike TCP, a transient physical path change does not break a Mithaq
+connection: it resumes in place on another transport. TCP options such as
+Nagle, keepalive tuning, SO_LINGER, urgent data and multicast are not modelled.
 
 ## v1 status
 
@@ -721,7 +757,7 @@ contacts, unpaired contacts and unsynced-contact key tracking, invite codes,
 contact
 exchange, on-demand LAN discovery over broadcast, IPv6 multicast and mDNS,
 authenticated Noise sessions with post-restore key announcement payloads,
-reachability, app registration, availability broadcast, virtual streams,
+reachability, app registration, availability broadcast, virtual connections,
 Bluetooth L2CAP with RFCOMM fallback and long-range scanning, Wi-Fi Aware,
 Wi-Fi Direct on a preferred high band, a local-only hotspot joined by QR,
 Iroh internet paths with optional relays and a mapped UDP port, signed
@@ -733,6 +769,6 @@ diagnostics, activity log).
 
 Future tasks are explicitly out of v1 scope: My devices, multi-hop routing
 across non-adjacent peers, persistent availability sync across restarts,
-per-app stream quotas, per-app network permissions, dependent-app settings
+per-app connection quotas, per-app network permissions, dependent-app settings
 blobs, NFC MithaqDrop, and Mithaq Find. See [`FUTURE.md`](FUTURE.md) and
 [`IDEAS.md`](IDEAS.md).

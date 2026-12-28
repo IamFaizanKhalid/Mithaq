@@ -14,7 +14,7 @@ object FrameType {
     const val OPEN_ACK = 3
     const val OPEN_REJECT = 4
     const val DATA = 5
-    const val CLOSE = 6
+    // 6 was the old one-way CLOSE frame. Each direction now has FIN, and RST aborts.
     const val AVAILABILITY = 7
     const val ERROR = 8
     const val CONTACT_REQUEST = 9
@@ -25,6 +25,12 @@ object FrameType {
     const val ENDPOINT_INFO = 14
     const val ACK = 15
     const val CONTACT_REMOVED = 16
+
+    /** Half-close: the sender will not write any more bytes on this stream. */
+    const val FIN = 17
+
+    /** Abort: the connection fails and buffered bytes are discarded. */
+    const val RST = 18
 }
 
 /**

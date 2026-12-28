@@ -3005,7 +3005,6 @@ class ConnectionManager(
         connection: PeerConnection,
         remoteStreamId: Int,
         appId: String,
-        streamName: String,
         token: Long,
     ): Boolean {
         val contact = contacts.get(connection.contactId)
@@ -3013,7 +3012,7 @@ class ConnectionManager(
             host.onLog("stream: rejected ${connection.contactId}/$appId (not approved)")
             return false
         }
-        return host.onIncomingStream(connection, remoteStreamId, appId, streamName, token)
+        return host.onIncomingStream(connection, remoteStreamId, appId, token)
     }
 
     override fun onStreamData(
@@ -3029,8 +3028,11 @@ class ConnectionManager(
         offset: Long,
     ) = host.onStreamAck(connection, remoteStreamId, offset)
 
-    override fun onStreamClosed(connection: PeerConnection, remoteStreamId: Int, reason: String?) =
-        host.onStreamClosed(connection, remoteStreamId, reason)
+    override fun onStreamFin(connection: PeerConnection, remoteStreamId: Int) =
+        host.onStreamFin(connection, remoteStreamId)
+
+    override fun onStreamReset(connection: PeerConnection, remoteStreamId: Int, reason: String?) =
+        host.onStreamReset(connection, remoteStreamId, reason)
 
     override fun onAvailability(contactId: String, apps: List<String>) {
         val contact = contacts.get(contactId)

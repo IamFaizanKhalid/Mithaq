@@ -17,69 +17,9 @@ import com.iamfaizankhalid.mithaq.core.transport.DuplexChannel
 import com.iamfaizankhalid.mithaq.core.transport.IrohChannel
 import org.json.JSONArray
 import java.io.EOFException
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
-
-/** Ordered bytes for one virtual stream, with back-pressure and explicit close. */
-class StreamBuffer(private val maximumBytes: Int = 2 * 1024 * 1024) {
-    private val lock = Object()
-    private val chunks = ArrayDeque<ByteArray>()
-    private var buffered = 0
-    private var closed = false
-    private var closeReason: String? = null
-    private var dropped = false
-
-    fun push(data: ByteArray) {
-        synchronized(lock) {
-            if (closed || dropped) return
-            if (buffered + data.size > maximumBytes) {
-                dropped = true
-                closed = true
-                closeReason = "stream buffer overflow"
-                chunks.clear()
-                buffered = 0
-                lock.notifyAll()
-                return
-            }
-            chunks.addLast(data)
-            buffered += data.size
-            lock.notifyAll()
-        }
-    }
-
-    fun close(reason: String? = null) {
-        synchronized(lock) {
-            if (closed) return
-            closed = true
-            closeReason = reason
-            lock.notifyAll()
-        }
-    }
-
-    val isDropped: Boolean get() = synchronized(lock) { dropped }
-
-    fun read(maxBytes: Int, timeoutMs: Long): ByteArray? {
-        synchronized(lock) {
-            val deadline = System.currentTimeMillis() + timeoutMs
-            while (chunks.isEmpty() && !closed) {
-                val remaining = deadline - System.currentTimeMillis()
-                if (remaining <= 0) return null
-                lock.wait(remaining.coerceAtMost(250))
-            }
-            if (chunks.isEmpty()) return null
-            val first = chunks.removeFirst()
-            if (first.size <= maxBytes) {
-                buffered -= first.size
-                return first
-            }
-            val head = first.copyOfRange(0, maxBytes)
-            val tail = first.copyOfRange(maxBytes, first.size)
-            chunks.addFirst(tail)
-            buffered -= maxBytes
-            return head
-        }
-    }
-}
 
 interface PeerConnectionHost {
     /** Returns false when no application accepts the stream. */
@@ -87,13 +27,13 @@ interface PeerConnectionHost {
         connection: PeerConnection,
         remoteStreamId: Int,
         appId: String,
-        streamName: String,
         token: Long,
     ): Boolean
 
     fun onStreamData(connection: PeerConnection, remoteStreamId: Int, offset: Long, data: ByteArray)
     fun onStreamAck(connection: PeerConnection, remoteStreamId: Int, offset: Long) = Unit
-    fun onStreamClosed(connection: PeerConnection, remoteStreamId: Int, reason: String?)
+    fun onStreamFin(connection: PeerConnection, remoteStreamId: Int)
+    fun onStreamReset(connection: PeerConnection, remoteStreamId: Int, reason: String?)
     fun onAvailability(contactId: String, apps: List<String>)
     fun onConnectionClosed(connection: PeerConnection, reason: String)
 
@@ -191,8 +131,7 @@ class PeerConnection(
     private val codec = codec
     private val writeLock = Any()
     private val nextStreamId = AtomicInteger(if (initiatedLocally) 1 else 2)
-    private val pendingOpens = ConcurrentHashMap<Int, CompletableDeferred<Boolean>>()
-    private val streams = ConcurrentHashMap<Int, StreamBuffer>()
+    private val pendingOpens = ConcurrentHashMap<Int, CompletableDeferred<OpenAnswer>>()
     @Volatile
     private var alive = true
     @Volatile
@@ -299,55 +238,66 @@ class PeerConnection(
     fun sendContactRemoved(): Boolean =
         write(FrameType.CONTACT_REMOVED, 0, ByteArray(0))
 
+    /**
+     * Opens one virtual connection on this physical session. The caller may
+     * observe [OpenFailure.REJECTED] when the peer application is not listening,
+     * [OpenFailure.DISCONNECTED] when the session died, or
+     * [OpenFailure.TIMED_OUT] when no answer arrived in the connect window.
+     */
     suspend fun openRemoteStream(
         appId: String,
-        streamName: String,
         token: Long,
         timeoutMs: Long = 8_000,
         onAllocated: ((Int) -> Unit)? = null,
     ): Int {
-        check(alive) { "connection is closed" }
+        if (!alive) throw StreamOpenException(OpenFailure.DISCONNECTED)
         val streamId = nextStreamId.getAndAdd(2)
         // Let the caller map the stream before the peer can answer. A resumed
         // stream is replayed by the peer as soon as it accepts the open, and
         // those frames arrive before the acknowledgement this call waits for.
         onAllocated?.invoke(streamId)
-        val ack = CompletableDeferred<Boolean>()
+        val ack = CompletableDeferred<OpenAnswer>()
         pendingOpens[streamId] = ack
-        val name = streamName.toByteArray(Charsets.UTF_8)
         val app = appId.toByteArray(Charsets.UTF_8)
-        val payload = ByteArray(2 + app.size + name.size + 8)
+        val payload = ByteArray(2 + app.size + 8)
         payload[0] = (app.size ushr 8).toByte()
         payload[1] = app.size.toByte()
         app.copyInto(payload, 2)
-        name.copyInto(payload, 2 + app.size)
         for (i in 0 until 8) {
-            payload[2 + app.size + name.size + i] = (token ushr (56 - i * 8)).toByte()
+            payload[2 + app.size + i] = (token ushr (56 - i * 8)).toByte()
         }
-        write(FrameType.OPEN, streamId, payload)
-        val accepted = try {
-            withTimeoutOrNull(timeoutMs) { ack.await() }
+        if (!write(FrameType.OPEN, streamId, payload)) {
+            pendingOpens.remove(streamId)
+            throw StreamOpenException(OpenFailure.DISCONNECTED)
+        }
+        val answer = try {
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) { ack.await() }
         } finally {
             pendingOpens.remove(streamId)
         }
-        if (accepted != true) {
-            throw IllegalStateException("peer did not accept the stream")
+        when (answer) {
+            OpenAnswer.ACCEPTED -> return streamId
+            OpenAnswer.REJECTED -> throw StreamOpenException(OpenFailure.REJECTED)
+            OpenAnswer.CLOSED -> throw StreamOpenException(OpenFailure.DISCONNECTED)
+            null -> throw StreamOpenException(OpenFailure.TIMED_OUT)
         }
-        return streamId
     }
 
-    fun sendData(remoteStreamId: Int, offset: Long, data: ByteArray) {
+    /** Returns false when the transport could not accept the frame. */
+    fun sendData(remoteStreamId: Int, offset: Long, data: ByteArray): Boolean =
         write(FrameType.DATA, remoteStreamId, data, offset)
-    }
 
-    /** Tells the peer how many stream bytes we have safely buffered. */
-    fun sendAck(remoteStreamId: Int, offset: Long) {
+    /** Tells the peer how many stream bytes the application has consumed. */
+    fun sendAck(remoteStreamId: Int, offset: Long): Boolean =
         write(FrameType.ACK, remoteStreamId, ByteArray(0), offset)
-    }
 
-    fun closeRemoteStream(remoteStreamId: Int) {
-        runCatching { write(FrameType.CLOSE, remoteStreamId, ByteArray(0)) }
-    }
+    /** Half-close: no more bytes will follow in this direction. */
+    fun sendFin(remoteStreamId: Int): Boolean =
+        write(FrameType.FIN, remoteStreamId, ByteArray(0))
+
+    /** Abort: the peer discards buffered bytes and fails the connection. */
+    fun sendReset(remoteStreamId: Int): Boolean =
+        write(FrameType.RST, remoteStreamId, ByteArray(0))
 
     private fun write(type: Int, streamId: Int, payload: ByteArray, offset: Long = 0L): Boolean {
         if (!alive) return false
@@ -394,8 +344,8 @@ class PeerConnection(
                         host.onAvailability(contactId, remoteApps)
                     }
                     FrameType.OPEN -> handleOpen(frame)
-                    FrameType.OPEN_ACK -> pendingOpens.remove(frame.streamId)?.complete(true)
-                    FrameType.OPEN_REJECT -> pendingOpens.remove(frame.streamId)?.complete(false)
+                    FrameType.OPEN_ACK -> pendingOpens.remove(frame.streamId)?.complete(OpenAnswer.ACCEPTED)
+                    FrameType.OPEN_REJECT -> pendingOpens.remove(frame.streamId)?.complete(OpenAnswer.REJECTED)
                     FrameType.DATA -> host.onStreamData(
                         this,
                         frame.streamId,
@@ -403,7 +353,8 @@ class PeerConnection(
                         frame.payload,
                     )
                     FrameType.ACK -> host.onStreamAck(this, frame.streamId, frame.offset)
-                    FrameType.CLOSE -> host.onStreamClosed(this, frame.streamId, null)
+                    FrameType.FIN -> host.onStreamFin(this, frame.streamId)
+                    FrameType.RST -> host.onStreamReset(this, frame.streamId, null)
                     FrameType.CONTACT_REQUEST -> host.onContactRequest(this, frame.payload)
                     FrameType.CONTACT_RESPONSE -> host.onContactResponse(this, frame.payload)
                     FrameType.CONTACT_CHALLENGE -> host.onContactChallenge(this, frame.payload)
@@ -451,23 +402,16 @@ class PeerConnection(
         }
         val appSize = ((frame.payload[0].toInt() and 0xff) shl 8) or
             (frame.payload[1].toInt() and 0xff)
-        if (appSize <= 0 || frame.payload.size < 2 + appSize + 8) {
+        if (appSize <= 0 || frame.payload.size != 2 + appSize + 8) {
             write(FrameType.OPEN_REJECT, frame.streamId, "malformed open".toByteArray())
             return
         }
         val appId = String(frame.payload, 2, appSize, Charsets.UTF_8)
-        val nameEnd = frame.payload.size - 8
-        val streamName = String(
-            frame.payload,
-            2 + appSize,
-            nameEnd - 2 - appSize,
-            Charsets.UTF_8,
-        )
         var token = 0L
-        for (i in nameEnd until frame.payload.size) {
+        for (i in 2 + appSize until frame.payload.size) {
             token = (token shl 8) or (frame.payload[i].toLong() and 0xff)
         }
-        val accepted = host.onIncomingStream(this, frame.streamId, appId, streamName, token)
+        val accepted = host.onIncomingStream(this, frame.streamId, appId, token)
         if (accepted) {
             write(FrameType.OPEN_ACK, frame.streamId, ByteArray(0))
         } else {
@@ -478,13 +422,20 @@ class PeerConnection(
     fun close(reason: String) {
         if (!alive) return
         alive = false
-        pendingOpens.values.forEach { it.complete(false) }
+        pendingOpens.values.forEach { it.complete(OpenAnswer.CLOSED) }
         pendingOpens.clear()
         readJob?.cancel()
         runCatching { channel.close() }
         scope.coroutineContext[Job]?.cancel()
         host.onConnectionClosed(this, reason)
     }
+
+    enum class OpenFailure { REJECTED, DISCONNECTED, TIMED_OUT }
+
+    class StreamOpenException(val failure: OpenFailure) :
+        IOException("could not open virtual connection: ${failure.name}")
+
+    private enum class OpenAnswer { ACCEPTED, REJECTED, CLOSED }
 
     companion object {
         private const val MAX_FRAMES_PER_SECOND = 1_000

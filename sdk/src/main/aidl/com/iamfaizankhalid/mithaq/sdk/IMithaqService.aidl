@@ -1,36 +1,34 @@
-// Mithaq SDK, API version 1. Frozen for Mithaq v1; see docs/V1.md.
-// New methods go at the end only; incompatible changes bump API_VERSION.
+// Mithaq SDK, API version 1. Pre-release; see docs/V1.md.
 package com.iamfaizankhalid.mithaq.sdk;
 
 import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback;
+import com.iamfaizankhalid.mithaq.sdk.MithaqResult;
 
 /**
- * Control-plane contract between a registered application and Mithaq.
+ * Control-plane contract between an application and Mithaq.
  *
- * The calling package identifies the application; Mithaq never trusts an ID
- * supplied by the caller. Streams carry opaque bytes and Mithaq never parses
- * application payloads. Lists are returned as JSON arrays so the AIDL surface
- * stays stable while entries gain fields.
+ * The calling package is the application's identity and its implicit port.
+ * Device IDs are addressed like an IP address. Virtual connections carry an
+ * ordered byte stream with half-close and receiver-window backpressure; this
+ * interface exposes handles and primitive results so the public SDK can map
+ * them onto standard Java socket semantics.
  */
 interface IMithaqService {
     int getApiVersion();
 
     /**
-     * Binds the calling package for callbacks. Access still requires the user
-     * to allow the app in Mithaq; registration alone grants nothing.
+     * Registers the calling package for callbacks and opens its port for new
+     * incoming connections. Access still requires the user to allow the app
+     * in Mithaq; registration alone grants nothing.
      */
-    void registerApplication(
-        int protocolVersion,
-        boolean discoverable,
-        IMithaqCallback callback
-    );
+    void registerApplication(IMithaqCallback callback);
 
+    /** Removes the callback, closes the port and resets live connections. */
     void unregisterApplication();
 
     /**
      * 0 = registered, 1 = unavailable, 2 = waiting for the user to allow it
-     * in Mithaq, 3 = suspended by Mithaq's universal shutdown switch. Contacts
-     * and streams are unavailable until approved.
+     * in Mithaq, 3 = suspended by Mithaq's universal shutdown switch.
      */
     int getApplicationState();
 
@@ -38,23 +36,29 @@ interface IMithaqService {
     String getContactId();
     String getDisplayName();
 
-    /** Contacts known to Mithaq, as a JSON array. */
+    /**
+     * Approved contacts as a JSON array of
+     * {id, name, devices: [{id, name, kind?, available}]}.
+     */
     String listContacts();
 
     // Reachability.
-    int requestReachability(String contactId);
-    int getReachability(String contactId);
+    int requestReachability(String deviceId);
+    int getReachability(String deviceId);
 
-    // Virtual streams. openStream and readStream may block; call them off the UI thread.
-    int openStream(String contactId, String streamName);
-    int writeStream(int streamId, in byte[] data);
-    byte[] readStream(int streamId, int maxBytes, long timeoutMs);
-    void closeStream(int streamId);
+    // Listener control. Existing connections survive stopListening.
+    void startListening();
+    void stopListening();
 
-    // New methods go at the end. Binder transaction codes follow declaration
-    // order, so inserting a method earlier silently reroutes calls from
-    // already-installed apps (for example writeStream landing in openStream).
-
-    /** 0 = no live connection, 1 = direct, 2 = relayed, for the current session. */
-    int getConnectionType(String contactId);
+    // Virtual connections. May block; call them off the UI thread.
+    /** Result status is ok or a MithaqConnectError code; handle is valid on ok. */
+    MithaqResult connect(String deviceId, long timeoutMs);
+    /** Result status is ConnectionIo; data holds bytes when ok. */
+    MithaqResult readConnection(int handle, int maxBytes, long timeoutMs);
+    /** Result status is ConnectionIo; may block while the receive window is full. */
+    int writeConnection(int handle, in byte[] data);
+    int shutdownOutput(int handle);
+    int shutdownInput(int handle);
+    void closeConnection(int handle);
+    int available(int handle);
 }

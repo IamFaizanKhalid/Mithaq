@@ -355,41 +355,39 @@ that without adding another radio control.
 
 Connections are per contact and shared by every app. Permission therefore
 cannot block the Noise session itself, or one restricted app would cut off
-every other app using the same contact. Enforce per virtual stream:
+every other app using the same contact. Enforce per virtual connection:
 
-1. **Outgoing stream:** refuse `openStream` when the current path is not
-   allowed for that app. Return a distinct `BLOCKED_BY_POLICY` result rather
-   than a timeout or an empty error.
-2. **Incoming stream:** reject the offer for a restricted app on a disallowed
-   path; do not deliver a stream ID. Rate-limit retries so a peer cannot spam
-   rejections.
-3. **Open streams:** re-check whenever the path changes. If an Iroh stream
-   migrates from Wi-Fi to cellular and the app has mobile data off, close it
-   immediately with a clear reason. A policy that only applies at open time
-   would leak data after a path change.
+1. **Outgoing connection:** refuse `connect` when the current path is not
+   allowed for that app. Fail with a distinct exception rather than a timeout
+   or an empty error.
+2. **Incoming connection:** reject the offer for a restricted app on a
+   disallowed path without delivering a connection handle. Rate-limit retries
+   so a peer cannot spam rejections.
+3. **Open connections:** re-check whenever the path changes. If an Iroh path
+   migrates from Wi-Fi to cellular and the app has mobile data off, reset the
+   connection immediately with a clear error. A policy that only applies at
+   open time would leak data after a path change.
 4. **Availability:** do not advertise an app on a path that app cannot use.
    Re-broadcast availability when the path or the app policy changes, so the
    peer does not keep trying a blocked app.
 5. **Reachability:** report per app. A contact should look reachable to an app
    only when at least one allowed path exists. Otherwise the app sees
-   connecting/unreachable and receives `BLOCKED_BY_POLICY` if it tries anyway.
+   connecting/unreachable and receives the policy error if it tries anyway.
 6. **Contact list:** keep contacts visible. Do not hide contacts based on app
    policy; apps need to know the contact exists.
 
-Policy changes take effect immediately. Apps should expect streams to close
-when the user changes a toggle or the active path changes.
+Policy changes take effect immediately. Apps should expect connections to reset
+when the user changes a toggle or the active path changes to a disallowed one.
 
 ### SDK impact
 
 - No new transport, address or relay details are exposed to apps. The policy
   stays inside Mithaq.
-- Add a stream-open result code (for example `BLOCKED_BY_POLICY`) so the app
-  can explain the failure.
-- `getConnectionType` and `onConnectionTypeChanged` remain direct/relayed only;
-  they do not need to say Wi-Fi, mobile, Bluetooth or Wi-Fi Direct.
+- Add a connection-failure exception or result code (for example
+  `BLOCKED_BY_POLICY`) so the app can explain the failure.
 - Existing apps remain allowed everywhere by default.
 - Possible later addition: a per-app **No relay** toggle for privacy-sensitive
-  apps, since the SDK already reports relayed paths. Not part of the first
+  apps, since Mithaq knows when a path is relayed. Not part of the first
   version.
 
 ### UI

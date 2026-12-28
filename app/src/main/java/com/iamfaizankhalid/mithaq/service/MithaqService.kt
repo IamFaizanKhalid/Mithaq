@@ -5,11 +5,13 @@ import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
 import android.os.RemoteException
-import com.iamfaizankhalid.mithaq.core.AppConnectionType
 import com.iamfaizankhalid.mithaq.core.MithaqAppCallback
+import com.iamfaizankhalid.mithaq.core.MithaqConnectError
+import com.iamfaizankhalid.mithaq.core.MithaqConnectException
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback
 import com.iamfaizankhalid.mithaq.sdk.IMithaqService
+import com.iamfaizankhalid.mithaq.sdk.MithaqResult
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,17 +33,35 @@ import java.util.concurrent.ConcurrentHashMap
 class MithaqService : Service() {
 
     private companion object {
-        // Matches MithaqEngine's closed-stream drain window.
-        const val STREAM_DRAIN_RETENTION_MS = 60_000L
+        const val IO_OK = 0
+        const val IO_CLOSED = 3
+        const val IO_RESET = 4
+        const val IO_UNKNOWN = 5
+        const val MAX_CONNECT_TIMEOUT_MS = 120_000L
     }
 
     private val engine: MithaqEngine by lazy { MithaqEngine.get(this) }
     private val applications = ConcurrentHashMap<String, BoundApplication>()
-    private val registeredUids = ConcurrentHashMap<Int, String>()
-    private val streamOwners = ConcurrentHashMap<Int, String>()
+    private val handleRecords = ConcurrentHashMap<Int, HandleRecord>()
     private val requestScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var knownRequests: Set<String> = emptySet()
     private val knownDeviceAlerts = HashSet<String>()
+
+    /** Owner and final state for one connection handle. */
+    private class HandleRecord(val appId: String) {
+        @Volatile
+        var terminal: Int = IO_OK
+
+        @Synchronized
+        fun markReset() {
+            if (terminal == IO_OK) terminal = IO_RESET
+        }
+
+        @Synchronized
+        fun markClosed() {
+            if (terminal == IO_OK) terminal = IO_CLOSED
+        }
+    }
 
     private inner class BoundApplication(
         val appId: String,
@@ -49,10 +69,9 @@ class MithaqService : Service() {
         val callback: IMithaqCallback,
     ) {
         val deathRecipient = IBinder.DeathRecipient {
-            applications.remove(appId)
-            registeredUids.remove(uid, appId)
-            streamOwners.entries.removeIf { it.value == appId }
+            applications.remove(appId, this)
             engine.unregisterApplication(appId)
+            handleRecords.entries.removeIf { it.value.appId == appId }
         }
 
         fun attach() {
@@ -64,106 +83,74 @@ class MithaqService : Service() {
         }
     }
 
-    private fun callingAppId(): String? = registeredUids[Binder.getCallingUid()]
-
     /** Identity comes from the OS, never from a caller-supplied string. */
     private fun callingPackage(): String? =
         packageManager.getPackagesForUid(Binder.getCallingUid())?.firstOrNull()
 
-    private fun callingApproved(): Boolean {
-        val appId = callingAppId() ?: return false
-        return engine.isApplicationApproved(appId)
-    }
+    private fun approved(appId: String?): Boolean =
+        appId != null && engine.isApplicationApproved(appId)
 
-    private inline fun <T> gated(denied: T, block: () -> T): T =
-        if (callingApproved()) block() else denied
-
-    private fun sdkConnectionType(type: Int): Int = when (type) {
-        AppConnectionType.DIRECT -> MithaqSdk.CONNECTION_TYPE_DIRECT
-        AppConnectionType.RELAYED -> MithaqSdk.CONNECTION_TYPE_RELAYED
-        else -> MithaqSdk.CONNECTION_TYPE_NONE
-    }
-
-    private fun ownsStream(streamId: Int): Boolean {
-        val owner = streamOwners[streamId] ?: return false
-        return owner == callingAppId() && engine.isApplicationApproved(owner)
-    }
+    /** Identity, phonebook and reachability close when the app unregisters. */
+    private fun registeredAndApproved(appId: String?): Boolean =
+        appId != null && applications[appId] != null && approved(appId)
 
     private fun forgetApplication(appId: String) {
         applications.remove(appId)?.detach()
-        registeredUids.entries.removeIf { it.value == appId }
-        streamOwners.entries.removeIf { it.value == appId }
-        MithaqNotifier.cancelAccess(this, appId)
+        // Engine reset callbacks are not delivered after the registration is
+        // gone; the client marks its local connections reset on unbind.
         engine.unregisterApplication(appId)
+        handleRecords.entries.removeIf { it.value.appId == appId }
+        MithaqNotifier.cancelAccess(this, appId)
+    }
+
+    private fun recordFailure(record: HandleRecord, status: Int) {
+        when (status) {
+            IO_RESET, IO_UNKNOWN -> record.markReset()
+            IO_CLOSED -> record.markClosed()
+        }
     }
 
     private val binder = object : IMithaqService.Stub() {
         override fun getApiVersion(): Int = MithaqSdk.API_VERSION
 
-        override fun registerApplication(
-            protocolVersion: Int,
-            discoverable: Boolean,
-            callback: IMithaqCallback?,
-        ) {
+        override fun registerApplication(callback: IMithaqCallback?) {
             if (callback == null) return
             val uid = Binder.getCallingUid()
             val appId = callingPackage() ?: return
             applications.remove(appId)?.detach()
-            registeredUids.entries.removeIf { it.value == appId }
-            registeredUids[uid] = appId
             val bound = BoundApplication(appId, uid, callback)
             bound.attach()
             applications[appId] = bound
             engine.registerApplication(
                 appId = appId,
-                protocolVersion = protocolVersion,
-                discoverable = discoverable,
                 callback = object : MithaqAppCallback {
                     override fun onServiceState(state: Int) {
                         deliver(appId, callback) { it.onServiceStateChanged(state) }
                     }
 
-                    override fun onIncomingStream(
-                        streamId: Int,
-                        appId: String,
-                        contactId: String,
-                        streamName: String,
-                    ) {
-                        if (!engine.isApplicationApproved(appId)) return
-                        streamOwners[streamId] = appId
+                    override fun onIncomingConnection(handleId: Int, deviceId: String) {
+                        if (!engine.isApplicationApproved(appId) || applications[appId] == null) {
+                            engine.closeStream(handleId)
+                            return
+                        }
+                        handleRecords[handleId] = HandleRecord(appId)
                         deliver(appId, callback) {
-                            it.onIncomingStream(streamId, appId, contactId, streamName)
+                            it.onIncomingConnection(handleId, deviceId)
                         }
                     }
 
-                    override fun onStreamClosed(streamId: Int, reason: String?) {
-                        val owner = streamOwners[streamId]
-                        if (reason == null && owner != null) {
-                            // The engine keeps a peer-closed stream readable
-                            // briefly so the app can drain an ACK that arrived
-                            // just before CLOSE. Keep ownership for that window
-                            // so those reads pass the access gate.
-                            requestScope.launch {
-                                delay(STREAM_DRAIN_RETENTION_MS)
-                                streamOwners.remove(streamId, owner)
-                            }
-                        } else {
-                            streamOwners.remove(streamId)
-                        }
-                        deliver(appId, callback) { it.onStreamClosed(streamId, reason) }
+                    override fun onConnectionReset(handleId: Int) {
+                        handleRecords[handleId]?.markReset()
+                        deliver(appId, callback) { it.onConnectionReset(handleId) }
                     }
 
                     override fun onContactChanged(contactId: String, reachability: Int) {
                         if (!engine.isApplicationApproved(appId)) return
+                        if (!engine.isPublicDevice(contactId)) return
                         deliver(appId, callback) { it.onContactChanged(contactId, reachability) }
                     }
 
-                    override fun onConnectionTypeChanged(contactId: String, type: Int) {
-                        if (!engine.isApplicationApproved(appId)) return
-                        deliver(appId, callback) {
-                            it.onConnectionTypeChanged(contactId, sdkConnectionType(type))
-                        }
-                    }
+                    override fun onConnectionTypeChanged(contactId: String, type: Int) = Unit
                 },
             )
             if (engine.applicationState(appId) == MithaqEngine.STATE_PENDING) {
@@ -172,69 +159,158 @@ class MithaqService : Service() {
         }
 
         override fun unregisterApplication() {
-            val appId = callingAppId() ?: return
+            val appId = callingPackage() ?: return
             forgetApplication(appId)
         }
 
         override fun getApplicationState(): Int {
-            val appId = callingAppId() ?: return MithaqSdk.APP_STATE_UNAVAILABLE
+            val appId = callingPackage() ?: return MithaqSdk.APP_STATE_UNAVAILABLE
+            if (applications[appId] == null) return MithaqSdk.APP_STATE_UNAVAILABLE
             return engine.applicationState(appId)
         }
 
-        override fun listContacts(): String = gated("[]") { engine.contactsJson() }
+        override fun getContactId(): String =
+            if (registeredAndApproved(callingPackage())) engine.identity.contactId else ""
 
-        override fun getContactId(): String = gated("") { engine.identity.contactId }
+        override fun getDisplayName(): String =
+            if (registeredAndApproved(callingPackage())) engine.displayName() else ""
 
-        override fun getDisplayName(): String = gated("") { engine.displayName() }
-
-        override fun requestReachability(contactId: String?): Int =
-            gated(MithaqSdk.REACHABILITY_UNKNOWN) {
-                val id = contactId.orEmpty()
-                engine.requestReachability(id)
-                engine.reachability(id)
-            }
-
-        override fun getReachability(contactId: String?): Int =
-            gated(MithaqSdk.REACHABILITY_UNKNOWN) {
-                engine.reachability(contactId.orEmpty())
-            }
-
-        override fun getConnectionType(contactId: String?): Int =
-            gated(MithaqSdk.CONNECTION_TYPE_NONE) {
-                sdkConnectionType(engine.connectionType(contactId.orEmpty()))
-            }
-
-        override fun openStream(
-            contactId: String?,
-            streamName: String?,
-        ): Int {
-            val appId = callingAppId() ?: return MithaqSdk.STREAM_UNKNOWN
-            if (contactId.isNullOrBlank() || !callingApproved()) return MithaqSdk.STREAM_UNKNOWN
-            val streamId = runBlocking {
-                withTimeoutOrNull(35_000) {
-                    runCatching {
-                        engine.openStream(appId, contactId, streamName.orEmpty())
-                    }.getOrNull()
-                }
-            } ?: MithaqSdk.STREAM_UNKNOWN
-            if (streamId != MithaqSdk.STREAM_UNKNOWN) streamOwners[streamId] = appId
-            return streamId
+        override fun listContacts(): String {
+            val appId = callingPackage() ?: return "[]"
+            if (!registeredAndApproved(appId)) return "[]"
+            return engine.publicContactsJson()
         }
 
-        override fun writeStream(streamId: Int, data: ByteArray?): Int {
-            if (data == null || !ownsStream(streamId)) return MithaqSdk.STREAM_UNKNOWN
-            return engine.writeStream(streamId, data)
+        override fun requestReachability(deviceId: String?): Int {
+            val appId = callingPackage() ?: return MithaqSdk.REACHABILITY_UNKNOWN
+            if (!registeredAndApproved(appId)) return MithaqSdk.REACHABILITY_UNKNOWN
+            val id = deviceId.orEmpty()
+            if (!engine.isPublicDevice(id)) return MithaqSdk.REACHABILITY_UNKNOWN
+            engine.requestReachability(id)
+            return engine.reachability(id)
         }
 
-        override fun readStream(streamId: Int, maxBytes: Int, timeoutMs: Long): ByteArray? {
-            if (!ownsStream(streamId)) return null
-            return engine.readStream(streamId, maxBytes, timeoutMs.coerceIn(0, 30_000))
+        override fun getReachability(deviceId: String?): Int {
+            val appId = callingPackage() ?: return MithaqSdk.REACHABILITY_UNKNOWN
+            if (!registeredAndApproved(appId)) return MithaqSdk.REACHABILITY_UNKNOWN
+            val id = deviceId.orEmpty()
+            if (!engine.isPublicDevice(id)) return MithaqSdk.REACHABILITY_UNKNOWN
+            return engine.reachability(id)
         }
 
-        override fun closeStream(streamId: Int) {
-            if (!ownsStream(streamId)) return
-            streamOwners.remove(streamId)
-            engine.closeStream(streamId)
+        override fun startListening() {
+            val appId = callingPackage() ?: return
+            if (applications[appId] == null) return
+            engine.startListening(appId)
+        }
+
+        override fun stopListening() {
+            val appId = callingPackage() ?: return
+            engine.stopListening(appId)
+        }
+
+        override fun connect(deviceId: String?, timeoutMs: Long): MithaqResult {
+            val appId = callingPackage() ?: return MithaqResult(MithaqConnectError.SECURITY, -1, null)
+            if (!approved(appId)) return MithaqResult(MithaqConnectError.SECURITY, -1, null)
+            val target = deviceId.orEmpty()
+            val timeout = timeoutMs.coerceIn(1L, MAX_CONNECT_TIMEOUT_MS)
+            val handle = try {
+                runBlocking { engine.connect(appId, target, timeout) }
+            } catch (error: MithaqConnectException) {
+                return MithaqResult(error.code, -1, null)
+            } catch (_: SecurityException) {
+                return MithaqResult(MithaqConnectError.SECURITY, -1, null)
+            } catch (_: Exception) {
+                return MithaqResult(MithaqConnectError.NO_ROUTE, -1, null)
+            }
+            handleRecords[handle] = HandleRecord(appId)
+            return MithaqResult(IO_OK, handle, null)
+        }
+
+        override fun readConnection(handle: Int, maxBytes: Int, timeoutMs: Long): MithaqResult {
+            val appId = callingPackage() ?: return MithaqResult(IO_UNKNOWN, 0, null)
+            val record = handleRecords[handle] ?: return MithaqResult(IO_UNKNOWN, 0, null)
+            if (record.appId != appId) return MithaqResult(IO_UNKNOWN, 0, null)
+            val terminal = record.terminal
+            if (terminal != IO_OK) return MithaqResult(terminal, 0, null)
+            if (!engine.isApplicationApproved(appId)) {
+                record.markReset()
+                return MithaqResult(IO_RESET, 0, null)
+            }
+            val result = engine.readConnection(
+                handleId = handle,
+                appId = appId,
+                maxBytes = maxBytes.coerceIn(1, 64 * 1024),
+                timeoutMs = timeoutMs.coerceAtLeast(0L),
+            )
+            if (result.status != IO_OK) recordFailure(record, result.status)
+            return MithaqResult(result.status, 0, result.data)
+        }
+
+        override fun writeConnection(handle: Int, data: ByteArray?): Int {
+            val appId = callingPackage() ?: return IO_UNKNOWN
+            val record = handleRecords[handle] ?: return IO_UNKNOWN
+            if (record.appId != appId) return IO_UNKNOWN
+            val terminal = record.terminal
+            if (terminal != IO_OK) return terminal
+            if (!engine.isApplicationApproved(appId)) {
+                record.markReset()
+                return IO_RESET
+            }
+            val bytes = data ?: return IO_UNKNOWN
+            if (bytes.size > 256 * 1024) return IO_UNKNOWN
+            val status = engine.writeConnection(handle, appId, bytes)
+            recordFailure(record, status)
+            return status
+        }
+
+        override fun shutdownOutput(handle: Int): Int {
+            val appId = callingPackage() ?: return IO_UNKNOWN
+            val record = handleRecords[handle] ?: return IO_UNKNOWN
+            if (record.appId != appId) return IO_UNKNOWN
+            val terminal = record.terminal
+            if (terminal != IO_OK) return terminal
+            if (!engine.isApplicationApproved(appId)) {
+                record.markReset()
+                return IO_RESET
+            }
+            val status = engine.shutdownConnectionOutput(handle, appId)
+            recordFailure(record, status)
+            return status
+        }
+
+        override fun shutdownInput(handle: Int): Int {
+            val appId = callingPackage() ?: return IO_UNKNOWN
+            val record = handleRecords[handle] ?: return IO_UNKNOWN
+            if (record.appId != appId) return IO_UNKNOWN
+            val terminal = record.terminal
+            if (terminal != IO_OK) return terminal
+            if (!engine.isApplicationApproved(appId)) {
+                record.markReset()
+                return IO_RESET
+            }
+            val status = engine.shutdownConnectionInput(handle, appId)
+            recordFailure(record, status)
+            return status
+        }
+
+        override fun closeConnection(handle: Int) {
+            val appId = callingPackage() ?: return
+            val record = handleRecords[handle] ?: return
+            if (record.appId != appId) return
+            if (record.terminal == IO_OK) {
+                engine.closeConnection(handle, appId)
+                record.markClosed()
+            }
+        }
+
+        override fun available(handle: Int): Int {
+            val appId = callingPackage() ?: return -1
+            val record = handleRecords[handle] ?: return -1
+            if (record.appId != appId) return -1
+            if (record.terminal != IO_OK) return 0
+            if (!engine.isApplicationApproved(appId)) return 0
+            return engine.availableConnection(handle, appId)
         }
     }
 
@@ -332,6 +408,7 @@ class MithaqService : Service() {
         callback: IMithaqCallback,
         block: (IMithaqCallback) -> Unit,
     ) {
+        if (applications[appId]?.callback !== callback) return
         try {
             block(callback)
         } catch (_: RemoteException) {
