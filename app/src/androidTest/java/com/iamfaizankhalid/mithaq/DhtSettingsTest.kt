@@ -1,6 +1,8 @@
 package com.iamfaizankhalid.mithaq
 
+import android.Manifest
 import android.content.Context
+import android.os.Build
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasScrollAction
@@ -19,12 +21,20 @@ import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.RuleChain
+import org.junit.rules.TestRule
+import org.junit.runner.Description
 import org.junit.runner.RunWith
+import org.junit.runners.model.Statement
 
 @RunWith(AndroidJUnit4::class)
 class DhtSettingsTest {
+    private val compose = createAndroidComposeRule<MainActivity>()
+
+    // Clear the startup permission and settings prompts before MainActivity
+    // launches so system dialogs cannot cover the UI on a fresh install.
     @get:Rule
-    val compose = createAndroidComposeRule<MainActivity>()
+    val rules: RuleChain = RuleChain.outerRule(PrepareStartupStateRule()).around(compose)
 
     @Test
     fun unifiedNodesSupportMultiSelectWithDefaultBitTorrentAndGuards() {
@@ -129,5 +139,60 @@ class DhtSettingsTest {
     private fun strings(value: String?): List<String> {
         val array = JSONArray(value ?: "[]")
         return (0 until array.length()).map { array.optString(it) }
+    }
+
+    private class PrepareStartupStateRule : TestRule {
+        override fun apply(base: Statement, description: Description): Statement =
+            object : Statement() {
+                override fun evaluate() {
+                    val instrumentation = InstrumentationRegistry.getInstrumentation()
+                    val packageName = instrumentation.targetContext.packageName
+                    val permissions = mutableListOf<String>()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        permissions += Manifest.permission.POST_NOTIFICATIONS
+                        permissions += Manifest.permission.NEARBY_WIFI_DEVICES
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        permissions += Manifest.permission.ACCESS_FINE_LOCATION
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        permissions += Manifest.permission.BLUETOOTH_SCAN
+                        permissions += Manifest.permission.BLUETOOTH_CONNECT
+                        permissions += Manifest.permission.BLUETOOTH_ADVERTISE
+                    } else {
+                        permissions += Manifest.permission.ACCESS_FINE_LOCATION
+                    }
+                    permissions.distinct().forEach { permission ->
+                        runCatching {
+                            instrumentation.uiAutomation
+                                .grantRuntimePermission(packageName, permission)
+                        }
+                    }
+                    // MainActivity walks through battery exemption, overlay and
+                    // unknown-source prompts after runtime permissions. Satisfy
+                    // them for the test package so no system screen covers it.
+                    runCatching {
+                        instrumentation.uiAutomation.shell(
+                            "dumpsys deviceidle whitelist +$packageName",
+                        )
+                    }
+                    runCatching {
+                        instrumentation.uiAutomation.shell(
+                            "appops set $packageName SYSTEM_ALERT_WINDOW allow",
+                        )
+                    }
+                    runCatching {
+                        instrumentation.uiAutomation.shell(
+                            "appops set $packageName REQUEST_INSTALL_PACKAGES allow",
+                        )
+                    }
+                    base.evaluate()
+                }
+            }
+
+        private fun android.app.UiAutomation.shell(command: String) {
+            val descriptor = executeShellCommand(command)
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor)
+                .use { it.readBytes() }
+        }
     }
 }
