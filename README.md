@@ -25,6 +25,13 @@ Requires JDK 21 and Android SDK platform 36.
 ./gradlew :sdk:publishToMavenLocal
 ```
 
+Debug builds use the `com.iamfaizankhalid.mithaq.debug` application ID,
+permission and service action, and are labelled "Mithaq Debug", so they can be
+installed beside the release app without sharing identity, approvals or data.
+Debug builds do not run GitHub update checks. The local `:sdk` debug variant
+targets that debug app; only the release SDK artifact is published, and it keeps
+the release address (`com.iamfaizankhalid.mithaq`).
+
 The SDK is published as:
 
 ```text

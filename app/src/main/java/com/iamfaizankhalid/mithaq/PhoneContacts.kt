@@ -12,7 +12,7 @@ import android.provider.ContactsContract
  * never touched. Import only reads rows that this app wrote.
  */
 object PhoneContacts {
-    const val MIME = "vnd.android.cursor.item/com.iamfaizankhalid.mithaq.identity"
+    val MIME: String = "vnd.android.cursor.item/${BuildConfig.APPLICATION_ID}.identity"
 
     data class Link(val contactId: Long, val displayName: String)
     data class Saved(

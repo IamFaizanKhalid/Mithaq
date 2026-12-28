@@ -14,7 +14,9 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONArray
@@ -96,7 +98,10 @@ class DhtSettingsTest {
         // Dismiss the snackbar by waiting for its timeout.
         compose.mainClock.advanceTimeBy(5_000)
         compose.onNode(hasSetTextAction()).performTextInput(custom)
-        compose.onNodeWithText("Add node").performClick()
+        // Invoke the button action directly so a fresh-install IME window
+        // cannot cover the click target.
+        compose.onNodeWithText("Add node")
+            .performSemanticsAction(SemanticsActions.OnClick)
         compose.waitForIdle()
         dhtList.performScrollToNode(hasText(custom))
         compose.onNode(hasText(custom) and isToggleable()).assertIsOn()

@@ -85,6 +85,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Allows local debug builds to sit beside the release app and
+            // keeps their identities, service addresses and data separate.
+            applicationIdSuffix = ".debug"
+        }
         release {
             signingConfig = if (hasReleaseKeystore) {
                 signingConfigs.getByName("release")

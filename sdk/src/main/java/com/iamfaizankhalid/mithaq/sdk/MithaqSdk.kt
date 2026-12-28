@@ -32,10 +32,10 @@ object MithaqSdk {
     /** Frozen at 1 for Mithaq v1. Bump only when the AIDL contract changes incompatibly. */
     const val API_VERSION: Int = 1
 
-    const val SERVICE_ACTION: String = "com.iamfaizankhalid.mithaq.SERVICE"
-    const val SERVICE_PACKAGE: String = "com.iamfaizankhalid.mithaq"
+    const val SERVICE_ACTION: String = BuildConfig.SERVICE_ACTION
+    const val SERVICE_PACKAGE: String = BuildConfig.SERVICE_PACKAGE
     const val SERVICE_CLASS: String = "com.iamfaizankhalid.mithaq.service.MithaqService"
-    const val PERMISSION: String = "com.iamfaizankhalid.mithaq.permission.ACCESS_SERVICE"
+    const val PERMISSION: String = BuildConfig.PERMISSION
     const val EXTRA_TAB: String = "com.iamfaizankhalid.mithaq.extra.TAB"
     const val TAB_APPS: String = "apps"
 

@@ -479,7 +479,11 @@ internal fun SettingsScreen(
                     Spacer(Modifier.width(14.dp))
                     SettingsRowLabels(
                         "Auto update",
-                        "On · Checks GitHub every hour. Always on for now.",
+                        if (BuildConfig.DEBUG) {
+                            "Updates are disabled in debug builds."
+                        } else {
+                            "On · Checks GitHub every hour. Always on for now."
+                        },
                         Modifier.weight(1f),
                     )
                     Spacer(Modifier.width(10.dp))
@@ -551,8 +555,9 @@ private fun UpdateCheckRow(
 ) {
     val busy = state.phase == UpdateManager.UpdatePhase.CHECKING ||
         state.phase == UpdateManager.UpdatePhase.DOWNLOADING
-    val enabled = !suspended && !busy
+    val enabled = !suspended && !busy && !BuildConfig.DEBUG
     val subtitle = when {
+        BuildConfig.DEBUG -> "Updates are disabled in debug builds"
         suspended -> "Resume connections to check for updates"
         state.message.isNotBlank() -> state.message
         else -> "Check GitHub for a new release"

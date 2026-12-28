@@ -15,6 +15,25 @@ android {
     defaultConfig {
         minSdk = 26
         consumerProguardFiles("consumer-rules.pro")
+        buildConfigField("String", "SERVICE_PACKAGE", "\"com.iamfaizankhalid.mithaq\"")
+        buildConfigField("String", "SERVICE_ACTION", "\"com.iamfaizankhalid.mithaq.SERVICE\"")
+        buildConfigField(
+            "String",
+            "PERMISSION",
+            "\"com.iamfaizankhalid.mithaq.permission.ACCESS_SERVICE\"",
+        )
+    }
+
+    buildTypes {
+        debug {
+            buildConfigField("String", "SERVICE_PACKAGE", "\"com.iamfaizankhalid.mithaq.debug\"")
+            buildConfigField("String", "SERVICE_ACTION", "\"com.iamfaizankhalid.mithaq.debug.SERVICE\"")
+            buildConfigField(
+                "String",
+                "PERMISSION",
+                "\"com.iamfaizankhalid.mithaq.debug.permission.ACCESS_SERVICE\"",
+            )
+        }
     }
 
     compileOptions {
@@ -24,6 +43,7 @@ android {
 
     buildFeatures {
         aidl = true
+        buildConfig = true
     }
 
     publishing {

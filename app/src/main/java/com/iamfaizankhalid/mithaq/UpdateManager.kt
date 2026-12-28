@@ -129,6 +129,11 @@ internal object UpdateManager {
         if (initialized) return
         val app = context.applicationContext
         initialized = true
+        if (BuildConfig.DEBUG) {
+            cancelUpdateJobs(app)
+            _state.value = UpdateUiState(message = "Updates are disabled in debug builds")
+            return
+        }
         val prefs = prefs(app)
         if (!prefs.contains(KEY_AUTO_UPDATE)) {
             prefs.edit().putBoolean(KEY_AUTO_UPDATE, true).apply()
@@ -137,6 +142,13 @@ internal object UpdateManager {
         cleanupStaleDownload(app)
         val restored = restoredState(app)
         _state.value = restored
+    }
+
+    private fun cancelUpdateJobs(context: Context) {
+        val scheduler = context.applicationContext
+            .getSystemService(JobScheduler::class.java) ?: return
+        runCatching { scheduler.cancel(JOB_ID) }
+        runCatching { scheduler.cancel(REMINDER_JOB_ID) }
     }
 
     private fun requireApp(context: Context): Context {
@@ -186,6 +198,7 @@ internal object UpdateManager {
     /** Entry point for the hourly JobScheduler job. */
     suspend fun runPeriodicCheck(context: Context) {
         val app = requireApp(context)
+        if (BuildConfig.DEBUG) return
         if (!isAutoUpdateEnabled(app)) {
             log(app, "update: automatic checks are off")
             return
@@ -221,6 +234,7 @@ internal object UpdateManager {
      */
     suspend fun runInstallReminder(context: Context) {
         val app = requireApp(context)
+        if (BuildConfig.DEBUG) return
         val version = downloadedVersion(app)
         if (version == null) {
             cancelReminder(app)
@@ -242,6 +256,7 @@ internal object UpdateManager {
     fun checkNow(context: Context) {
         val activity = context as? Activity
         val app = requireApp(context)
+        if (BuildConfig.DEBUG) return
         if (connectionsSuspended(app)) {
             log(app, "update: manual check skipped while connections are suspended")
             return
