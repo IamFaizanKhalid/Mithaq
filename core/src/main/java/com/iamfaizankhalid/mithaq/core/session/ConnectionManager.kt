@@ -2023,9 +2023,13 @@ class ConnectionManager(
             ((header[2].toInt() and 0xff) shl 8) or
             (header[3].toInt() and 0xff)
         require(length in 1..8_192) { "invalid identity card" }
-        val parsed = InviteCode.parse(
-            readFully(input, length).toString(Charsets.UTF_8),
-        )
+        val raw = readFully(input, length).toString(Charsets.UTF_8)
+        val parsed = runCatching { InviteCode.parse(raw) }.getOrElse {
+            // A hostile card may trigger parser errors (including Errors from
+            // deeply nested JSON); the caller only expects IOException-like
+            // rejection so its catch block can close the channel cleanly.
+            throw IllegalArgumentException("invalid identity card", it)
+        }
         require(ContactId.fromPublicKey(parsed.publicKey) == parsed.contactId) {
             "identity card key does not match id"
         }

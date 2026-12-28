@@ -11,6 +11,7 @@ import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.session.Reachability
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
 import com.iamfaizankhalid.mithaq.core.session.PeerConnection
 import com.iamfaizankhalid.mithaq.core.session.PeerTransport
@@ -280,6 +281,44 @@ class MithaqServiceTest {
         replacement.host.awaitClosed(resumed.streamId)
     }
 
+    @Test
+    fun unapprovedAndRevokedAppsDoNotReceiveContactOrConnectionEvents() {
+        val s = svc
+        val peer = Identity.generate()
+        val contactId = addContact(peer)
+        val pending = RecordingCallback()
+        s.registerApplication(MithaqSdk.API_VERSION, false, pending)
+        pending.awaitLastState(MithaqSdk.APP_STATE_PENDING)
+
+        val link = openLink(peer, PeerTransport.WI_FI, "pending")
+        sessions()[contactId] = link.local
+        engine.onReachability(contactId, Reachability.REACHABLE)
+        Thread.sleep(300)
+        assertEquals(0, pending.contactCount())
+        assertEquals(0, pending.connectionTypeCount(contactId))
+
+        // Once the user allows the app it receives the usual events.
+        s.unregisterApplication()
+        engine.allowApplication(packageNameValue)
+        val allowed = RecordingCallback()
+        s.registerApplication(MithaqSdk.API_VERSION, false, allowed)
+        allowed.awaitLastState(MithaqSdk.APP_STATE_REGISTERED)
+        allowed.awaitConnectionTypeSequence(contactId, MithaqSdk.CONNECTION_TYPE_DIRECT)
+        engine.onReachability(contactId, Reachability.REACHABLE)
+        allowed.awaitContactChanged(contactId, Reachability.REACHABLE)
+
+        // Revoking stops both kinds of event immediately.
+        engine.revokeApplication(packageNameValue)
+        allowed.awaitLastState(MithaqSdk.APP_STATE_UNAVAILABLE)
+        val contactsBefore = allowed.contactCount()
+        val typesBefore = allowed.connectionTypeCount(contactId)
+        appConnectionTypes().remove(contactId)
+        engine.onReachability(contactId, Reachability.REACHABLE)
+        Thread.sleep(300)
+        assertEquals(contactsBefore, allowed.contactCount())
+        assertEquals(typesBefore, allowed.connectionTypeCount(contactId))
+    }
+
     // ---- Harness ---------------------------------------------------------------
 
     private fun bindService() {
@@ -359,6 +398,8 @@ class MithaqServiceTest {
 
     private fun appApprovedAt(): MutableMap<String, Long> = fieldOf(engine, "appApprovedAt")
 
+    private fun appConnectionTypes(): MutableMap<String, Int> = fieldOf(engine, "appConnectionTypes")
+
     private fun restoreAppAccess() {
         val approved = approvedApps()
         synchronized(approved) {
@@ -416,6 +457,7 @@ class MithaqServiceTest {
         @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
         private val lock = Object()
         private val states = mutableListOf<Int>()
+        private val contactChanges = mutableListOf<Pair<String, Int>>()
         private val connectionTypes = mutableListOf<Pair<String, Int>>()
         private val closed = mutableListOf<Pair<Int, String?>>()
 
@@ -440,7 +482,12 @@ class MithaqServiceTest {
             }
         }
 
-        override fun onContactChanged(contactId: String?, reachability: Int) = Unit
+        override fun onContactChanged(contactId: String?, reachability: Int) {
+            synchronized(lock) {
+                contactChanges += contactId.orEmpty() to reachability
+                lock.notifyAll()
+            }
+        }
 
         override fun onConnectionTypeChanged(contactId: String?, type: Int) {
             synchronized(lock) {
@@ -453,6 +500,18 @@ class MithaqServiceTest {
             await("last state $expected", timeoutMs) {
                 if (states.lastOrNull() == expected) Unit else null
             }
+        }
+
+        fun awaitContactChanged(contactId: String, reachability: Int, timeoutMs: Long = 5_000) {
+            await("contact change $reachability for $contactId", timeoutMs) {
+                if (contactChanges.any { it.first == contactId && it.second == reachability }) Unit else null
+            }
+        }
+
+        fun contactCount(): Int = synchronized(lock) { contactChanges.size }
+
+        fun connectionTypeCount(contactId: String): Int = synchronized(lock) {
+            connectionTypes.count { it.first == contactId }
         }
 
         fun awaitConnectionTypeSequence(contactId: String, vararg expected: Int, timeoutMs: Long = 5_000) {
@@ -479,7 +538,7 @@ class MithaqServiceTest {
                     block()?.let { return it }
                     val remaining = deadline - System.currentTimeMillis()
                     if (remaining <= 0) {
-                        throw AssertionError("timed out waiting for $description; states=$states types=$connectionTypes closed=$closed")
+                        throw AssertionError("timed out waiting for $description; states=$states contacts=$contactChanges types=$connectionTypes closed=$closed")
                     }
                     lock.wait(remaining)
                 }

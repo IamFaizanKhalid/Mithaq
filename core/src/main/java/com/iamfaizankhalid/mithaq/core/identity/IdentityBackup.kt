@@ -270,7 +270,9 @@ object IdentityBackup {
             trimmed.startsWith(PREFIX) -> unb64(trimmed.removePrefix(PREFIX))
             else -> throw IllegalArgumentException("That is not a Mithaq backup")
         }
-        return JSONObject(String(body, Charsets.UTF_8))
+        return runCatching { JSONObject(String(body, Charsets.UTF_8)) }.getOrElse {
+            throw IllegalArgumentException("This backup is damaged or incomplete", it)
+        }
     }
 
     private fun deriveKey(password: String, salt: ByteArray): SecretKeySpec {

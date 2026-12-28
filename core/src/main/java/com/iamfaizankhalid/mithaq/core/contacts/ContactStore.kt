@@ -1624,7 +1624,11 @@ object InviteCode {
             trimmed.removePrefix(PREFIX),
             Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
         )
-        val json = JSONObject(raw.toString(Charsets.UTF_8))
+        val json = runCatching { JSONObject(raw.toString(Charsets.UTF_8)) }.getOrElse {
+            // Keep malformed or excessively nested JSON from escaping as an
+            // Error through callers that only catch exceptions.
+            throw IllegalArgumentException("invalid invite code", it)
+        }
         require(json.optInt("v", 0) == 1) { "unsupported invite version" }
         val contactId = json.getString("id")
         require(ContactId.isWellFormed(contactId)) { "invalid contact id" }

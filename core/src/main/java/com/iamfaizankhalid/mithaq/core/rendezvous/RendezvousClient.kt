@@ -79,7 +79,8 @@ class RendezvousClient(baseUrl: String) {
                     ?.takeIf { it.isNotEmpty() }
                 throw IOException(message ?: "rendezvous server returned $status")
             }
-            return JSONObject(text)
+            return runCatching { JSONObject(text) }.getOrNull()
+                ?: throw IOException("rendezvous server returned an invalid response")
         } finally {
             connection.disconnect()
         }

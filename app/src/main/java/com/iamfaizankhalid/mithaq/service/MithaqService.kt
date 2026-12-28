@@ -154,10 +154,12 @@ class MithaqService : Service() {
                     }
 
                     override fun onContactChanged(contactId: String, reachability: Int) {
+                        if (!engine.isApplicationApproved(appId)) return
                         deliver(appId, callback) { it.onContactChanged(contactId, reachability) }
                     }
 
                     override fun onConnectionTypeChanged(contactId: String, type: Int) {
+                        if (!engine.isApplicationApproved(appId)) return
                         deliver(appId, callback) {
                             it.onConnectionTypeChanged(contactId, sdkConnectionType(type))
                         }

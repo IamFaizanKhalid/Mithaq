@@ -175,6 +175,19 @@ class IdentityBackupTest {
     }
 
     @Test
+    fun tamperedCiphertextIsRejected() {
+        val identity = Identity.generate()
+        val code = IdentityBackup.encode(identity, "A", "secret")
+        val bodyStart = "mithaq-key:v1e:".length
+        val index = bodyStart + (code.length - bodyStart) / 2
+        val replacement = if (code[index] == 'A') "B" else "A"
+        val tampered = code.substring(0, index) + replacement + code.substring(index + 1)
+        val result = IdentityBackup.decode(tampered, "secret")
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is IdentityBackup.WrongPasswordException)
+    }
+
+    @Test
     fun wrongPasswordIsRejected() {
         val identity = Identity.generate()
         val code = IdentityBackup.encode(identity, "right", "right")

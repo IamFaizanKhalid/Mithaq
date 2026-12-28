@@ -1,5 +1,6 @@
 package com.iamfaizankhalid.mithaq.core.net
 
+import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
 import org.json.JSONObject
 
@@ -51,6 +52,7 @@ object HotspotCode {
         val key = runCatching { Base64.decode(json.optString("pk"), Base64.NO_WRAP) }
             .getOrNull() ?: return null
         if (key.size != 32) return null
+        if (ContactId.fromPublicKey(key) != contactId) return null
         return HotspotInvite(
             ssid = ssid,
             password = json.optString("pass").takeIf { it.isNotBlank() },

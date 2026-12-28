@@ -3755,11 +3755,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return if (kind == "relay") AppConnectionType.RELAYED else AppConnectionType.DIRECT
     }
 
+    /** Only apps the user has allowed may receive contact and connection events. */
+    private fun approvedCallbacks(): List<RegisteredApp> =
+        callbacks.values.filter { isApplicationApproved(it.appId) }
+
     private fun notifyAppConnectionType(contactId: String) {
         val type = connectionType(contactId)
         val previous = appConnectionTypes.put(contactId, type)
         if (previous == type) return
-        callbacks.values.forEach { app ->
+        approvedCallbacks().forEach { app ->
             runCatching { app.callback.onConnectionTypeChanged(contactId, type) }
         }
     }
@@ -4652,7 +4656,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // start. Tell local apps as soon as the peer app list changes so they
         // can retry immediately instead of on the next periodic sweep.
         val reachability = connections.currentReachability(contactId)
-        callbacks.values.forEach { app ->
+        approvedCallbacks().forEach { app ->
             runCatching { app.callback.onContactChanged(contactId, reachability) }
         }
     }
@@ -5025,7 +5029,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     override fun onReachability(contactId: String, code: Int) {
         if (connectionsSuspended) {
             notifyAppConnectionType(contactId)
-            callbacks.values.forEach { app ->
+            approvedCallbacks().forEach { app ->
                 runCatching {
                     app.callback.onContactChanged(contactId, Reachability.UNREACHABLE)
                 }
@@ -5037,7 +5041,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         ensurePathWatcher()
         pathWatchSignal.trySend(Unit)
         notifyAppConnectionType(contactId)
-        callbacks.values.forEach { app ->
+        approvedCallbacks().forEach { app ->
             runCatching { app.callback.onContactChanged(contactId, code) }
         }
     }
