@@ -443,8 +443,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private data class RegisteredApp(
         val appId: String,
         val callback: MithaqAppCallback,
-        /** Registration opens the application's port; stopping closes only new arrivals. */
-        val listening: Boolean,
+        /** Open ports; closing a port stops only new arrivals, never live connections. */
+        val ports: Set<Int> = emptySet(),
     )
 
     private data class RemoteStreamKey(val connection: PeerConnection, val streamId: Int)
@@ -481,6 +481,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val globalId: Int,
         val appId: String,
         val contactId: String,
+        /** Destination port on the peer; routing metadata only. */
+        val port: Int,
         val token: Long,
         val incoming: Boolean,
     ) {
@@ -4121,7 +4123,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         callback: MithaqAppCallback,
     ) {
         require(appId.isNotBlank()) { "appId must not be blank" }
-        callbacks[appId] = RegisteredApp(appId, callback, listening = true)
+        // Re-registering a callback keeps the ports this application already
+        // opened, so a bind retry never silently closes a listener.
+        val ports = callbacks[appId]?.ports ?: emptySet()
+        callbacks[appId] = RegisteredApp(appId, callback, ports)
         appLastActive[appId] = System.currentTimeMillis()
         val state = applicationState(appId)
         when {
@@ -4147,28 +4152,34 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
-    /** Re-opens an existing registration's port for new incoming connections. */
-    fun startListening(appId: String) {
+    /**
+     * Opens one numeric port for new incoming connections. Returns true when
+     * the application is registered and the port is now listening. Existing
+     * connections are unaffected; a port with no listener refuses new arrivals.
+     */
+    fun listen(appId: String, port: Int): Boolean {
+        require(port in 1..65535) { "port must be in 1..65535" }
+        val app = callbacks[appId] ?: return false
+        if (port in app.ports) return true
+        callbacks[appId] = app.copy(ports = app.ports + port)
+        log("app: listening $appId port $port")
+        connections.broadcastAvailability()
+        refresh()
+        return true
+    }
+
+    /** Stops accepting new connections on one port; existing connections stay. */
+    fun closePort(appId: String, port: Int) {
         val app = callbacks[appId] ?: return
-        if (app.listening) return
-        callbacks[appId] = app.copy(listening = true)
-        log("app: listening $appId")
+        if (port !in app.ports) return
+        callbacks[appId] = app.copy(ports = app.ports - port)
+        log("app: closed $appId port $port")
         connections.broadcastAvailability()
         refresh()
     }
 
-    /** Stops accepting new incoming connections; existing connections stay. */
-    fun stopListening(appId: String) {
-        val app = callbacks[appId] ?: return
-        if (!app.listening) return
-        callbacks[appId] = app.copy(listening = false)
-        log("app: stopped listening $appId")
-        connections.broadcastAvailability()
-        refresh()
-    }
-
-    fun isApplicationListening(appId: String): Boolean =
-        callbacks[appId]?.listening == true && isApplicationApproved(appId)
+    fun isApplicationListening(appId: String, port: Int): Boolean =
+        callbacks[appId]?.ports?.contains(port) == true && isApplicationApproved(appId)
 
     fun unregisterApplication(appId: String) {
         resetStreamsForApp(appId, "app unregistered")
@@ -4180,8 +4191,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun registeredAppIds(): List<String> =
         callbacks.values
-            .filter { it.listening && isApplicationApproved(it.appId) }
+            .filter { it.ports.isNotEmpty() && isApplicationApproved(it.appId) }
             .map { it.appId }
+            .distinct()
             .sorted()
 
     fun applicationState(appId: String): Int = ConnectionSuspensionPolicy.applicationState(
@@ -4280,7 +4292,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 appId = handle.appId,
                 contactId = handle.contactId,
                 displayName = contacts.get(handle.contactId)?.displayName ?: handle.contactId.take(10),
-                streamName = if (handle.incoming) "incoming" else "outgoing",
+                port = handle.port,
                 incoming = handle.incoming,
                 transport = connection?.transport?.label ?: "Waiting",
                 openForMs = (now - handle.openedAtEpochMs).coerceAtLeast(0),
@@ -4302,7 +4314,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     appId = appId,
                     contactId = contactId,
                     displayName = contact?.alias?.ifBlank { contact.displayName } ?: contactId.take(10),
-                    streamName = "link",
+                    port = 0,
                     incoming = false,
                     transport = connection.transport.label,
                     openForMs = (now - lastUsed).coerceAtLeast(0),
@@ -4340,7 +4352,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * the calling package is the port; the app never chooses a path or a
      * stream name. Failures use standard socket meanings via [MithaqConnectError].
      */
-    suspend fun connect(appId: String, deviceId: String, timeoutMs: Long): Int {
+    suspend fun connect(
+        appId: String,
+        deviceId: String,
+        port: Int,
+        timeoutMs: Long,
+    ): Int {
+        require(port in 1..65535) { "port must be in 1..65535" }
         ensureConnectAllowed(appId, deviceId)
         if (streams.values.count { it.contactId == deviceId } >= MAX_STREAMS_PER_CONTACT) {
             throw MithaqConnectException(MithaqConnectError.REFUSED, "too many connections")
@@ -4374,6 +4392,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 globalId = globalId,
                 appId = appId,
                 contactId = deviceId,
+                port = port,
                 token = token,
                 incoming = false,
             )
@@ -4383,7 +4402,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 else -> minOf(8_000L, remaining)
             }
             try {
-                val remoteId = connection.openRemoteStream(appId, token, openTimeout) { id ->
+                val remoteId = connection.openRemoteStream(appId, port, token, openTimeout) { id ->
                     allocated = id
                     handle.connection = connection
                     handle.remoteStreamId = id
@@ -4402,7 +4421,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 appStreamsOpened.computeIfAbsent(appId) { AtomicInteger() }.incrementAndGet()
                 noteAppLink(appId, deviceId)
                 touchApp(appId)
-                log("connect: app=$appId device=$deviceId handle=$globalId")
+                log("connect: app=$appId device=$deviceId port=$port handle=$globalId")
                 refresh()
                 connections.reviewStreamPaths(deviceId)
                 return globalId
@@ -4757,27 +4776,29 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         connection: PeerConnection,
         remoteStreamId: Int,
         appId: String,
+        port: Int,
         token: Long,
     ): Boolean {
         if (connectionsSuspended) {
             log("stream: rejected ${connection.contactId}/$appId (connections suspended)")
             return false
         }
-        // Existing connections survive stopListening, including their failover
+        // Existing connections survive closePort, including their failover
         // resumptions. Only brand-new arrivals need an open listening port.
         val resumed = synchronized(streamResumeLock) {
             streams.values.firstOrNull {
                 it.incoming &&
                     it.contactId == connection.contactId &&
                     it.token == token &&
-                    it.appId == appId
+                    it.appId == appId &&
+                    it.port == port
             }?.also { handle ->
                 bindAndReplay(handle, connection, remoteStreamId)
             }
         }
         if (resumed != null) {
             touchApp(appId)
-            log("stream: #${resumed.globalId} resumed ${connection.contactId}/$appId")
+            log("stream: #${resumed.globalId} resumed ${connection.contactId}/$appId:$port")
             if (!resumed.state.isLocalClosed && !resumed.state.isReset) {
                 connections.setReachability(connection.contactId, Reachability.REACHABLE)
                 notifyAppConnectionType(connection.contactId)
@@ -4786,13 +4807,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             return true
         }
         if (streams.values.count { it.connection === connection } >= MAX_STREAMS_PER_CONTACT) {
-            log("stream: rejected ${connection.contactId}/$appId (too many connections)")
+            log("stream: rejected ${connection.contactId}/$appId:$port (too many connections)")
             return false
         }
         val app = callbacks[appId]?.takeIf {
-            it.listening && isApplicationApproved(appId)
+            port in it.ports && isApplicationApproved(appId)
         } ?: run {
-            log("stream: rejected ${connection.contactId}/$appId (app not listening)")
+            log("stream: rejected ${connection.contactId}/$appId:$port (no listener on port)")
             return false
         }
         val globalId = nextStreamId.getAndIncrement()
@@ -4800,6 +4821,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             globalId = globalId,
             appId = appId,
             contactId = connection.contactId,
+            port = port,
             token = token,
             incoming = true,
         )
@@ -4810,10 +4832,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         appStreamsOpened.computeIfAbsent(appId) { AtomicInteger() }.incrementAndGet()
         noteAppLink(appId, connection.contactId)
         touchApp(appId)
-        log("stream: incoming #$globalId ${connection.contactId}/$appId")
+        log("stream: incoming #$globalId ${connection.contactId}/$appId:$port")
         refresh()
         notifyAppConnectionType(connection.contactId)
-        app.callback.onIncomingConnection(globalId, connection.contactId)
+        app.callback.onIncomingConnection(globalId, connection.contactId, port)
         connections.reviewStreamPaths(connection.contactId)
         return true
     }
@@ -5088,7 +5110,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (connectionsSuspended || !current.isAlive()) return
             var allocated = -1
             val remote = runCatching {
-                current.openRemoteStream(handle.appId, handle.token) { id ->
+                current.openRemoteStream(handle.appId, handle.port, handle.token) { id ->
                     allocated = id
                     // Map before the peer can replay so early frames are
                     // accepted and de-duplicated by their stream offsets.
@@ -5225,6 +5247,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                                 val opened = runCatching {
                                     connection.openRemoteStream(
                                         handle.appId,
+                                        handle.port,
                                         handle.token,
                                     ) { id ->
                                         allocated = id

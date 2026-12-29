@@ -65,6 +65,10 @@ kotlin {
     }
 }
 
+dependencies {
+    testImplementation(libs.junit)
+}
+
 afterEvaluate {
     publishing {
         publications {

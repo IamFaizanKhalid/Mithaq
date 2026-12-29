@@ -209,6 +209,7 @@ internal class RemotePeerHost(private val label: String) : PeerConnectionHost {
     data class Incoming(
         val streamId: Int,
         val appId: String,
+        val port: Int,
         val token: Long,
     )
 
@@ -240,12 +241,13 @@ internal class RemotePeerHost(private val label: String) : PeerConnectionHost {
         connection: PeerConnection,
         remoteStreamId: Int,
         appId: String,
+        port: Int,
         token: Long,
     ): Boolean {
         incomingGate?.await(5, java.util.concurrent.TimeUnit.SECONDS)
         synchronized(lock) {
             if (acceptStreams) {
-                incoming += Incoming(remoteStreamId, appId, token)
+                incoming += Incoming(remoteStreamId, appId, port, token)
             }
             lock.notifyAll()
             return acceptStreams
@@ -302,9 +304,15 @@ internal class RemotePeerHost(private val label: String) : PeerConnectionHost {
 
     override fun onLog(message: String) = Unit
 
-    fun awaitIncoming(appId: String = "", timeoutMs: Long = 5_000): Incoming =
+    fun awaitIncoming(
+        appId: String = "",
+        timeoutMs: Long = 5_000,
+        port: Int? = null,
+    ): Incoming =
         await("incoming stream for '$appId'", timeoutMs) {
-            incoming.firstOrNull { appId.isEmpty() || it.appId == appId }
+            incoming.firstOrNull {
+                (appId.isEmpty() || it.appId == appId) && (port == null || it.port == port)
+            }
         }
 
     fun incomingCount(): Int = synchronized(lock) { incoming.size }

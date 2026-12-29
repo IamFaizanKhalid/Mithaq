@@ -27,6 +27,7 @@ interface PeerConnectionHost {
         connection: PeerConnection,
         remoteStreamId: Int,
         appId: String,
+        port: Int,
         token: Long,
     ): Boolean
 
@@ -246,10 +247,12 @@ class PeerConnection(
      */
     suspend fun openRemoteStream(
         appId: String,
+        port: Int,
         token: Long,
         timeoutMs: Long = 8_000,
         onAllocated: ((Int) -> Unit)? = null,
     ): Int {
+        require(port in 1..65535) { "port must be in 1..65535" }
         if (!alive) throw StreamOpenException(OpenFailure.DISCONNECTED)
         val streamId = nextStreamId.getAndAdd(2)
         // Let the caller map the stream before the peer can answer. A resumed
@@ -259,12 +262,16 @@ class PeerConnection(
         val ack = CompletableDeferred<OpenAnswer>()
         pendingOpens[streamId] = ack
         val app = appId.toByteArray(Charsets.UTF_8)
-        val payload = ByteArray(2 + app.size + 8)
+        val payload = ByteArray(2 + app.size + 2 + 8)
         payload[0] = (app.size ushr 8).toByte()
         payload[1] = app.size.toByte()
         app.copyInto(payload, 2)
+        val portOffset = 2 + app.size
+        payload[portOffset] = (port ushr 8).toByte()
+        payload[portOffset + 1] = port.toByte()
+        val tokenOffset = portOffset + 2
         for (i in 0 until 8) {
-            payload[2 + app.size + i] = (token ushr (56 - i * 8)).toByte()
+            payload[tokenOffset + i] = (token ushr (56 - i * 8)).toByte()
         }
         if (!write(FrameType.OPEN, streamId, payload)) {
             pendingOpens.remove(streamId)
@@ -402,16 +409,23 @@ class PeerConnection(
         }
         val appSize = ((frame.payload[0].toInt() and 0xff) shl 8) or
             (frame.payload[1].toInt() and 0xff)
-        if (appSize <= 0 || frame.payload.size != 2 + appSize + 8) {
+        if (appSize <= 0 || frame.payload.size != 2 + appSize + 2 + 8) {
             write(FrameType.OPEN_REJECT, frame.streamId, "malformed open".toByteArray())
             return
         }
         val appId = String(frame.payload, 2, appSize, Charsets.UTF_8)
+        val portOffset = 2 + appSize
+        val port = ((frame.payload[portOffset].toInt() and 0xff) shl 8) or
+            (frame.payload[portOffset + 1].toInt() and 0xff)
+        if (port !in 1..65535) {
+            write(FrameType.OPEN_REJECT, frame.streamId, "malformed open".toByteArray())
+            return
+        }
         var token = 0L
-        for (i in 2 + appSize until frame.payload.size) {
+        for (i in portOffset + 2 until frame.payload.size) {
             token = (token shl 8) or (frame.payload[i].toLong() and 0xff)
         }
-        val accepted = host.onIncomingStream(this, frame.streamId, appId, token)
+        val accepted = host.onIncomingStream(this, frame.streamId, appId, port, token)
         if (accepted) {
             write(FrameType.OPEN_ACK, frame.streamId, ByteArray(0))
         } else {

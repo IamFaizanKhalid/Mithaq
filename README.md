@@ -2,14 +2,15 @@
 
 Mithaq is an application-agnostic peer-to-peer connectivity platform for
 Android. It owns identity, contacts, on-demand discovery, transport selection,
-Noise-authenticated sessions, socket-equivalent byte-stream connections, and routing. It does not
-parse, store, or acknowledge application data.
+Noise-authenticated sessions, socket-equivalent byte-stream connections,
+per-port listeners, an SDK-native HTTP/1.1 client/server, and routing. It does
+not parse, store, or acknowledge application data.
 
 ## Modules
 
 | Module | Public | Contents |
 |---|---|---|
-| `:sdk` | yes | Socket-equivalent client SDK, AIDL contract and constants |
+| `:sdk` | yes | Socket-equivalent client SDK, HTTP/1.1 client/server, AIDL contract and constants |
 | `:core` | no | Identity, contacts, discovery, transports, sessions, routing |
 | `:app` | no | Compose UI and the exported bound service |
 

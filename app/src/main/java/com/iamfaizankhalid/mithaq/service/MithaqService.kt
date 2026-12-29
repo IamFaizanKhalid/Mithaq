@@ -128,14 +128,18 @@ class MithaqService : Service() {
                         deliver(appId, callback) { it.onServiceStateChanged(state) }
                     }
 
-                    override fun onIncomingConnection(handleId: Int, deviceId: String) {
+                    override fun onIncomingConnection(
+                        handleId: Int,
+                        deviceId: String,
+                        port: Int,
+                    ) {
                         if (!engine.isApplicationApproved(appId) || applications[appId] == null) {
                             engine.closeStream(handleId)
                             return
                         }
                         handleRecords[handleId] = HandleRecord(appId)
                         deliver(appId, callback) {
-                            it.onIncomingConnection(handleId, deviceId)
+                            it.onIncomingConnection(handleId, deviceId, port)
                         }
                     }
 
@@ -198,24 +202,28 @@ class MithaqService : Service() {
             return engine.reachability(id)
         }
 
-        override fun startListening() {
+        override fun listen(port: Int): Boolean {
+            val appId = callingPackage() ?: return false
+            if (applications[appId] == null) return false
+            if (port !in 1..65535) return false
+            return runCatching { engine.listen(appId, port) }.getOrDefault(false)
+        }
+
+        override fun closePort(port: Int) {
             val appId = callingPackage() ?: return
             if (applications[appId] == null) return
-            engine.startListening(appId)
+            if (port !in 1..65535) return
+            engine.closePort(appId, port)
         }
 
-        override fun stopListening() {
-            val appId = callingPackage() ?: return
-            engine.stopListening(appId)
-        }
-
-        override fun connect(deviceId: String?, timeoutMs: Long): MithaqResult {
+        override fun connect(deviceId: String?, port: Int, timeoutMs: Long): MithaqResult {
             val appId = callingPackage() ?: return MithaqResult(MithaqConnectError.SECURITY, -1, null)
             if (!approved(appId)) return MithaqResult(MithaqConnectError.SECURITY, -1, null)
+            if (port !in 1..65535) return MithaqResult(MithaqConnectError.REFUSED, -1, null)
             val target = deviceId.orEmpty()
             val timeout = timeoutMs.coerceIn(1L, MAX_CONNECT_TIMEOUT_MS)
             val handle = try {
-                runBlocking { engine.connect(appId, target, timeout) }
+                runBlocking { engine.connect(appId, target, port, timeout) }
             } catch (error: MithaqConnectException) {
                 return MithaqResult(error.code, -1, null)
             } catch (_: SecurityException) {

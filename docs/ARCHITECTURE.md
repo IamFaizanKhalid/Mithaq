@@ -3,14 +3,15 @@
 Mithaq is an application-agnostic peer-to-peer connectivity platform. It owns
 identity, contacts, discovery, connection management, transport selection,
 application registration/availability, reachability on request, and
-socket-equivalent virtual connections. It never interprets, stores, or
+socket-equivalent virtual connections and a Kotlin-stdlib-only HTTP/1.1
+client/server layer. It never interprets, stores, or
 acknowledges application data.
 
 ## Modules
 
 | Module | Public | Responsibility |
 |---|---|---|
-| `:sdk` | **yes** | AIDL contract, socket-equivalent client SDK, API constants. Apache-2.0. |
+| `:sdk` | **yes** | AIDL contract, socket-equivalent client SDK, HTTP/1.1 client/server, API constants. Apache-2.0. |
 | `:core` | no | Identity, contacts, discovery, transports, Noise sessions, virtual connections. |
 | `:app` | no | Compose UI and the exported bound service. |
 
@@ -578,15 +579,19 @@ responder one DH. Mithaq therefore rejects it cheaply:
 
 ### Virtual connections
 
-- Device IDs are addresses and the calling package is the connection's
-  implicit port. A registered application opens its port by listening; stopping
-  listening refuses new arrivals while existing connections stay alive,
-  including across failover.
+- Device IDs are host-like addresses; the calling package is an isolated
+  namespace and numeric ports `1..65535` select an endpoint inside the peer
+  application. A registered application opens individual ports with
+  `listen(port)` and closes them with the returned `Closeable`; a port with no
+  listener refuses new arrivals while existing connections stay alive,
+  including across failover. Ports are routing metadata and remain opaque to
+  Mithaq's payload handling.
 - Stream IDs are per physical connection; the dialer uses odd IDs, the responder
-  even IDs. `OPEN` carries `{appId, token}`, `OPEN_ACK`/`OPEN_REJECT` complete
-  the open, `DATA` carries opaque bytes at a byte offset, `ACK` reports bytes
-  consumed by the receiving application, and `FIN` closes one direction
-  gracefully. `RST` aborts both directions and discards buffered bytes.
+  even IDs. `OPEN` carries `{appId, port u16, token}`, `OPEN_ACK`/`OPEN_REJECT`
+  complete the open, `DATA` carries opaque bytes at a byte offset, `ACK` reports
+  bytes consumed by the receiving application, and `FIN` closes one direction
+  gracefully. `RST` aborts both directions and discards buffered bytes. A
+  malformed or zero-port `OPEN` is rejected.
 - Each connection is an ordered, duplicate-free byte stream with independent
   output and input shutdown. A sender blocks when its unacknowledged bytes
   reach the receiver's 256 KiB window; bytes are never silently dropped. The
@@ -597,7 +602,8 @@ responder one DH. Mithaq therefore rejects it cheaply:
   after every path fails for the rebind window does the connection reset.
 - A graceful local close delivers accepted writes and FIN; unread inbound data
   is acknowledged and discarded rather than turned into a reset.
-- `AVAILABILITY` advertises approved app IDs that are currently listening.
+- `AVAILABILITY` advertises approved app IDs that currently have at least one
+  port open.
 - Simultaneous dials are resolved deterministically: the better transport
   wins; between links of the same kind the lexicographically smaller
   ContactID keeps its outbound connection and the duplicate loser is closed on
@@ -706,11 +712,12 @@ polling timers, background jobs or persistent counters.
 ## AIDL contract (API version 1)
 
 `IMithaqService` exposes application registration/approval state, identity,
-the approved contact phonebook, reachability request/get, listener start/stop,
-and connection handle operations `connect`, `readConnection`,
-`writeConnection`, `shutdownOutput`, `shutdownInput`, `closeConnection` and
-`available`. The calling package identifies both the application and its
-implicit port; no app ID is supplied by the caller. Operations that return data
+the approved contact phonebook, reachability request/get, per-port listeners
+(`listen(port)`, `closePort(port)`), and connection handle operations
+`connect(deviceId, port, timeoutMs)`, `readConnection`, `writeConnection`,
+`shutdownOutput`, `shutdownInput`, `closeConnection` and `available`. The
+calling package identifies the application namespace; no app ID is supplied by
+the caller, and ports are validated to `1..65535`. Operations that return data
 plus status use the small `MithaqResult` parcelable. Contacts and devices are
 returned as a filtered JSON phonebook containing only approved contacts:
 `{id, name, devices: [{id, name, kind?, available}]}`. Pending, blocked,
@@ -722,8 +729,8 @@ methods go only at the end of the interface, because transaction IDs follow
 declaration order. Incompatible changes require a new API version, not a v1
 edit.
 
-`IMithaqCallback` delivers service state, incoming connections (handle plus
-device ID), connection resets and approved-device reachability changes.
+`IMithaqCallback` delivers service state, incoming connections (handle, device
+ID and port), connection resets and approved-device reachability changes.
 Application state is `0` registered, `1` unavailable, `2` pending approval, or
 `3` suspended by the universal shutdown switch. There is deliberately no
 transport-type callback or public stream ID or name: path changes and
@@ -731,12 +738,16 @@ repacketization are invisible to applications. Callbacks run on binder threads
 and must not block.
 
 The public SDK in `:sdk` maps this handle surface onto a blocking
-socket-equivalent `Connection`: blocking `read`/`write`/`flush`/`close`,
-`InputStream`/`OutputStream`, read timeout, `shutdownOutput` (FIN awaiting
-EOF after buffered bytes) and `shutdownInput` (discard inbound direction).
+socket-equivalent `Connection`: `deviceId` and `port` metadata, blocking
+`read`/`write`/`flush`/`close`, `InputStream`/`OutputStream`, read timeout,
+`shutdownOutput` (FIN awaiting EOF after buffered bytes) and `shutdownInput`
+(discard inbound direction). `MithaqClient.listen(port) { connection -> ... }`
+returns a `Closeable` for one port; `connect(deviceId, port, timeoutMs)` dials
+one port on an approved contact, and a port with no listener yields
+`ConnectException`.
 Errors follow standard Java meanings: `UnknownHostException` for unknown,
 malformed, blocked or non-contact device IDs; `ConnectException` when the peer
-application is not listening; `NoRouteToHostException` when no path exists in
+has no listener on that port; `NoRouteToHostException` when no path exists in
 the connect window; `SocketTimeoutException` for connect or read timeouts;
 `SocketException("Connection reset")` for peer RST, contact removal/block,
 shutdown switch, revocation or exhausted failover;
@@ -748,6 +759,24 @@ not approved or connections are suspended.
 Unlike TCP, a transient physical path change does not break a Mithaq
 connection: it resumes in place on another transport. TCP options such as
 Nagle, keepalive tuning, SO_LINGER, urgent data and multicast are not modelled.
+
+### SDK HTTP layer
+
+`:sdk` includes a blocking HTTP/1.1 client and a single-port server built on
+`MithaqClient`/`Connection`. `MithaqHttpUrl` parses
+`mithaq://DEVICE_ID[:PORT][/path][?query]` with default port 80 and preserves
+the device ID's case. The server handles one request per accepted connection
+and always answers `Connection: close`; the client sends `Connection: close`
+and uses a fresh Mithaq connection per request. Both support normal methods,
+headers and status lines, `Content-Length` and chunked decoding (including
+trailers), and bodies as `ByteArray`, `String` or `InputStream`. Requests and
+responses are bounded by configurable header/body limits and read timeouts;
+malformed, conflicting, folded, oversized or unsupported framing is rejected.
+There is no TLS, HTTP/2, WebSocket, redirect, cookie or JSON handling. HTTP
+classes accept an existing `MithaqClient` so applications can mix raw
+connections, servers and HTTP clients under one package registration; context
+constructors own and bind a client for HTTP-only applications. No new network
+probes, background jobs, polling timers or persistent stores are introduced.
 
 ## v1 status
 

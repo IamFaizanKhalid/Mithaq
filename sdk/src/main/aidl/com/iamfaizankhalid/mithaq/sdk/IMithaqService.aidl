@@ -7,9 +7,10 @@ import com.iamfaizankhalid.mithaq.sdk.MithaqResult;
 /**
  * Control-plane contract between an application and Mithaq.
  *
- * The calling package is the application's identity and its implicit port.
- * Device IDs are addressed like an IP address. Virtual connections carry an
- * ordered byte stream with half-close and receiver-window backpressure; this
+ * The calling package is the application's identity and its own routing
+ * namespace. Device IDs are addressed like host names; numeric ports 1..65535
+ * select an endpoint inside the peer application. A virtual connection carries
+ * an ordered byte stream with half-close and receiver-window backpressure; this
  * interface exposes handles and primitive results so the public SDK can map
  * them onto standard Java socket semantics.
  */
@@ -17,13 +18,13 @@ interface IMithaqService {
     int getApiVersion();
 
     /**
-     * Registers the calling package for callbacks and opens its port for new
-     * incoming connections. Access still requires the user to allow the app
-     * in Mithaq; registration alone grants nothing.
+     * Registers the calling package for callbacks and state events. No port is
+     * opened by registration itself. Access still requires the user to allow
+     * the app in Mithaq; registration alone grants nothing.
      */
     void registerApplication(IMithaqCallback callback);
 
-    /** Removes the callback, closes the port and resets live connections. */
+    /** Removes the callback, closes every port and resets live connections. */
     void unregisterApplication();
 
     /**
@@ -46,13 +47,15 @@ interface IMithaqService {
     int requestReachability(String deviceId);
     int getReachability(String deviceId);
 
-    // Listener control. Existing connections survive stopListening.
-    void startListening();
-    void stopListening();
+    // Port listeners. Existing connections survive closePort.
+    /** Opens a port for incoming connections; false if not registered or invalid. */
+    boolean listen(int port);
+    /** Stops accepting new connections on a port; existing connections stay. */
+    void closePort(int port);
 
     // Virtual connections. May block; call them off the UI thread.
     /** Result status is ok or a MithaqConnectError code; handle is valid on ok. */
-    MithaqResult connect(String deviceId, long timeoutMs);
+    MithaqResult connect(String deviceId, int port, long timeoutMs);
     /** Result status is ConnectionIo; data holds bytes when ok. */
     MithaqResult readConnection(int handle, int maxBytes, long timeoutMs);
     /** Result status is ConnectionIo; may block while the receive window is full. */

@@ -6,8 +6,8 @@ oneway interface IMithaqCallback {
     /** 0 = registered, 1 = unavailable, 2 = pending approval, 3 = suspended. */
     void onServiceStateChanged(int state);
 
-    /** A peer opened a connection while this application was listening. */
-    void onIncomingConnection(int handle, String deviceId);
+    /** A peer opened a connection to a port this application is listening on. */
+    void onIncomingConnection(int handle, String deviceId, int port);
 
     /** A live connection was reset; buffered bytes are gone. */
     void onConnectionReset(int handle);

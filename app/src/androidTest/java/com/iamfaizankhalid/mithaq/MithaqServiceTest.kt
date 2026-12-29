@@ -18,6 +18,9 @@ import com.iamfaizankhalid.mithaq.sdk.Connection
 import com.iamfaizankhalid.mithaq.sdk.IMithaqService
 import com.iamfaizankhalid.mithaq.sdk.MithaqClient
 import com.iamfaizankhalid.mithaq.sdk.MithaqEvents
+import com.iamfaizankhalid.mithaq.sdk.MithaqHttpClient
+import com.iamfaizankhalid.mithaq.sdk.MithaqHttpResponse
+import com.iamfaizankhalid.mithaq.sdk.MithaqHttpServer
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
 import com.iamfaizankhalid.mithaq.service.MithaqService
 import org.junit.After
@@ -30,6 +33,7 @@ import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.Closeable
 import java.net.ConnectException
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -46,6 +50,10 @@ import kotlin.concurrent.thread
  */
 @RunWith(AndroidJUnit4::class)
 class MithaqServiceTest {
+    private companion object {
+        const val TEST_PORT = 1
+    }
+
     private lateinit var context: Context
     private lateinit var engine: MithaqEngine
     private lateinit var packageNameValue: String
@@ -131,14 +139,14 @@ class MithaqServiceTest {
         assertEquals("", client.contactId())
         assertEquals("", client.displayName())
         assertTrue(client.contacts().isEmpty())
-        assertTrue(runCatching { client.connect("no-device") }.exceptionOrNull() is SecurityException)
+        assertTrue(runCatching { client.connect("no-device", TEST_PORT) }.exceptionOrNull() is SecurityException)
 
-        assertTrue(client.listen())
+        val listener = client.listen(TEST_PORT) { }
         events.awaitState(MithaqSdk.APP_STATE_PENDING)
         assertEquals(MithaqSdk.APP_STATE_PENDING, client.applicationState())
         assertEquals("", client.contactId())
         assertTrue(client.contacts().isEmpty())
-        assertTrue(runCatching { client.connect("no-device") }.exceptionOrNull() is SecurityException)
+        assertTrue(runCatching { client.connect("no-device", TEST_PORT) }.exceptionOrNull() is SecurityException)
 
         val peerA = Identity.generate()
         val peerB = Identity.generate()
@@ -181,10 +189,9 @@ class MithaqServiceTest {
         assertEquals(MithaqSdk.APP_STATE_UNAVAILABLE, client.applicationState())
         assertEquals("", client.contactId())
         assertTrue(client.contacts().isEmpty())
-        assertTrue(runCatching { client.connect(idA) }.exceptionOrNull() is SecurityException)
+        assertTrue(runCatching { client.connect(idA, TEST_PORT) }.exceptionOrNull() is SecurityException)
 
-        client.stopListening()
-        assertFalse(client.isListening)
+        listener.close()
         client.unregister()
         assertEquals(MithaqSdk.APP_STATE_UNAVAILABLE, client.applicationState())
     }
@@ -199,7 +206,7 @@ class MithaqServiceTest {
         val events = RecordingEvents()
         val client = approvedClient(events)
 
-        val conn = client.connect(contactId, 5_000)
+        val conn = client.connect(contactId, TEST_PORT, 5_000)
         assertEquals(contactId, conn.deviceId)
         val remote = link.host.awaitIncoming(packageNameValue)
 
@@ -256,7 +263,7 @@ class MithaqServiceTest {
         assertTrue(runCatching { conn.write(byteArrayOf(1)) }.exceptionOrNull() is SocketException)
 
         // A fresh connection proves shutdownOutput leaves the inbound half open.
-        val reader = client.connect(contactId, 5_000)
+        val reader = client.connect(contactId, TEST_PORT, 5_000)
         val readerRemote = link.host.awaitIncomingAt(1)
         reader.shutdownOutput()
         link.host.awaitClosed(readerRemote.streamId)
@@ -280,7 +287,7 @@ class MithaqServiceTest {
         sessions()[contactId] = link.local
         engine.approveContact(contactId)
         val client = approvedClient(RecordingEvents())
-        val conn = client.connect(contactId, 5_000)
+        val conn = client.connect(contactId, TEST_PORT, 5_000)
         val remote = link.host.awaitIncoming(packageNameValue)
 
         val inbound = ByteArray(128 * 1024) { (it % 251).toByte() }
@@ -329,7 +336,7 @@ class MithaqServiceTest {
         sessions()[contactId] = link.local
         engine.approveContact(contactId)
         val client = approvedClient(RecordingEvents())
-        val conn = client.connect(contactId, 5_000)
+        val conn = client.connect(contactId, TEST_PORT, 5_000)
         val remote = link.host.awaitIncoming(packageNameValue)
 
         conn.write("accepted".toByteArray())
@@ -354,7 +361,7 @@ class MithaqServiceTest {
         sessions()[contactId] = link.local
         engine.approveContact(contactId)
         val client = approvedClient(RecordingEvents())
-        val conn = client.connect(contactId, 5_000)
+        val conn = client.connect(contactId, TEST_PORT, 5_000)
         val remote = link.host.awaitIncoming(packageNameValue)
 
         link.host.autoAck = false
@@ -392,7 +399,7 @@ class MithaqServiceTest {
         val client = approvedClient(RecordingEvents())
 
         // Peer RST wakes a blocked reader and discards data.
-        val first = client.connect(contactId, 5_000)
+        val first = client.connect(contactId, TEST_PORT, 5_000)
         val firstRemote = link.host.awaitIncomingAt(0)
         val blockedRead = AtomicReference<Throwable?>()
         val reader = thread(name = "reset-reader") {
@@ -412,7 +419,7 @@ class MithaqServiceTest {
         first.close()
 
         // Contact removal resets both sides.
-        val second = client.connect(contactId, 5_000)
+        val second = client.connect(contactId, TEST_PORT, 5_000)
         val secondRemote = link.host.awaitIncomingAt(1)
         val removalRead = AtomicReference<Throwable?>()
         val removalReader = thread(name = "removal-reader") {
@@ -437,7 +444,7 @@ class MithaqServiceTest {
         val link2 = openLink(peer2, PeerTransport.WI_FI, "reset2")
         sessions()[contactId2] = link2.local
         engine.approveContact(contactId2)
-        val third = client.connect(contactId2, 5_000)
+        val third = client.connect(contactId2, TEST_PORT, 5_000)
         val thirdRemote = link2.host.awaitIncoming(packageNameValue)
         engine.setConnectionsSuspended(true)
         assertSocketError(runCatching { third.read() }.exceptionOrNull(), "Connection reset")
@@ -448,7 +455,7 @@ class MithaqServiceTest {
         // Resume on a fresh path, then unregistering resets live connections.
         val resumed = openLink(peer2, PeerTransport.WI_FI, "reset2-resume")
         sessions()[contactId2] = resumed.local
-        val fourth = client.connect(contactId2, 5_000)
+        val fourth = client.connect(contactId2, TEST_PORT, 5_000)
         val fourthRemote = resumed.host.awaitIncoming(packageNameValue)
         client.unregister()
         assertSocketError(runCatching { fourth.read() }.exceptionOrNull(), "Connection reset")
@@ -465,7 +472,7 @@ class MithaqServiceTest {
         engine.approveContact(contactId)
         val client = approvedClient(RecordingEvents())
 
-        val conn = client.connect(contactId, 5_000)
+        val conn = client.connect(contactId, TEST_PORT, 5_000)
         val first = primary.host.awaitIncoming(packageNameValue)
         // Leave the first bytes unacknowledged so failover must replay them.
         primary.host.autoAck = false
@@ -528,13 +535,16 @@ class MithaqServiceTest {
         assertEquals(2, accepted.read(buffer, 0, buffer.size, 2_000))
         assertArrayEquals("hi".toByteArray(), buffer.copyOf(2))
 
-        // Stop listening: the live connection keeps working, new arrivals are refused.
-        client.stopListening()
-        assertFalse(client.isListening)
+        // Closing the port keeps the live connection working but refuses new arrivals.
+        val firstListener = checkNotNull(events.portListener)
+        firstListener.close()
+        events.portListener = null
         primary.remote.sendData(remoteId, 2, "still".toByteArray())
         assertEquals(5, accepted.read(buffer, 0, buffer.size, 2_000))
         val refused = runCatching {
-            kotlinx.coroutines.runBlocking { primary.remote.openRemoteStream(packageNameValue, 555L) }
+            kotlinx.coroutines.runBlocking {
+                primary.remote.openRemoteStream(packageNameValue, TEST_PORT, 555L)
+            }
         }.exceptionOrNull()
         assertTrue("new incoming should be rejected: $refused", refused is PeerConnection.StreamOpenException)
         assertEquals(
@@ -558,8 +568,7 @@ class MithaqServiceTest {
         accepted.close()
 
         // Listening can be explicitly reopened for new arrivals.
-        assertTrue(client.startListening())
-        assertTrue(client.isListening)
+        events.portListener = client.listen(TEST_PORT) { events.recordAccepted(it) }
         val reopenedId = runBlockingOpen(replacement, 777L)
         val second = events.awaitAccepted(index = 1)
         replacement.remote.sendData(reopenedId, 0, "new".toByteArray())
@@ -577,31 +586,216 @@ class MithaqServiceTest {
         engine.approveContact(contactId)
         val client = approvedClient(RecordingEvents())
 
-        assertTrue(runCatching { client.connect("not-a-device") }.exceptionOrNull() is UnknownHostException)
-        assertTrue(runCatching { client.connect("nope") }.exceptionOrNull() is UnknownHostException)
+        assertTrue(runCatching { client.connect("not-a-device", TEST_PORT) }.exceptionOrNull() is UnknownHostException)
+        assertTrue(runCatching { client.connect("nope", TEST_PORT) }.exceptionOrNull() is UnknownHostException)
         val other = Identity.generate()
-        assertTrue(runCatching { client.connect(other.contactId) }.exceptionOrNull() is UnknownHostException)
+        assertTrue(runCatching { client.connect(other.contactId, TEST_PORT) }.exceptionOrNull() is UnknownHostException)
 
         val blockedPeer = Identity.generate()
         val blockedId = addContact(blockedPeer)
         engine.approveContact(blockedId)
         engine.contacts.setBlocked(blockedId, true)
-        assertTrue(runCatching { client.connect(blockedId) }.exceptionOrNull() is UnknownHostException)
+        assertTrue(runCatching { client.connect(blockedId, TEST_PORT) }.exceptionOrNull() is UnknownHostException)
 
         // Peer application not listening -> ConnectException.
         link.host.acceptStreams = false
-        assertTrue(runCatching { client.connect(contactId, 2_000) }.exceptionOrNull() is ConnectException)
+        assertTrue(runCatching { client.connect(contactId, TEST_PORT, 2_000) }.exceptionOrNull() is ConnectException)
 
         // No answer in the connect window -> SocketTimeoutException.
         link.host.acceptStreams = true
         val gate = CountDownLatch(1)
         link.host.incomingGate = gate
         val started = System.currentTimeMillis()
-        val timedOut = runCatching { client.connect(contactId, 350) }.exceptionOrNull()
+        val timedOut = runCatching { client.connect(contactId, TEST_PORT, 350) }.exceptionOrNull()
         assertTrue("expected timeout but got $timedOut", timedOut is SocketTimeoutException)
         assertTrue(System.currentTimeMillis() - started < 3_000)
         gate.countDown()
         link.host.incomingGate = null
+    }
+
+    @Test
+    fun httpClientSendsGetPostChunkedResponseAndReportsRefusedPort() {
+        val peer = Identity.generate()
+        val contactId = addContact(peer)
+        val link = openLink(peer, PeerTransport.WI_FI, "http-client")
+        sessions()[contactId] = link.local
+        engine.approveContact(contactId)
+        val client = approvedClient(RecordingEvents())
+        val http = MithaqHttpClient(client, connectTimeoutMs = 5_000, readTimeoutMs = 5_000)
+
+        // GET: request line, Host, Connection: close, and a chunked response.
+        val getResponse = AtomicReference<MithaqHttpResponse?>()
+        val getError = AtomicReference<Throwable?>()
+        val getter = thread(name = "http-get") {
+            try {
+                getResponse.set(
+                    http.get("mithaq://$contactId:8080/hello?x=1").execute(),
+                )
+            } catch (error: Throwable) {
+                getError.set(error)
+            }
+        }
+        val getRemote = link.host.awaitIncoming(packageNameValue, port = 8080)
+        assertEquals(8080, getRemote.port)
+        link.host.awaitText(getRemote.streamId, "GET /hello?x=1 HTTP/1.1\r\n")
+        link.host.awaitText(getRemote.streamId, "Host: $contactId:8080\r\n")
+        link.host.awaitText(getRemote.streamId, "Connection: close\r\n")
+        val chunked = (
+            "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: text/plain\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                "5\r\nhello\r\n" +
+                "6\r\n world\r\n" +
+                "0\r\n\r\n"
+            ).toByteArray(Charsets.ISO_8859_1)
+        link.remote.sendData(getRemote.streamId, 0, chunked)
+        link.remote.sendFin(getRemote.streamId)
+        getter.join(10_000)
+        assertFalse("GET blocked", getter.isAlive)
+        assertEquals(null, getError.get())
+        val get = checkNotNull(getResponse.get())
+        assertEquals(200, get.statusCode)
+        assertEquals("hello world", get.bodyText())
+        assertEquals("text/plain", get.header("Content-Type"))
+
+        // POST: body with Content-Length and a fixed-length response.
+        val postResponse = AtomicReference<MithaqHttpResponse?>()
+        val postError = AtomicReference<Throwable?>()
+        val poster = thread(name = "http-post") {
+            try {
+                postResponse.set(
+                    http.post("mithaq://$contactId:8080/echo")
+                        .header("Content-Type", "text/plain")
+                        .body("ping")
+                        .execute(),
+                )
+            } catch (error: Throwable) {
+                postError.set(error)
+            }
+        }
+        val postRemote = link.host.awaitIncomingAt(1)
+        assertEquals(8080, postRemote.port)
+        link.host.awaitText(postRemote.streamId, "POST /echo HTTP/1.1\r\n")
+        link.host.awaitText(postRemote.streamId, "Content-Length: 4\r\n")
+        link.host.awaitText(postRemote.streamId, "\r\n\r\nping")
+        link.remote.sendData(
+            postRemote.streamId,
+            0,
+            "HTTP/1.1 201 Created\r\nContent-Length: 4\r\n\r\npong".toByteArray(Charsets.ISO_8859_1),
+        )
+        link.remote.sendFin(postRemote.streamId)
+        poster.join(10_000)
+        assertFalse("POST blocked", poster.isAlive)
+        assertEquals(null, postError.get())
+        val post = checkNotNull(postResponse.get())
+        assertEquals(201, post.statusCode)
+        assertEquals("pong", post.bodyText())
+
+        // A port with no listener on the remote end is refused.
+        link.host.acceptStreams = false
+        val refused = runCatching {
+            http.get("mithaq://$contactId:9090/").execute()
+        }.exceptionOrNull()
+        assertTrue("expected ConnectException but got $refused", refused is ConnectException)
+        link.host.acceptStreams = true
+        http.close()
+    }
+
+    @Test
+    fun httpServerServesPortsAndEnforcesLimits() {
+        val peer = Identity.generate()
+        val contactId = addContact(peer)
+        val link = openLink(peer, PeerTransport.WI_FI, "http-server")
+        sessions()[contactId] = link.local
+        engine.approveContact(contactId)
+        val client = approvedClient(RecordingEvents())
+        val server = MithaqHttpServer(
+            client = client,
+            port = 8080,
+            readTimeoutMs = 5_000,
+            maxRequestHeaderBytes = 1_024,
+            maxRequestBodyBytes = 16,
+        )
+        server.start { request ->
+            when (request.path) {
+                "/echo" -> MithaqHttpResponse(200)
+                    .header("Content-Type", "text/plain")
+                    .header("X-Remote", request.remoteDeviceId)
+                    .body(request.bodyText())
+                "/hello" -> MithaqHttpResponse(200).body("hi?${request.query}")
+                "/boom" -> throw IllegalStateException("handler failure")
+                else -> MithaqHttpResponse(404).body("missing")
+            }
+        }
+
+        // POST body is reassembled before the handler runs.
+        val echoId = runBlockingOpen(link, 81_001L, port = 8080)
+        val post = (
+            "POST /echo?x=1 HTTP/1.1\r\n" +
+                "Host: device\r\n" +
+                "Content-Length: 4\r\n" +
+                "Connection: close\r\n" +
+                "\r\n" +
+                "ping"
+            ).toByteArray(Charsets.ISO_8859_1)
+        link.remote.sendData(echoId, 0, post)
+        link.remote.sendFin(echoId)
+        link.host.awaitText(echoId, "HTTP/1.1 200 OK\r\n")
+        link.host.awaitText(echoId, "Content-Length: 4\r\n")
+        link.host.awaitText(echoId, "Connection: close\r\n")
+        link.host.awaitText(echoId, "\r\n\r\nping")
+
+        // Chunked request bodies are accepted too.
+        val helloId = runBlockingOpen(link, 81_002L, port = 8080)
+        val get = (
+            "GET /hello?name=x HTTP/1.1\r\n" +
+                "Host: device\r\n" +
+                "\r\n"
+            ).toByteArray(Charsets.ISO_8859_1)
+        link.remote.sendData(helloId, 0, get)
+        link.remote.sendFin(helloId)
+        link.host.awaitText(helloId, "HTTP/1.1 200 OK\r\n")
+        link.host.awaitText(helloId, "\r\n\r\nhi?name=x")
+
+        // A handler exception becomes 500 without killing the server.
+        val boomId = runBlockingOpen(link, 81_003L, port = 8080)
+        link.remote.sendData(
+            boomId,
+            0,
+            "GET /boom HTTP/1.1\r\nHost: device\r\n\r\n".toByteArray(Charsets.ISO_8859_1),
+        )
+        link.host.awaitText(boomId, "HTTP/1.1 500 Internal Server Error\r\n")
+
+        // Body over the configured limit is rejected before the handler.
+        val largeId = runBlockingOpen(link, 81_004L, port = 8080)
+        link.remote.sendData(
+            largeId,
+            0,
+            "POST /echo HTTP/1.1\r\nHost: device\r\nContent-Length: 17\r\n\r\n"
+                .toByteArray(Charsets.ISO_8859_1),
+        )
+        link.host.awaitText(largeId, "HTTP/1.1 413 Payload Too Large\r\n")
+
+        // A port with no open listener is refused.
+        val refused = runCatching {
+            runBlockingOpen(link, 81_005L, port = 8081)
+        }.exceptionOrNull()
+        assertTrue("expected refused stream but got $refused", refused is PeerConnection.StreamOpenException)
+        assertEquals(
+            PeerConnection.OpenFailure.REJECTED,
+            (refused as PeerConnection.StreamOpenException).failure,
+        )
+
+        // Closing the server closes the port.
+        server.close()
+        val afterClose = runCatching {
+            runBlockingOpen(link, 81_006L, port = 8080)
+        }.exceptionOrNull()
+        assertTrue(
+            "expected refused stream after server close but got $afterClose",
+            afterClose is PeerConnection.StreamOpenException,
+        )
     }
 
     // ---- Harness ---------------------------------------------------------------
@@ -617,14 +811,14 @@ class MithaqServiceTest {
         val client = newClient(events)
         assertTrue("bind failed", client.bind())
         events.awaitConnected()
-        assertTrue("listen failed", client.listen())
+        events.portListener = client.listen(TEST_PORT) { events.recordAccepted(it) }
         events.awaitState(MithaqSdk.APP_STATE_REGISTERED)
         return client
     }
 
-    private fun runBlockingOpen(link: LoopbackLink, token: Long): Int =
+    private fun runBlockingOpen(link: LoopbackLink, token: Long, port: Int = TEST_PORT): Int =
         kotlinx.coroutines.runBlocking {
-            link.remote.openRemoteStream(packageNameValue, token, timeoutMs = 5_000)
+            link.remote.openRemoteStream(packageNameValue, port, token, timeoutMs = 5_000)
         }
 
     private fun bindRawService() {
@@ -789,6 +983,9 @@ class MithaqServiceTest {
         private val accepted = mutableListOf<Connection>()
         private val contactChanges = mutableListOf<Pair<String, Int>>()
 
+        @Volatile
+        var portListener: Closeable? = null
+
         override fun onServiceConnected() {
             synchronized(lock) {
                 connected = true
@@ -805,7 +1002,7 @@ class MithaqServiceTest {
             }
         }
 
-        override fun onConnectionAccepted(connection: Connection) {
+        fun recordAccepted(connection: Connection) {
             synchronized(lock) {
                 accepted += connection
                 lock.notifyAll()

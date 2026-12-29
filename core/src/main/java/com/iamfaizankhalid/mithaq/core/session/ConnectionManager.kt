@@ -3005,14 +3005,15 @@ class ConnectionManager(
         connection: PeerConnection,
         remoteStreamId: Int,
         appId: String,
+        port: Int,
         token: Long,
     ): Boolean {
         val contact = contacts.get(connection.contactId)
         if (contact == null || !contact.approved || contact.blocked) {
-            host.onLog("stream: rejected ${connection.contactId}/$appId (not approved)")
+            host.onLog("stream: rejected ${connection.contactId}/$appId:$port (not approved)")
             return false
         }
-        return host.onIncomingStream(connection, remoteStreamId, appId, token)
+        return host.onIncomingStream(connection, remoteStreamId, appId, port, token)
     }
 
     override fun onStreamData(

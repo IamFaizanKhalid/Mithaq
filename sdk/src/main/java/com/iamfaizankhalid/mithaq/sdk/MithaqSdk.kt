@@ -52,6 +52,12 @@ object MithaqSdk {
 
     /** Used when connect() is called without an explicit timeout. */
     const val DEFAULT_CONNECT_TIMEOUT_MS: Long = 30_000L
+
+    const val MIN_PORT: Int = 1
+    const val MAX_PORT: Int = 65535
+
+    @JvmStatic
+    fun isValidPort(port: Int): Boolean = port in MIN_PORT..MAX_PORT
 }
 
 /** Status codes carried across AIDL; the SDK turns them into socket errors. */
@@ -97,14 +103,16 @@ interface MithaqEvents {
     fun onServiceDisconnected() = Unit
     fun onApplicationState(state: Int) = Unit
 
-    /**
-     * A peer connected while this application was listening. The returned
-     * [Connection] is already open for reading and writing.
-     */
-    fun onConnectionAccepted(connection: Connection) = Unit
-
     /** Reachability of an approved device changed. */
     fun onContactChanged(deviceId: String, reachability: Int) = Unit
+}
+
+/**
+ * Receives one accepted connection for a port registered with
+ * [MithaqClient.listen]. Called on a binder thread; do not block here.
+ */
+fun interface MithaqConnectionListener {
+    fun onConnection(connection: Connection)
 }
 
 /** Opens Mithaq on its Apps tab so the user can approve this application. */
@@ -133,6 +141,8 @@ private const val MAX_READ_CHUNK = 64 * 1024
 class Connection internal constructor(
     private val service: IMithaqService,
     val deviceId: String,
+    /** Destination port selected by the peer, 1..65535. */
+    val port: Int,
     internal val handle: Int,
     private val owner: ConnectionOwner,
 ) : Closeable {
@@ -408,29 +418,55 @@ class MithaqClient @JvmOverloads constructor(
     private val appContext: Context = context.applicationContext
     private val connections = ConcurrentHashMap<Int, Connection>()
 
+    /** Guards registration and the local port table. */
+    private val lifecycleLock = Any()
+    private val listenerBindings = HashMap<Int, PortListener>()
+
     @Volatile
     private var boundService: IMithaqService? = null
 
     @Volatile
     private var registered = false
 
-    @Volatile
-    private var listening = false
+    /** Wakes callers waiting for the asynchronous service connection. */
+    private val serviceWaitLock = Object()
+
+    private inner class PortListener(
+        val port: Int,
+        val listener: MithaqConnectionListener,
+    ) : Closeable {
+        override fun close() {
+            val service = synchronized(lifecycleLock) {
+                if (listenerBindings[port] !== this) return
+                listenerBindings.remove(port)
+                boundService
+            }
+            runCatching { service?.closePort(port) }
+        }
+    }
 
     private val callback = object : IMithaqCallback.Stub() {
         override fun onServiceStateChanged(state: Int) {
             events.onApplicationState(state)
         }
 
-        override fun onIncomingConnection(handle: Int, deviceId: String?) {
-            val service = boundService ?: return
-            val connection = Connection(service, deviceId.orEmpty(), handle, this@MithaqClient)
-            val existing = connections.putIfAbsent(handle, connection)
-            if (existing != null) {
+        override fun onIncomingConnection(handle: Int, deviceId: String?, port: Int) {
+            val binding = synchronized(lifecycleLock) { listenerBindings[port] }
+            val service = boundService
+            if (binding == null || service == null) {
+                runCatching { service?.closeConnection(handle) }
+                return
+            }
+            val connection = Connection(service, deviceId.orEmpty(), port, handle, this@MithaqClient)
+            if (connections.putIfAbsent(handle, connection) != null) {
                 connection.markReset()
                 return
             }
-            events.onConnectionAccepted(connection)
+            try {
+                binding.listener.onConnection(connection)
+            } catch (_: Exception) {
+                runCatching { connection.close() }
+            }
         }
 
         override fun onConnectionReset(handle: Int) {
@@ -455,6 +491,7 @@ class MithaqClient @JvmOverloads constructor(
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val bound = IMithaqService.Stub.asInterface(binder)
             boundService = bound
+            synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
             events.onServiceConnected()
         }
 
@@ -478,11 +515,14 @@ class MithaqClient @JvmOverloads constructor(
     private var closed = false
 
     private fun handleServiceLost(rebindNow: Boolean) {
+        synchronized(lifecycleLock) {
+            listenerBindings.clear()
+            registered = false
+        }
         boundService = null
         bound = false
-        registered = false
-        listening = false
         resetAllConnections()
+        synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
         events.onServiceDisconnected()
         if (rebindNow) scheduleRebind()
     }
@@ -508,6 +548,24 @@ class MithaqClient @JvmOverloads constructor(
         connections.remove(handle, connection)
     }
 
+    /** True while the service binder is connected and usable immediately. */
+    internal val isServiceConnected: Boolean get() = boundService != null
+
+    /** Blocks until the service binder is connected or [timeoutMs] expires. */
+    internal fun awaitService(timeoutMs: Long): IMithaqService {
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(0L)
+        synchronized(serviceWaitLock) {
+            while (true) {
+                boundService?.let { return it }
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) {
+                    throw SocketTimeoutException("Mithaq service is not connected")
+                }
+                serviceWaitLock.wait(remaining)
+            }
+        }
+    }
+
     fun bind(): Boolean {
         closed = false
         if (bound) return true
@@ -527,54 +585,68 @@ class MithaqClient @JvmOverloads constructor(
     fun unbind() {
         closed = true
         mainHandler.removeCallbacks(rebind)
+        synchronized(lifecycleLock) {
+            listenerBindings.clear()
+            registered = false
+        }
         boundService = null
-        registered = false
-        listening = false
         resetAllConnections()
+        synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
         if (!bound) return
         bound = false
         runCatching { appContext.unbindService(connection) }
     }
 
     /**
-     * Registers this application, delivers events and opens its port for
-     * incoming connections. Requires the user's approval in Mithaq.
+     * Opens [port] for incoming connections and registers this application's
+     * callback if needed. Multiple different ports may be open at once; a port
+     * can have only one listener. Closing the returned handle stops accepting
+     * new connections on that port while live connections continue.
+     *
+     * Throws [IllegalStateException] if the service is not connected or the
+     * port already has a listener. Requires the user's approval in Mithaq;
+     * until then Mithaq holds the listener closed and refuses arrivals.
      */
-    fun listen(): Boolean {
-        val service = boundService ?: return false
-        return runCatching {
-            service.registerApplication(callback)
-            registered = true
-            listening = true
-            true
-        }.getOrDefault(false)
+    fun listen(port: Int, listener: MithaqConnectionListener): Closeable {
+        requirePort(port)
+        synchronized(lifecycleLock) {
+            val service = boundService
+                ?: throw IllegalStateException("Mithaq service is not connected")
+            check(!listenerBindings.containsKey(port)) {
+                "Port $port already has a listener"
+            }
+            if (!registered) {
+                try {
+                    service.registerApplication(callback)
+                } catch (error: RemoteException) {
+                    throw IllegalStateException("Mithaq service is not connected", error)
+                }
+                registered = true
+            }
+            val binding = PortListener(port, listener)
+            listenerBindings[port] = binding
+            val opened = try {
+                service.listen(port)
+            } catch (error: RemoteException) {
+                listenerBindings.remove(port, binding)
+                throw IllegalStateException("Mithaq service is not connected", error)
+            }
+            if (!opened) {
+                listenerBindings.remove(port, binding)
+                throw IllegalStateException("Mithaq did not open port $port")
+            }
+            return binding
+        }
     }
 
-    /** Stops accepting new incoming connections; live connections continue. */
-    fun stopListening() {
-        val service = boundService ?: return
-        runCatching { service.stopListening() }
-        listening = false
-    }
-
-    /** Re-opens the port for a registered application. */
-    fun startListening(): Boolean {
-        val service = boundService ?: return false
-        if (!registered) return listen()
-        return runCatching {
-            service.startListening()
-            listening = true
-            true
-        }.getOrDefault(false)
-    }
-
-    val isListening: Boolean get() = registered && listening
-
-    /** Removes registration and resets this application's live connections. */
+    /** Removes registration, closes all ports and resets live connections. */
     fun unregister() {
-        runCatching { boundService?.unregisterApplication() }
-        registered = false
-        listening = false
+        val service = synchronized(lifecycleLock) {
+            listenerBindings.clear()
+            registered = false
+            boundService
+        }
+        runCatching { service?.unregisterApplication() }
         resetAllConnections()
     }
 
@@ -595,24 +667,27 @@ class MithaqClient @JvmOverloads constructor(
     }
 
     /**
-     * Dials an application port on [deviceId]. Devices are addressed like
-     * hosts; the calling package is the implicit port.
+     * Dials a numeric [port] on [deviceId]. Devices are addressed like hosts;
+     * the calling package is this application's isolated namespace. A port
+     * with no listener on the peer refuses the connection.
      */
     @JvmOverloads
     fun connect(
         deviceId: String,
+        port: Int,
         timeoutMs: Long = MithaqSdk.DEFAULT_CONNECT_TIMEOUT_MS,
     ): Connection {
+        requirePort(port)
         require(timeoutMs > 0L) { "timeoutMs must be positive" }
         val service = boundService ?: throw ConnectException("Mithaq service is not connected")
         val result = try {
-            service.connect(deviceId, timeoutMs)
+            service.connect(deviceId, port, timeoutMs)
         } catch (error: RemoteException) {
             throw ConnectException("Mithaq service is not connected").apply { initCause(error) }
         }
         when (result.status) {
             ConnectionIo.OK -> {
-                val connection = Connection(service, deviceId, result.handle, this)
+                val connection = Connection(service, deviceId, port, result.handle, this)
                 connections[result.handle] = connection
                 return connection
             }
@@ -678,6 +753,10 @@ class MithaqClient @JvmOverloads constructor(
             )
         }
         return result
+    }
+
+    private fun requirePort(port: Int) {
+        require(MithaqSdk.isValidPort(port)) { "port must be in ${MithaqSdk.MIN_PORT}..${MithaqSdk.MAX_PORT}" }
     }
 
     private companion object {

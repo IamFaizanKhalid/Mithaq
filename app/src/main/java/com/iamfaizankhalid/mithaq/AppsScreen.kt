@@ -488,7 +488,7 @@ internal fun AppConnectionRow(connection: AppConnectionView, onClose: () -> Unit
         Column(Modifier.weight(1f)) {
             Text(
                 if (connection.streamOpen) {
-                    "${connection.displayName} · ${connection.streamName}"
+                    "${connection.displayName} · port ${connection.port}"
                 } else {
                     connection.displayName
                 },

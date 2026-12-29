@@ -76,8 +76,8 @@ object AppConnectionType {
 interface MithaqAppCallback {
     fun onServiceState(state: Int)
 
-    /** A new incoming connection was accepted for a listening application. */
-    fun onIncomingConnection(handleId: Int, deviceId: String)
+    /** A new incoming connection was accepted on one of the application's ports. */
+    fun onIncomingConnection(handleId: Int, deviceId: String, port: Int)
 
     /** A connection ended because of a reset; buffered bytes are gone. */
     fun onConnectionReset(handleId: Int)
@@ -317,7 +317,8 @@ data class AppConnectionView(
     val appId: String,
     val contactId: String,
     val displayName: String,
-    val streamName: String,
+    /** Destination port; 0 for a physical link row that is not a connection. */
+    val port: Int,
     val incoming: Boolean,
     val transport: String,
     val openForMs: Long,
