@@ -428,6 +428,9 @@ class MithaqClient @JvmOverloads constructor(
     @Volatile
     private var registered = false
 
+    @Volatile
+    private var shouldRegister = false
+
     /** Wakes callers waiting for the asynchronous service connection. */
     private val serviceWaitLock = Object()
 
@@ -492,6 +495,10 @@ class MithaqClient @JvmOverloads constructor(
             val bound = IMithaqService.Stub.asInterface(binder)
             boundService = bound
             synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
+            val shouldRegisterNow = synchronized(lifecycleLock) {
+                shouldRegister && !closed
+            }
+            if (shouldRegisterNow) registerWith(bound, throwOnFailure = false)
             events.onServiceConnected()
         }
 
@@ -566,9 +573,21 @@ class MithaqClient @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Binds to Mithaq and registers this application as soon as the service is
+     * connected. Registration is automatic, so outbound-only and HTTP-only
+     * applications receive application-state, contact and reachability events
+     * without opening a listener.
+     */
     fun bind(): Boolean {
-        closed = false
-        if (bound) return true
+        synchronized(lifecycleLock) {
+            closed = false
+            shouldRegister = true
+        }
+        if (bound) {
+            boundService?.let { registerWith(it, throwOnFailure = false) }
+            return true
+        }
         val intent = Intent(MithaqSdk.SERVICE_ACTION).apply {
             setClassName(MithaqSdk.SERVICE_PACKAGE, MithaqSdk.SERVICE_CLASS)
         }
@@ -582,19 +601,52 @@ class MithaqClient @JvmOverloads constructor(
         return bound
     }
 
+    /**
+     * Unregisters the application, closes its ports and resets live
+     * connections before unbinding from Mithaq. Call [bind] to use the client
+     * again.
+     */
     fun unbind() {
         closed = true
         mainHandler.removeCallbacks(rebind)
-        synchronized(lifecycleLock) {
-            listenerBindings.clear()
-            registered = false
-        }
+        unregister()
         boundService = null
-        resetAllConnections()
         synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
         if (!bound) return
         bound = false
         runCatching { appContext.unbindService(connection) }
+    }
+
+    private fun registerWith(service: IMithaqService, throwOnFailure: Boolean): Boolean {
+        synchronized(lifecycleLock) {
+            if (registered) return true
+            return try {
+                service.registerApplication(callback)
+                registered = true
+                true
+            } catch (error: RemoteException) {
+                if (throwOnFailure) {
+                    throw IllegalStateException("Mithaq service is not connected", error)
+                }
+                false
+            }
+        }
+    }
+
+    /**
+     * Registers the application callback with Mithaq. Binding registers
+     * automatically; call this only to re-register after [unregister] while
+     * the same client remains bound. Idempotent.
+     *
+     * Throws [IllegalStateException] if the service is not connected.
+     */
+    fun register() {
+        synchronized(lifecycleLock) {
+            shouldRegister = true
+            val service = boundService
+                ?: throw IllegalStateException("Mithaq service is not connected")
+            registerWith(service, throwOnFailure = true)
+        }
     }
 
     /**
@@ -615,14 +667,8 @@ class MithaqClient @JvmOverloads constructor(
             check(!listenerBindings.containsKey(port)) {
                 "Port $port already has a listener"
             }
-            if (!registered) {
-                try {
-                    service.registerApplication(callback)
-                } catch (error: RemoteException) {
-                    throw IllegalStateException("Mithaq service is not connected", error)
-                }
-                registered = true
-            }
+            shouldRegister = true
+            registerWith(service, throwOnFailure = true)
             val binding = PortListener(port, listener)
             listenerBindings[port] = binding
             val opened = try {
@@ -644,6 +690,7 @@ class MithaqClient @JvmOverloads constructor(
         val service = synchronized(lifecycleLock) {
             listenerBindings.clear()
             registered = false
+            shouldRegister = false
             boundService
         }
         runCatching { service?.unregisterApplication() }
@@ -680,6 +727,12 @@ class MithaqClient @JvmOverloads constructor(
         requirePort(port)
         require(timeoutMs > 0L) { "timeoutMs must be positive" }
         val service = boundService ?: throw ConnectException("Mithaq service is not connected")
+        if (!registered) {
+            synchronized(lifecycleLock) { shouldRegister = true }
+            if (!registerWith(service, throwOnFailure = false)) {
+                throw ConnectException("Mithaq service is not connected")
+            }
+        }
         val result = try {
             service.connect(deviceId, port, timeoutMs)
         } catch (error: RemoteException) {

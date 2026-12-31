@@ -53,9 +53,11 @@ android {
     }
 }
 
+val sdkVersion: String = providers.gradleProperty("mithaqSdkVersion").get()
+
 val javadocJar = tasks.register<Jar>("javadocJar") {
     archiveBaseName.set("sdk")
-    archiveVersion.set("1.0.0")
+    archiveVersion.set(sdkVersion)
     archiveClassifier.set("javadoc")
 }
 
@@ -76,7 +78,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "io.github.iamfaizankhalid.mithaq"
                 artifactId = "sdk"
-                version = "1.0.0"
+                version = sdkVersion
                 artifact(javadocJar)
                 pom {
                     name.set("Mithaq SDK")

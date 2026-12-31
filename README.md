@@ -33,10 +33,16 @@ Debug builds do not run GitHub update checks. The local `:sdk` debug variant
 targets that debug app; only the release SDK artifact is published, and it keeps
 the release address (`com.iamfaizankhalid.mithaq`).
 
-The SDK is published as:
+The SDK version is set by `mithaqSdkVersion` in the root `gradle.properties`
+(currently `1.0.1`). Version `1.0.1` is prepared for the v1 release, but
+publishing to Maven Central is deferred until v1 ships. The existing `1.0.0`
+artifact is an abandoned pre-release that predates the numeric-port and
+socket-equivalent API.
+
+When publishing is enabled, the SDK coordinate is:
 
 ```text
-io.github.iamfaizankhalid.mithaq:sdk:1.0.0
+io.github.iamfaizankhalid.mithaq:sdk:1.0.1
 ```
 
 SDK releases are published to Maven Central from GitHub Actions
@@ -63,6 +69,113 @@ Central Portal token and GPG key settings, and run:
 
 v1 scope, the frozen API contract, and the remaining release gates are in
 [`docs/V1.md`](docs/V1.md).
+
+## SDK usage
+
+Applications depend only on the SDK and never link against `:core`:
+
+```kotlin
+dependencies {
+    implementation("io.github.iamfaizankhalid.mithaq:sdk:1.0.1")
+}
+```
+
+### Lifecycle and approval
+
+Create one `MithaqClient`, call `bind()`, and call `unbind()` when the
+application is finished. Binding registers the application automatically, so
+outbound-only and HTTP-only applications receive state, contact, and
+reachability callbacks without opening a listener. The first registration is
+pending until the user allows the application in Mithaq; use
+`openMithaqAppAccess(context)` to take the user to the Apps tab. `unbind()`
+unregisters the application and closes its ports and live connections.
+
+```kotlin
+val client = MithaqClient(
+    context,
+    object : MithaqEvents {
+        override fun onApplicationState(state: Int) {
+            // Update app state; call openMithaqAppAccess(context) from a user action
+            // when state == MithaqSdk.APP_STATE_PENDING.
+        }
+
+        override fun onContactChanged(deviceId: String, reachability: Int) {
+            // REACHABILITY_UNREACHABLE, CONNECTING, or REACHABLE
+        }
+    },
+)
+client.bind()
+
+// When the app is done:
+client.unbind()
+```
+
+Callbacks run on binder threads: hand blocking work to another thread and do
+not block in callbacks. `contacts()` returns a snapshot of approved contacts;
+re-query it after contact changes. `requestReachability(deviceId)` asks Mithaq
+to refresh reachability and reports changes through `onContactChanged`.
+
+### Raw connections
+
+Device IDs are addresses and ports are numeric endpoints `1..65535` inside the
+peer application. Both calls block; run them off the main thread.
+
+```kotlin
+val listener = client.listen(8080) { connection ->
+    // Each accepted connection is an ordered, duplicate-free byte stream.
+    connection.use {
+        val request = it.getInputStream().bufferedReader().readText()
+        it.getOutputStream().write("hello".toByteArray())
+    }
+}
+
+val connection = client.connect(deviceId, 8080, timeoutMs = 30_000)
+connection.use {
+    it.getOutputStream().write("ping".toByteArray())
+    it.shutdownOutput()
+    val reply = it.getInputStream().readBytes()
+}
+listener.close()
+```
+
+`Connection` provides blocking reads and writes, read timeouts,
+`InputStream`/`OutputStream`, `shutdownOutput()` (FIN), `shutdownInput()`, and
+standard Java socket exceptions for unknown devices, refused ports, timeouts,
+and resets.
+
+### HTTP/1.1
+
+The SDK includes a blocking HTTP/1.1 client and single-port server over the
+same connections. Pass a shared `MithaqClient` to mix HTTP and raw connections,
+or use the `Context` constructors to own and bind a client automatically.
+
+```kotlin
+val server = MithaqHttpServer(client, port = 8080)
+server.start { request ->
+    when (request.path) {
+        "/echo" -> MithaqHttpResponse(200)
+            .header("Content-Type", "text/plain")
+            .body(request.bodyText())
+        else -> MithaqHttpResponse(404)
+    }
+}
+
+val http = MithaqHttpClient(client, connectTimeoutMs = 30_000, readTimeoutMs = 30_000)
+val response = http.get("mithaq://$deviceId:8080/echo?name=x").execute()
+val body = response.bodyText()
+
+http.close()
+server.close()
+client.unbind() // only when the application is finished
+```
+
+The layer supports `mithaq://DEVICE_ID[:PORT]/path?query` (default port 80),
+normal HTTP methods, headers and status codes, `Content-Length`, chunked
+decoding, and configurable header/body limits. Each connection carries one
+request and closes; there is no TLS, HTTP/2, WebSocket, redirect, cookie, or
+JSON handling. `execute()` is blocking and throws
+`NetworkOnMainThreadException` if called on the main thread. The `Context`
+constructors also close and unregister their owned client when closed.
 
 ## Platform
 

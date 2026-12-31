@@ -131,18 +131,19 @@ class MithaqServiceTest {
     fun registrationApprovalGateAndFilteredPhonebook() {
         val events = RecordingEvents()
         val client = newClient(events)
+        assertEquals(MithaqSdk.APP_STATE_UNAVAILABLE, client.applicationState())
         assertTrue(client.bind())
         events.awaitConnected()
+        events.awaitState(MithaqSdk.APP_STATE_PENDING)
 
-        // Nothing is exposed before registration and approval.
-        assertEquals(MithaqSdk.APP_STATE_UNAVAILABLE, client.applicationState())
+        // Binding registers automatically; nothing is exposed before approval.
+        assertEquals(MithaqSdk.APP_STATE_PENDING, client.applicationState())
         assertEquals("", client.contactId())
         assertEquals("", client.displayName())
         assertTrue(client.contacts().isEmpty())
         assertTrue(runCatching { client.connect("no-device", TEST_PORT) }.exceptionOrNull() is SecurityException)
 
         val listener = client.listen(TEST_PORT) { }
-        events.awaitState(MithaqSdk.APP_STATE_PENDING)
         assertEquals(MithaqSdk.APP_STATE_PENDING, client.applicationState())
         assertEquals("", client.contactId())
         assertTrue(client.contacts().isEmpty())
@@ -194,6 +195,53 @@ class MithaqServiceTest {
         listener.close()
         client.unregister()
         assertEquals(MithaqSdk.APP_STATE_UNAVAILABLE, client.applicationState())
+    }
+
+    @Test
+    fun outboundOnlyLifecycleAndUnbindCleanup() {
+        val events = RecordingEvents()
+        val client = newClient(events)
+        assertEquals(MithaqSdk.APP_STATE_UNAVAILABLE, client.applicationState())
+        assertTrue(client.bind())
+        events.awaitConnected()
+        events.awaitState(MithaqSdk.APP_STATE_PENDING)
+
+        val peer = Identity.generate()
+        val contactId = addContact(peer)
+        engine.approveContact(contactId)
+        engine.allowApplication(packageNameValue)
+        events.awaitState(MithaqSdk.APP_STATE_REGISTERED)
+        assertEquals(MithaqSdk.APP_STATE_REGISTERED, client.applicationState())
+        assertEquals(engine.identity.contactId, client.contactId())
+        assertEquals(engine.displayName(), client.displayName())
+        assertNotNull(client.contact(contactId))
+
+        // Explicit unregister while bound stops access until register() is called.
+        client.unregister()
+        assertEquals(MithaqSdk.APP_STATE_UNAVAILABLE, client.applicationState())
+        assertTrue(client.contacts().isEmpty())
+        val statesBeforeRegister = events.stateCount()
+        client.register()
+        awaitTrue("re-registration callback") {
+            events.stateCount() > statesBeforeRegister &&
+                events.lastState() == MithaqSdk.APP_STATE_REGISTERED
+        }
+        assertEquals(MithaqSdk.APP_STATE_REGISTERED, client.applicationState())
+
+        // Unbinding unregisters the application instead of leaving it active.
+        client.unbind()
+        val callbacks = engineCallbacks()
+        assertFalse(callbacks.containsKey(packageNameValue))
+
+        // Context-owned HTTP-only clients also register and clean up on close.
+        val http = MithaqHttpClient(context)
+        awaitTrue("HTTP-only client registration") {
+            engineCallbacks().containsKey(packageNameValue)
+        }
+        http.close()
+        awaitTrue("HTTP-only client cleanup") {
+            !engineCallbacks().containsKey(packageNameValue)
+        }
     }
 
     @Test
@@ -910,6 +958,8 @@ class MithaqServiceTest {
         throw AssertionError("timed out waiting for $description")
     }
 
+    private fun engineCallbacks(): MutableMap<String, Any> = fieldOf(engine, "callbacks")
+
     private fun connections(): ConnectionManager = fieldOf(engine, "connections")
 
     private fun sessions(): MutableMap<String, PeerConnection> = fieldOf(connections(), "sessions")
@@ -1015,6 +1065,10 @@ class MithaqServiceTest {
                 lock.notifyAll()
             }
         }
+
+        fun stateCount(): Int = synchronized(lock) { states.size }
+
+        fun lastState(): Int? = synchronized(lock) { states.lastOrNull() }
 
         fun awaitConnected(timeoutMs: Long = 10_000) {
             await("service connection", timeoutMs) {

@@ -16,8 +16,10 @@ acknowledges application data.
 | `:app` | no | Compose UI and the exported bound service. |
 
 Applications depend only on `:sdk`. `:sdk` has no dependency on `:core`, and no
-copyleft dependency. The SDK is published as
-`io.github.iamfaizankhalid.mithaq:sdk:1.0.0`.
+copyleft dependency. The SDK version is `1.0.1` (`mithaqSdkVersion` in
+`gradle.properties`); publication of `io.github.iamfaizankhalid.mithaq:sdk:1.0.1`
+is deferred until v1 ships. The existing `1.0.0` artifact is an abandoned
+pre-release.
 
 ## Implemented stack (v1)
 
@@ -741,7 +743,10 @@ The public SDK in `:sdk` maps this handle surface onto a blocking
 socket-equivalent `Connection`: `deviceId` and `port` metadata, blocking
 `read`/`write`/`flush`/`close`, `InputStream`/`OutputStream`, read timeout,
 `shutdownOutput` (FIN awaiting EOF after buffered bytes) and `shutdownInput`
-(discard inbound direction). `MithaqClient.listen(port) { connection -> ... }`
+(discard inbound direction). `MithaqClient.bind()` automatically registers the
+calling application, including outbound-only and HTTP-only clients; `register()`
+re-registers after `unregister()` while the client stays bound, and `unbind()`
+unregisters and closes ports and live connections. `listen(port) { connection -> ... }`
 returns a `Closeable` for one port; `connect(deviceId, port, timeoutMs)` dials
 one port on an approved contact, and a port with no listener yields
 `ConnectException`.
