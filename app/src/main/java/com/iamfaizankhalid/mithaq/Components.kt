@@ -586,28 +586,28 @@ internal fun TrafficInfoRow(
     bytesReceived: Long,
     connected: Boolean,
 ) {
-    Column(
+    Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, style = MaterialTheme.typography.bodyLarge)
-        Spacer(Modifier.height(4.dp))
-        TrafficLine(
-            "Up:",
-            if (connected) formatBytes(bytesSent) else "–",
-        )
-        Spacer(Modifier.height(2.dp))
-        TrafficLine(
-            "Down:",
-            if (connected) formatBytes(bytesReceived) else "–",
-        )
+        Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Column(horizontalAlignment = Alignment.End) {
+            TrafficLine(
+                "Up:",
+                if (connected) formatBytes(bytesSent) else "–",
+            )
+            Spacer(Modifier.height(2.dp))
+            TrafficLine(
+                "Down:",
+                if (connected) formatBytes(bytesReceived) else "–",
+            )
+        }
     }
 }
 
 @Composable
 private fun TrafficLine(label: String, value: String) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
