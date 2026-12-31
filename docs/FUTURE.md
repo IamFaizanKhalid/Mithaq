@@ -7,6 +7,19 @@ see [`ARCHITECTURE.md`](ARCHITECTURE.md). The v1 scope is locked in
 blockers. Unimplemented sections still need approval and testing. For
 uncommitted ideas that are not tasks or plans, see [`IDEAS.md`](IDEAS.md).
 
+## P2P servers (app-hosted services)
+
+**Status:** design note only, post-v1. Not implemented and not approved.
+
+Proposal for an optional **Allow p2p servers** setting: Mithaq runs a fixed
+loopback listener, apps register service handlers with Mithaq, and approved
+contacts reach them through hostname/SNI-routed streams such as
+`https://<contact-device>.<service>.localhost:8787/<path>`. Mithaq forwards
+the protocol unchanged; the app acts as the server.
+
+Full design, boundaries, security considerations and open questions:
+[`P2P_SERVERS.md`](P2P_SERVERS.md).
+
 ## Authenticated endpoint refresh (fresh peer addresses)
 
 **Status:** implemented and on by default. See
