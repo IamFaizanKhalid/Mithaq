@@ -371,6 +371,7 @@ internal fun MithaqApp(
     var showRestore by remember { mutableStateOf(false) }
     var showSuspendConfirm by remember { mutableStateOf(false) }
     var syncPersonId by remember { mutableStateOf<String?>(null) }
+    var phoneLinkGroupingId by remember { mutableStateOf<String?>(null) }
     var pendingImport by remember { mutableStateOf(false) }
     fun notify(text: String) {
         scope.launch { snackbar.showSnackbar(text) }
@@ -833,8 +834,82 @@ internal fun MithaqApp(
         ActivityResultContracts.PickContact(),
     ) { uri ->
         val personId = syncPersonId
+        val groupingId = phoneLinkGroupingId
         syncPersonId = null
-        if (uri == null || personId == null) return@rememberLauncherForActivityResult
+        phoneLinkGroupingId = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (groupingId != null) {
+            val device = state.contacts.firstOrNull { it.contactId == groupingId }
+            val key = device?.let { engine.contactPublicKeyBase64(it.contactId) }
+            if (device == null || key == null) {
+                notify("That contact is no longer available")
+                return@rememberLauncherForActivityResult
+            }
+            val link = PhoneContacts.selected(context, uri)
+            if (link == null) {
+                notify("Could not read that phone contact")
+                return@rememberLauncherForActivityResult
+            }
+            val targetName = link.displayName.trim().ifBlank { device.displayName }
+            val owner = state.contactGroups.firstOrNull {
+                it.phoneContactId == link.contactId && it.groupId != groupingId
+            }
+            if (owner != null) {
+                notify("$targetName is already linked to ${owner.displayName}")
+                return@rememberLauncherForActivityResult
+            }
+            val storedId = PhoneContacts.storedIdentity(context, link.contactId)
+            if (!storedId.isNullOrBlank() && storedId != device.contactId) {
+                val holder = state.contactGroups.firstOrNull { group ->
+                    group.devices.any { it.contactId == storedId }
+                }
+                notify(
+                    if (holder != null) {
+                        "$targetName already holds ${holder.displayName}"
+                    } else {
+                        "$targetName already holds another Mithaq identity"
+                    },
+                )
+                return@rememberLauncherForActivityResult
+            }
+            val saved = PhoneContacts.save(
+                context,
+                link,
+                device.contactId,
+                key,
+                device.displayName,
+            )
+            if (!saved) {
+                notify("Could not update that phone contact")
+                return@rememberLauncherForActivityResult
+            }
+            engine.renamePerson(groupingId, targetName)
+            engine.linkPersonPhoneContact(groupingId, link.contactId, targetName)
+            engine.dismissGrouping()
+            notify("Linked to $targetName")
+            scope.launch {
+                val imported = withContext(Dispatchers.IO) {
+                    ContactPhotos.importFromPhone(
+                        context,
+                        groupingId,
+                        "",
+                        link.contactId,
+                    )
+                }
+                if (imported != null) {
+                    engine.applyPersonPhotoSync(
+                        groupingId,
+                        imported.path,
+                        imported.origin,
+                        imported.syncedHash,
+                        imported.phoneHash,
+                        imported.setByUs,
+                    )
+                }
+            }
+            return@rememberLauncherForActivityResult
+        }
+        if (personId == null) return@rememberLauncherForActivityResult
         val person = state.contactGroups.firstOrNull { it.groupId == personId }
         val device = person?.devices?.firstOrNull()
         val key = device?.let { engine.contactPublicKeyBase64(it.contactId) }
@@ -883,19 +958,38 @@ internal fun MithaqApp(
         if (grants.values.any { !it }) {
             pendingImport = false
             syncPersonId = null
+            phoneLinkGroupingId = null
             notify("Contacts permission is needed to link or import phone contacts")
             return@rememberLauncherForActivityResult
         }
         if (pendingImport) {
             pendingImport = false
             importPhoneContacts()
-        } else if (syncPersonId != null) {
+        } else if (syncPersonId != null || phoneLinkGroupingId != null) {
             pickPhoneContact.launch(null)
         }
     }
 
     fun startPhoneSync(personId: String) {
         syncPersonId = personId
+        phoneLinkGroupingId = null
+        pendingImport = false
+        val missing = listOf(
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.WRITE_CONTACTS,
+        ).filter {
+            ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            pickPhoneContact.launch(null)
+        } else {
+            contactsPermissions.launch(missing.toTypedArray())
+        }
+    }
+
+    fun startPhoneLinkForNewContact(groupingId: String) {
+        phoneLinkGroupingId = groupingId
+        syncPersonId = null
         pendingImport = false
         val missing = listOf(
             Manifest.permission.READ_CONTACTS,
@@ -913,6 +1007,7 @@ internal fun MithaqApp(
     fun startPhoneImport() {
         pendingImport = true
         syncPersonId = null
+        phoneLinkGroupingId = null
         val missing = listOf(Manifest.permission.READ_CONTACTS).filter {
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
         }
@@ -1212,6 +1307,8 @@ internal fun MithaqApp(
                 people = people,
                 actionLabel = "New contact",
                 onAction = { nameGroupingId = groupingId },
+                secondaryActionLabel = "Link phone contact",
+                onSecondaryAction = { startPhoneLinkForNewContact(groupingId) },
                 onSkip = {
                     nameGroupingId = null
                     engine.dismissGrouping()

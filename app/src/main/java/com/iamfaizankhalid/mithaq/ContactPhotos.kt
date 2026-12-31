@@ -174,6 +174,31 @@ object ContactPhotos {
         Sync(path, origin, synced, phonePrev, setByUs, changed)
     }.getOrNull()
 
+    /**
+     * Copies the phone contact's current photo into Mithaq right away, even
+     * when automatic phone sync is off. Used when creating a new contact from
+     * an existing phone contact.
+     */
+    fun importFromPhone(
+        context: Context,
+        personId: String,
+        previousPath: String,
+        phoneContactId: Long,
+    ): Sync? = runCatching {
+        if (phoneContactId == 0L) return null
+        val bytes = readPhonePhoto(context, phoneContactId) ?: return null
+        val hash = bytes.sha256()
+        val path = saveImported(context, personId, previousPath, bytes)
+        Sync(
+            path = path,
+            origin = "phone",
+            syncedHash = hash,
+            phoneHash = hash,
+            setByUs = false,
+            changed = true,
+        )
+    }.getOrNull()
+
     /** Hash of the phone contact's current photo, used to anchor a removal. */
     fun currentPhonePhotoHash(context: Context, contactId: Long): String =
         readPhonePhoto(context, contactId)?.sha256().orEmpty()

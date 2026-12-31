@@ -757,7 +757,7 @@ internal fun PersonNameDialog(current: String, onDismiss: () -> Unit, onSave: (S
         confirmButton = {
             TextButton(
                 onClick = { onSave(name) },
-                enabled = name.isNotBlank() && name != current,
+                enabled = name.isNotBlank(),
             ) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
@@ -1213,6 +1213,8 @@ internal fun ContactPickerDialog(
     people: List<ContactGroupView>,
     actionLabel: String = "",
     onAction: (() -> Unit)? = null,
+    secondaryActionLabel: String = "",
+    onSecondaryAction: (() -> Unit)? = null,
     onSkip: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onPick: (ContactGroupView) -> Unit,
@@ -1286,6 +1288,32 @@ internal fun ContactPickerDialog(
                                 Spacer(Modifier.width(12.dp))
                                 Text(
                                     actionLabel,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                            )
+                        }
+                    }
+                    if (onSecondaryAction != null) {
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable { onSecondaryAction() }
+                                    .padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    Icons.Filled.Person,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    secondaryActionLabel,
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.primary,
                                 )
