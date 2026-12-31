@@ -667,6 +667,55 @@ Permissions:
 - App requesting a new permission is prompted again.
 - Removed permission returns empty instead of throwing.
 
+## Contact groups (Close friends and custom groups)
+
+**Status:** design note only, post-v1. Not implemented and not approved.
+Related: My devices is a separate owner-device trust group, not a contact
+label.
+
+### Goal
+
+Let the user organize approved contacts into local labels such as Family,
+Friends, Work or Study. The only pre-created group is **Close friends**;
+every other group is created by the user and can be renamed or deleted.
+Groups are local-only by default and are not advertised to contacts.
+
+### Model
+
+- A contact/person can belong to any number of groups.
+- **Close friends** starts as the single built-in group; membership is local.
+- Custom groups can be added, renamed, reordered and removed. Removing a
+  custom group removes only the label, never the contacts themselves.
+- Group membership sits above the existing local person/device grouping:
+  `Person -> groups`.
+- Group labels are local organization. Sharing a label with the other person
+  requires a separate explicit action and is not part of the first slice.
+- Existing app grants and future P2P server grants may later target a group,
+  but group membership changes must show any permission consequence before
+  applying. Removing someone from a group revokes group-based access
+  immediately.
+
+### Open questions
+
+- Should any group be synced between the user's own devices through My
+  devices? If so, which device wins on conflicting memberships?
+- Should group-based app/service permissions be allowed in the first slice,
+  or should groups remain organization-only until permissions are redesigned?
+- Should a contact removal automatically clear every group membership, and
+  should group counts include pending requests?
+- What should happen when a person has multiple devices and only one device is
+  in a group (recommended: groups target the whole person, not one device)?
+
+### Testing plan (when implemented)
+
+- Close friends exists by default and cannot be deleted.
+- Creating, renaming and deleting custom groups leaves contacts intact.
+- A person can be in multiple groups; removing from one group keeps other
+  memberships.
+- Removing a contact clears its memberships; re-adding starts with no groups.
+- If group permissions are enabled, removing a member revokes access
+  immediately and shows the affected access before saving the change.
+
 ## MithaqDrop (nearby sharing)
 
 **Status:** implemented in v1 as the BLE feature. NFC remains post-v1.
