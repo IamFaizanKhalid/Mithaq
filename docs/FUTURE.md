@@ -20,6 +20,19 @@ the protocol unchanged; the app acts as the server.
 Full design, boundaries, security considerations and open questions:
 [`P2P_SERVERS.md`](P2P_SERVERS.md).
 
+## Call-media overhead packet capture (post-v1 investigation)
+
+**Status:** deferred from v1; not a v1 release gate.
+
+The 2026-12-25 network audit found that post-fix voice-call traffic is still
+above the nominal codec payload and recommended a controlled VPN packet
+capture to split codec bytes, QUIC/relay/VPN framing, ACKs/retransmits and
+background control traffic, plus a direct-LAN comparison. Mithaq v1 does not
+require packet capture: the Connection test reports existing transport
+counters and paths, and Share app logs covers support. A capture needs an
+external VPN/tcpdump setup and belongs with Najwa call-media work; no codec or
+transport changes are pending in Mithaq for v1.
+
 ## Authenticated endpoint refresh (fresh peer addresses)
 
 **Status:** implemented and on by default. See

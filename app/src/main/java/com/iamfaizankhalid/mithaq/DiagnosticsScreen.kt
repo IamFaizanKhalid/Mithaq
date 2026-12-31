@@ -325,17 +325,13 @@ internal fun DiagnosticSummary(
     val warnings = checks.count { it.status == DiagStatus.WARN }
     val failures = checks.count { it.status == DiagStatus.FAIL }
     val skipped = checks.count { it.status == DiagStatus.SKIP }
-    val overall = when {
-        running -> DiagStatus.RUNNING
-        failures > 0 -> DiagStatus.FAIL
-        warnings > 0 -> DiagStatus.WARN
-        else -> DiagStatus.PASS
-    }
+    val overall = diagnosticOverallStatus(checks, running)
     val tint = diagnosticTint(overall)
     val title = when {
         running -> "Running checks…"
         failures > 0 -> "$failures ${if (failures == 1) "failure" else "failures"}"
         warnings > 0 -> "$warnings ${if (warnings == 1) "warning" else "warnings"}"
+        overall == DiagStatus.SKIP -> "All checks skipped"
         else -> "All checks passed"
     }
     val counts = buildString {
@@ -549,6 +545,15 @@ internal fun diagnosticTint(status: Int): Color = when (status) {
     DiagStatus.WARN -> StandbyPathAmber
     DiagStatus.FAIL -> MaterialTheme.colorScheme.error
     else -> MaterialTheme.colorScheme.onSurfaceVariant
+}
+
+internal fun diagnosticOverallStatus(checks: List<DiagCheck>, running: Boolean): Int = when {
+    running || checks.isEmpty() -> DiagStatus.RUNNING
+    checks.any { it.status == DiagStatus.FAIL } -> DiagStatus.FAIL
+    checks.any { it.status == DiagStatus.WARN } -> DiagStatus.WARN
+    checks.any { it.status == DiagStatus.RUNNING } -> DiagStatus.RUNNING
+    checks.any { it.status == DiagStatus.PASS } -> DiagStatus.PASS
+    else -> DiagStatus.SKIP
 }
 
 internal fun diagnosticGroupStatus(checks: List<DiagCheck>): Int = when {

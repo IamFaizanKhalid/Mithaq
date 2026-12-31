@@ -218,6 +218,12 @@ no root/device split.
   of work and explicit approval. Blocked contacts are always rejected.
   Already-added contacts are hidden from the Nearby list; they appear only
   under Contacts.
+- A device never lists itself in Nearby: LAN cards from local addresses are
+  ignored and BLE advertisements carrying the local tag are skipped, even when
+  another installed Mithaq package on the same phone advertises a different
+  identity. A peer found on both LAN and Bluetooth appears once; once a peer's
+  IPv4 endpoint is recorded it is kept while the peer stays nearby, so an
+  IPv4/IPv6 change does not resize or flicker the row.
 - Manual add paths: scan a QR code containing an invite code (ZXing + CameraX,
   camera permission required, nothing is captured beyond the frame in memory),
   or type the last octet of a local IP (the subnet prefix is prefilled from the
@@ -624,6 +630,32 @@ responder one DH. Mithaq therefore rejects it cheaply:
 - While the universal shutdown switch is on, an approved app's service state is
   reported as `suspended` (`APP_STATE_SUSPENDED = 3`) and connections reset.
 
+### Contacts and device details
+
+- **Add contact** lists Nearby first, then other ways to add: a local IP
+  address (subnet prefix prefilled), a 6-character pairing code, or an invite
+  code. The QR scanner accepts invite codes, local-hotspot codes and identity
+  QR codes. After a device is added on either phone, an optional grouping step
+  can keep it as its own contact, file it under an existing contact, give it a
+  new contact name, or **Link phone contact** to attach a phonebook contact.
+  Linking renames the person to the phone contact name, stores the Mithaq
+  identity on the phone contact and imports its photo immediately. New-contact
+  saving is enabled whenever the name is non-blank, including the prefilled
+  default name.
+- **Contact and device details** show status, traffic, the last connected
+  time, and live paths. Traffic is rendered as two muted grey monospace lines,
+  `Up:` and `Down:`, with the byte totals right-aligned; when disconnected both
+  values are `–`. When no path is live, the last connected path is shown with
+  its real transport name (for example Wi-Fi, Bluetooth or Relay) marked
+  `Closed`. The path is persisted with the contact without changing settings
+  or updating the contact's `updatedAt` timestamp; legacy records that only
+  kept an endpoint infer the transport name from a Bluetooth MAC or Wi-Fi
+  address and never use a generic "Last path" label.
+- **Phonebook sync** can import saved Mithaq identities from phone contacts.
+  The photo sync selector supports Off, Phone to Mithaq, Mithaq to phone and
+  Bi-directional. Unlinking a phone contact keeps both sides separate without
+  deleting the contact.
+
 ### Updates
 
 - Settings has an Updates section after Backup and Restore: `Auto update
@@ -713,7 +745,12 @@ polling timers, background jobs or persistent counters.
   retry is waiting, scheduled, or exhausted. It reads the same status the
   publishing job keeps.
 - While the universal shutdown switch is on, the connection test reports every
-  row as skipped and these counters are not consulted.
+  row as skipped and these counters are not consulted. The summary reports
+  **All checks skipped** rather than passing; group and overall status
+  aggregation are covered by app unit tests.
+- The connection test performs no packet capture. A deeper call-media overhead
+  capture is a post-v1 network-audit investigation, not a v1 requirement; see
+  [`FUTURE.md`](FUTURE.md).
 
 ## AIDL contract (API version 1)
 
