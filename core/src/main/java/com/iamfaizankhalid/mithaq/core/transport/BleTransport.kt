@@ -477,6 +477,9 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
                 val mac = runCatching { device.address }.getOrNull() ?: return
                 if (data.size < 8) return
                 val tag = data.copyOfRange(2, 10).joinToString("") { "%02x".format(it) }
+                // Samsung controllers can report the phone's own advertisement
+                // back through the scan callback; never list or dial ourselves.
+                if (tag == localTag()) return
                 // Newer advertisements carry a one-byte device kind after the
                 // tag. Older ones start the name right away, and ASCII names
                 // never begin with a value below the enum size.
@@ -585,10 +588,12 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         rfcommServer = null
     }
 
-    fun peers(now: Long = System.currentTimeMillis(), ttlMs: Long = 30_000): List<BlePeer> =
-        synchronized(peers) {
-            peers.values.filter { now - it.lastSeenEpochMs <= ttlMs }
+    fun peers(now: Long = System.currentTimeMillis(), ttlMs: Long = 30_000): List<BlePeer> {
+        val local = localTag()
+        return synchronized(peers) {
+            peers.values.filter { now - it.lastSeenEpochMs <= ttlMs && it.tag != local }
         }
+    }
 
     /**
      * The single strongest sighting, used by MithaqDrop. A short freshness
@@ -600,12 +605,14 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
         minRssi: Int = -70,
     ): BlePeer? {
         val now = System.currentTimeMillis()
+        val local = localTag()
         return synchronized(peers) {
             peers.values
                 .filter {
                     // 127 means the controller did not report a signal level;
                     // treating it as strength would make any phone look close.
-                    it.rssi in -127..-1 &&
+                    it.tag != local &&
+                        it.rssi in -127..-1 &&
                         now - it.lastSeenEpochMs <= maxAgeMs &&
                         it.rssi >= minRssi
                 }

@@ -1527,9 +1527,20 @@ internal fun MithaqApp(
             title = { Text("Update available") },
             text = {
                 Column {
+                    val availableLabel = if (availableVersion.startsWith("v", true)) {
+                        availableVersion
+                    } else {
+                        "v$availableVersion"
+                    }
+                    val currentVersion = BuildConfig.VERSION_NAME
+                    val currentLabel = if (currentVersion.startsWith("v", true)) {
+                        currentVersion
+                    } else {
+                        "v$currentVersion"
+                    }
                     Text(
-                        "Mithaq $availableVersion is available. Open the GitHub " +
-                            "release page to download it.",
+                        "A newer version is available: $availableLabel\n" +
+                            "Current version: $currentLabel",
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(

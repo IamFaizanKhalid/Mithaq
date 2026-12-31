@@ -6,7 +6,9 @@ import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
+import com.iamfaizankhalid.mithaq.core.net.LocalAddressSnapshot
 import com.iamfaizankhalid.mithaq.core.net.isGlobalIpv6Host
+import com.iamfaizankhalid.mithaq.core.net.normalizeHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -304,6 +306,7 @@ class LanDiscovery(
     private fun handleProbe(socket: MulticastSocket, packet: DatagramPacket, body: String) {
         val (contactId, mappedPort) = parseProbe(body)
         if (contactId.isEmpty() || contactId == identity.contactId) return
+        if (isLocalHost(packet.address)) return
         // Known contacts always get an answer. Unknown peers only learn about a
         // device that has explicitly opted into nearby visibility.
         val known = contacts.get(contactId) != null
@@ -361,6 +364,7 @@ class LanDiscovery(
         val json = runCatching { JSONObject(body) }.getOrNull() ?: return
         val contactId = json.optString("id")
         if (contactId.isEmpty() || contactId == identity.contactId) return
+        if (isLocalHost(packet.address)) return
         if (!ContactId.isWellFormed(contactId)) return
         val port = json.optInt("port", 0)
         if (port <= 0) return
@@ -395,10 +399,25 @@ class LanDiscovery(
     }
 
     private fun recordPeer(peer: DiscoveredPeer) {
-        val isNew = synchronized(discovered) {
-            val previous = discovered.put(peer.contactId, peer)
-            previous == null || previous.endpoint != peer.endpoint
+        // A dual-stack peer answers the same probe over IPv4 and IPv6. Keep an
+        // established IPv4 endpoint instead of alternating addresses on every
+        // reply (which also made the nearby row resize as the text changed).
+        val stablePeer = synchronized(discovered) {
+            val previous = discovered[peer.contactId]
+            if (previous != null &&
+                !previous.endpoint.host.contains(':') &&
+                peer.endpoint.host.contains(':')
+            ) {
+                peer.copy(endpoint = previous.endpoint)
+            } else {
+                peer
+            }
         }
+        val isNew = synchronized(discovered) {
+            val previous = discovered.put(stablePeer.contactId, stablePeer)
+            previous == null || previous.endpoint != stablePeer.endpoint
+        }
+        val peer = stablePeer
         if (contacts.get(peer.contactId) != null) {
             contacts.updateEndpoint(peer.contactId, peer.endpoint)
             contacts.setDeviceKind(peer.contactId, peer.deviceKind)
@@ -544,6 +563,7 @@ class LanDiscovery(
             }
             val peer = Mdns.parse(packet.data, packet.length) ?: continue
             if (peer.contactId == identity.contactId) continue
+            if (isLocalHost(packet.address)) continue
             if (!ContactId.isWellFormed(peer.contactId)) continue
             val key = runCatching { Base64.decode(peer.publicKeyBase64, Base64.NO_WRAP) }
                 .getOrNull() ?: continue
@@ -698,6 +718,27 @@ class LanDiscovery(
     }
 
     /**
+     * Another Mithaq package on this same phone (for example a release build
+     * beside a debug build) uses a different identity but the same local IPs.
+     * Those packets loop back on the device and must not look like a peer.
+     */
+    private fun isLocalHost(address: InetAddress): Boolean {
+        val host = normalizeHost(address.hostAddress ?: return false)
+        if (host.isEmpty()) return false
+        val now = System.currentTimeMillis()
+        val cached = localHostsCache
+        val hosts = if (cached != null && now - cached.first < LOCAL_HOSTS_TTL_MS) {
+            cached.second
+        } else {
+            LocalAddressSnapshot.current().allHosts.also { localHostsCache = now to it }
+        }
+        return host in hosts
+    }
+
+    @Volatile
+    private var localHostsCache: Pair<Long, Set<String>>? = null
+
+    /**
      * Android drops multicast packets unless the app holds a Wi-Fi multicast
      * lock, which would also silence the IPv6 link-local probe group.
      */
@@ -723,5 +764,6 @@ class LanDiscovery(
         private const val PROBE_INTERVAL_MS = 600L
         private const val PROBER_TTL_MS = 30_000L
         private const val RETURN_ENDPOINT_TTL_MS = 30 * 60 * 1_000L
+        private const val LOCAL_HOSTS_TTL_MS = 5_000L
     }
 }
