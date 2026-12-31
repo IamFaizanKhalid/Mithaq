@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%208.0%2B-3DDC84?logo=android&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-Apache%202.0-0F4D3A">
-  <img alt="Status" src="https://img.shields.io/badge/status-v1%20release%20validation-8B6A2E">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.0-0F4D3A">
 </p>
 
 ---
@@ -72,9 +72,9 @@ Mithaq tries the available paths in parallel and keeps the strongest one, switch
 
 ## Install
 
-Mithaq requires **Android 8.0 or newer**.
+Mithaq **1.0.0** requires **Android 8.0 or newer**.
 
-Grab the latest APK from the [Releases page](https://github.com/IamFaizanKhalid/Mithaq/releases) when available. Mithaq is currently in v1 release validation; see [`docs/V1.md`](docs/V1.md) for the release scope and remaining checks.
+Download the signed APK from the [Releases page](https://github.com/IamFaizanKhalid/Mithaq/releases) when published. Remaining release checks are tracked in [`docs/V1.md`](docs/V1.md).
 
 ## For developers
 

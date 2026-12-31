@@ -55,6 +55,16 @@ android {
 
 val sdkVersion: String = providers.gradleProperty("mithaqSdkVersion").get()
 
+// AIDL emits a zero-byte placeholder for parcelable MithaqResult next to the
+// real source file, so the sources jar must not treat that duplicate path as
+// an error. Keep the first (real) source and skip the placeholder. AGP sets
+// FAIL while creating the task, so configure it after all projects evaluate.
+gradle.projectsEvaluated {
+    tasks.named<Jar>("sourceReleaseJar") {
+        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    }
+}
+
 val javadocJar = tasks.register<Jar>("javadocJar") {
     archiveBaseName.set("sdk")
     archiveVersion.set(sdkVersion)
