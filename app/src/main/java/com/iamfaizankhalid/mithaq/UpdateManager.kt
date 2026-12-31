@@ -57,8 +57,46 @@ internal object UpdateManager {
         val lastCheckedAt: Long? = null,
     )
 
+    enum class AutoUpdateFrequency(
+        val key: String,
+        val title: String,
+        val subtitle: String,
+        val intervalMs: Long?,
+    ) {
+        HOURLY(
+            "hourly",
+            "Hourly",
+            "Checks GitHub hourly and when Mithaq opens",
+            60 * 60 * 1000L,
+        ),
+        DAILY(
+            "daily",
+            "Daily",
+            "Checks GitHub daily and when Mithaq opens",
+            24 * 60 * 60 * 1000L,
+        ),
+        WEEKLY(
+            "weekly",
+            "Weekly",
+            "Checks GitHub weekly and when Mithaq opens",
+            7 * 24 * 60 * 60 * 1000L,
+        ),
+        OFF(
+            "off",
+            "Off",
+            "Never check GitHub automatically",
+            null,
+        );
+
+        companion object {
+            fun fromKey(key: String?): AutoUpdateFrequency =
+                entries.firstOrNull { it.key == key } ?: HOURLY
+        }
+    }
+
     private const val PREFS = "mithaq_updates"
-    private const val KEY_AUTO_UPDATE = "auto_update_enabled"
+    private const val KEY_AUTO_UPDATE_FREQUENCY = "auto_update_frequency"
+    private const val KEY_LEGACY_AUTO_UPDATE = "auto_update_enabled"
     private const val KEY_LAST_PHASE = "last_phase"
     private const val KEY_LAST_MESSAGE = "last_message"
     private const val KEY_LAST_CHECKED_AT = "last_checked_at"
@@ -85,8 +123,6 @@ internal object UpdateManager {
         "com.iamfaizankhalid.mithaq.debug.EMULATE_UPDATE_URL"
     // Old install-reminder job; kept so upgrades can cancel it.
     private const val LEGACY_REMINDER_JOB_ID = 9002
-    private const val CHECK_INTERVAL_MS = 60 * 60 * 1000L
-    private const val OPEN_CHECK_MIN_INTERVAL_MS = 15 * 60 * 1000L
     private const val SNOOZE_INTERVAL_MS = 4 * 60 * 60 * 1000L
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
@@ -125,10 +161,7 @@ internal object UpdateManager {
             _state.value = UpdateUiState(message = "Updates are disabled in debug builds")
             return
         }
-        val prefs = prefs(app)
-        if (!prefs.contains(KEY_AUTO_UPDATE)) {
-            prefs.edit().putBoolean(KEY_AUTO_UPDATE, true).apply()
-        }
+        migrateAutoUpdatePreference(prefs(app))
         cancelReminder(app)
         ensureScheduled(app)
         cleanupLegacyDownload(app)
@@ -148,23 +181,59 @@ internal object UpdateManager {
         return app
     }
 
-    fun isAutoUpdateEnabled(context: Context): Boolean =
-        context.applicationContext
-            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_AUTO_UPDATE, true)
+    private fun migrateAutoUpdatePreference(prefs: android.content.SharedPreferences) {
+        if (prefs.contains(KEY_AUTO_UPDATE_FREQUENCY)) return
+        val enabled = prefs.getBoolean(KEY_LEGACY_AUTO_UPDATE, true)
+        prefs.edit()
+            .putString(
+                KEY_AUTO_UPDATE_FREQUENCY,
+                if (enabled) AutoUpdateFrequency.HOURLY.key else AutoUpdateFrequency.OFF.key,
+            )
+            .remove(KEY_LEGACY_AUTO_UPDATE)
+            .apply()
+    }
 
-    fun ensureScheduled(context: Context) {
+    fun autoUpdateFrequency(context: Context): AutoUpdateFrequency {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!prefs.contains(KEY_AUTO_UPDATE_FREQUENCY)) {
+            migrateAutoUpdatePreference(prefs)
+        }
+        return AutoUpdateFrequency.fromKey(prefs.getString(KEY_AUTO_UPDATE_FREQUENCY, null))
+    }
+
+    fun setAutoUpdateFrequency(context: Context, frequency: AutoUpdateFrequency) {
+        val app = context.applicationContext
+        prefs(app).edit()
+            .putString(KEY_AUTO_UPDATE_FREQUENCY, frequency.key)
+            .remove(KEY_LEGACY_AUTO_UPDATE)
+            .apply()
+        ensureScheduled(app, forceReschedule = true)
+        log(app, "update: automatic check frequency set to ${frequency.title.lowercase()}")
+    }
+
+    fun ensureScheduled(context: Context, forceReschedule: Boolean = false) {
         val app = context.applicationContext
         val scheduler = app.getSystemService(JobScheduler::class.java) ?: return
-        if (scheduler.getPendingJob(JOB_ID) != null) return
+        val frequency = autoUpdateFrequency(app)
+        val intervalMs = frequency.intervalMs
+        if (intervalMs == null) {
+            runCatching { scheduler.cancel(JOB_ID) }
+            return
+        }
+        val pending = scheduler.getPendingJob(JOB_ID)
+        if (!forceReschedule && pending != null && pending.intervalMillis == intervalMs) return
+        runCatching { scheduler.cancel(JOB_ID) }
         val component = ComponentName(app, UpdateCheckJobService::class.java)
         val job = JobInfo.Builder(JOB_ID, component)
-            .setPeriodic(CHECK_INTERVAL_MS)
+            .setPeriodic(intervalMs)
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
             .setPersisted(true)
             .build()
         runCatching { scheduler.schedule(job) }
-            .onFailure { log(app, "update: could not schedule hourly checks: ${it.message}") }
+            .onFailure {
+                log(app, "update: could not schedule ${frequency.title.lowercase()} checks: ${it.message}")
+            }
     }
 
     private fun cancelReminder(context: Context) {
@@ -173,16 +242,16 @@ internal object UpdateManager {
         runCatching { scheduler.cancel(LEGACY_REMINDER_JOB_ID) }
     }
 
-    /** Entry point for the persisted hourly JobScheduler job. */
+    /** Entry point for the persisted scheduled check JobScheduler job. */
     suspend fun runPeriodicCheck(context: Context) {
         val app = requireApp(context)
         if (updatesDisabledForBuild(app)) return
-        if (!isAutoUpdateEnabled(app)) {
+        if (autoUpdateFrequency(app) == AutoUpdateFrequency.OFF) {
             log(app, "update: automatic checks are off")
             return
         }
         checkMutex.withLock {
-            if (!isAutoUpdateEnabled(app)) return
+            if (autoUpdateFrequency(app) == AutoUpdateFrequency.OFF) return
             val outcome = checkAndFetch(app)
             applyOutcome(app, outcome)
             presentAvailable(app, allowNotification = true)
@@ -305,10 +374,10 @@ internal object UpdateManager {
 
     private fun shouldSkipOpenCheck(app: Context): Boolean {
         if (updatesDisabledForBuild(app)) return true
-        if (!isAutoUpdateEnabled(app)) return true
+        val intervalMs = autoUpdateFrequency(app).intervalMs ?: return true
         if (_state.value.phase == UpdatePhase.CHECKING) return true
         val last = prefs(app).getLong(KEY_LAST_CHECKED_AT, 0L)
-        return last > 0L && System.currentTimeMillis() - last < OPEN_CHECK_MIN_INTERVAL_MS
+        return last > 0L && System.currentTimeMillis() - last < intervalMs
     }
 
     private suspend fun checkAndFetch(app: Context): CheckOutcome {

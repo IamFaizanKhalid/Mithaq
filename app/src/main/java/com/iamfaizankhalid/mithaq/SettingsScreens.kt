@@ -204,7 +204,7 @@ internal fun SettingsScreen(
     val context = LocalContext.current
     val pinSet = AppLock.pinSet
     val updateState by UpdateManager.state.collectAsStateWithLifecycle()
-    val autoUpdateOn = UpdateManager.isAutoUpdateEnabled(context)
+    var autoUpdateFrequency by remember { mutableStateOf(UpdateManager.autoUpdateFrequency(context)) }
     val debugEmulatedVersion = UpdateManager.debugEmulatedVersion(context)
     var showAppLock by remember { mutableStateOf(false) }
     var showMithaqDrop by remember { mutableStateOf(false) }
@@ -466,38 +466,23 @@ internal fun SettingsScreen(
         item {
             SectionLabel("Updates")
             SettingsCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_sync),
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Spacer(Modifier.width(14.dp))
-                    SettingsRowLabels(
-                        "Auto update",
-                        if (BuildConfig.DEBUG) {
-                            if (debugEmulatedVersion != null) {
-                                "Debug · Emulating update $debugEmulatedVersion."
-                            } else {
-                                "Updates are disabled in debug builds."
-                            }
+                AutoUpdateSelector(
+                    selected = autoUpdateFrequency,
+                    onSelect = {
+                        UpdateManager.setAutoUpdateFrequency(context, it)
+                        autoUpdateFrequency = it
+                    },
+                    enabled = !BuildConfig.DEBUG || debugEmulatedVersion != null,
+                    debugNote = if (BuildConfig.DEBUG) {
+                        if (debugEmulatedVersion != null) {
+                            "Debug · Emulating update $debugEmulatedVersion."
                         } else {
-                            "On · Checks GitHub hourly and when Mithaq opens."
-                        },
-                        Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Switch(
-                        checked = autoUpdateOn,
-                        onCheckedChange = null,
-                        enabled = false,
-                    )
-                }
+                            "Updates are disabled in debug builds."
+                        }
+                    } else {
+                        null
+                    },
+                )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 UpdateCheckRow(
                     state = updateState,
@@ -549,6 +534,62 @@ internal fun SettingsScreen(
             onOpenBluetooth = onOpenBluetooth,
             onRequestOverlay = ::requestOverlayPermission,
         )
+    }
+}
+
+
+@Composable
+private fun AutoUpdateSelector(
+    selected: UpdateManager.AutoUpdateFrequency,
+    onSelect: (UpdateManager.AutoUpdateFrequency) -> Unit,
+    enabled: Boolean,
+    debugNote: String?,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painterResource(R.drawable.ic_sync),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp),
+        )
+        Spacer(Modifier.width(14.dp))
+        SettingsRowLabels(
+            "Auto update checks",
+            debugNote ?: selected.subtitle,
+            Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(14.dp))
+        Box {
+            OutlinedButton(onClick = { expanded = true }, enabled = enabled) {
+                Text(selected.title)
+                Spacer(Modifier.width(6.dp))
+                Text("⌄")
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                UpdateManager.AutoUpdateFrequency.entries.forEach { option ->
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text(option.title)
+                                Text(
+                                    option.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        },
+                        onClick = {
+                            onSelect(option)
+                            expanded = false
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 

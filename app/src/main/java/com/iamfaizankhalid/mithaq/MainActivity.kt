@@ -1531,16 +1531,15 @@ internal fun MithaqApp(
                         "Mithaq $availableVersion is available. Open the GitHub " +
                             "release page to download it.",
                     )
-                    Spacer(Modifier.height(8.dp))
-                    TextButton(
-                        onClick = { UpdateManager.skipVersion(context) },
-                        contentPadding = PaddingValues(0.dp),
-                    ) {
-                        Text(
-                            "Skip this version",
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "Skip this version",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        modifier = Modifier
+                            .clickable { UpdateManager.skipVersion(context) }
+                            .padding(vertical = 2.dp),
+                    )
                 }
             },
             confirmButton = {

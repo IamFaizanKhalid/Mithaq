@@ -626,11 +626,12 @@ responder one DH. Mithaq therefore rejects it cheaply:
 
 ### Updates
 
-- Settings has an Updates section after Backup and Restore: `Auto update`
-  (on by default and not user-changeable yet), `Check for updates now`, and
-  `Share app logs` as its last row.
-- Auto update is scheduled as a persisted hourly `JobScheduler` job with a
-  network constraint from `MithaqApplication`. It reads GitHub's latest
+- Settings has an Updates section after Backup and Restore: `Auto update
+  checks` (Hourly, Daily, Weekly or Off; Hourly by default), `Check for
+  updates now`, and `Share app logs` as its last row.
+- Automatic checks are scheduled as a persisted `JobScheduler` job with a
+  network constraint from `MithaqApplication`, using the selected interval
+  (hourly, daily or weekly); Off cancels the job. It reads GitHub's latest
   release for `IamFaizanKhalid/Mithaq`, compares the release tag with
   `BuildConfig.VERSION_NAME` using numeric version comparison, and stays
   quiet when the repository has no published release (HTTP 404).
@@ -646,8 +647,9 @@ responder one DH. Mithaq therefore rejects it cheaply:
   for that release again; a newer release still can). Background checks send
   one high-priority notification per prompt cycle when Mithaq is not in the
   foreground; tapping it opens Mithaq and shows the popup. Hourly checks never
-  repeat the notification. Opening Mithaq also triggers a check when the last
-  check is older than 15 minutes and no prompt is already showing.
+  repeat the notification. Opening Mithaq also triggers a check when the
+  selected interval has elapsed since the last check and no prompt is already
+  showing; Off disables automatic checks (the manual check still works).
 - Update checks are independent of Mithaq's connection state: suspending
   connections does not disable checks, popups or notifications.
 - Debug builds normally disable updates. For field testing, a debug-only
