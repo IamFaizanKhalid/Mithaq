@@ -615,7 +615,9 @@ private fun TrafficLine(label: String, value: String) {
             style = MaterialTheme.typography.bodyMedium,
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.width(52.dp),
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(72.dp),
         )
         Text(
             value,
@@ -623,6 +625,8 @@ private fun TrafficLine(label: String, value: String) {
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.End,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.width(104.dp),
         )
     }
