@@ -9,7 +9,7 @@ import java.util.concurrent.ConcurrentHashMap
  * slate immediately.
  */
 internal class ReachabilityBackoff(
-    private val retryCooldownMs: Long = 30_000L,
+    private val retryCooldownMs: Long = 5_000L,
     // Mithaq owns the dial pace: an offline contact is retried with
     // exponential backoff regardless of how often an app asks for a stream.
     private val maxCooldownMs: Long = 10 * 60_000L,
