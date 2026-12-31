@@ -482,7 +482,7 @@ internal fun SettingsScreen(
                         if (BuildConfig.DEBUG) {
                             "Updates are disabled in debug builds."
                         } else {
-                            "On · Checks GitHub every hour. Always on for now."
+                            "On · Checks GitHub hourly and when Mithaq opens."
                         },
                         Modifier.weight(1f),
                     )
@@ -553,8 +553,7 @@ private fun UpdateCheckRow(
     suspended: Boolean,
     onClick: () -> Unit,
 ) {
-    val busy = state.phase == UpdateManager.UpdatePhase.CHECKING ||
-        state.phase == UpdateManager.UpdatePhase.DOWNLOADING
+    val busy = state.phase == UpdateManager.UpdatePhase.CHECKING
     val enabled = !suspended && !busy && !BuildConfig.DEBUG
     val subtitle = when {
         BuildConfig.DEBUG -> "Updates are disabled in debug builds"
@@ -570,7 +569,7 @@ private fun UpdateCheckRow(
     ) {
         Icon(
             painterResource(
-                if (state.phase == UpdateManager.UpdatePhase.READY) {
+                if (state.phase == UpdateManager.UpdatePhase.AVAILABLE) {
                     R.drawable.ic_download
                 } else {
                     R.drawable.ic_refresh

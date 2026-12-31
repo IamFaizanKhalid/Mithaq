@@ -37,21 +37,41 @@ class UpdatePolicyTest {
     }
 
     @Test
-    fun assetSelectionPrefersReleaseThenFallsBackToDebug() {
-        val debug = ReleaseAsset("app-debug.apk", "https://example.test/debug")
-        val release = ReleaseAsset("app-release.apk", "https://example.test/release")
-        assertEquals(release, UpdatePolicy.selectAsset(listOf(debug, release)))
-        assertEquals(debug, UpdatePolicy.selectAsset(listOf(debug)))
+    fun skipAndSnoozeApplyOnlyToTheSameVersion() {
+        assertTrue(UpdatePolicy.isSkipped("0.18.0", "v0.18"))
+        assertFalse(UpdatePolicy.isSkipped("0.19.0", "0.18.0"))
+
+        val until = 10_000L
+        assertTrue(UpdatePolicy.isSnoozed("0.18.0", "v0.18", until, now = 9_999L))
+        assertFalse(UpdatePolicy.isSnoozed("0.18.0", "v0.18", until, now = 10_000L))
+        assertFalse(UpdatePolicy.isSnoozed("0.19.0", "0.18.0", until, now = 9_999L))
+        assertFalse(UpdatePolicy.isSnoozed("0.18.0", "0.18.0", 0L, now = 0L))
+    }
+
+    @Test
+    fun releasePagePrefersSafeGitHubHtmlUrlAndFallsBackToTagPage() {
         assertEquals(
-            "APP-RELEASE.APK",
-            UpdatePolicy.selectAsset(
-                listOf(ReleaseAsset("APP-RELEASE.APK", "https://example.test/release")),
-            )?.name,
-        )
-        assertNull(
-            UpdatePolicy.selectAsset(
-                listOf(ReleaseAsset("app-unsigned.apk", "https://example.test/unsigned")),
+            "https://github.com/IamFaizanKhalid/Mithaq/releases/tag/v0.18.0",
+            UpdatePolicy.releasePageUrl(
+                "https://github.com/IamFaizanKhalid/Mithaq/releases/tag/v0.18.0",
+                "v0.18.0",
             ),
+        )
+        // Non-GitHub, insecure or malformed HTML URLs are not used.
+        for (bad in listOf(
+            "",
+            "http://github.com/IamFaizanKhalid/Mithaq/releases/tag/v0.18.0",
+            "https://example.test/releases/v0.18.0",
+            "https://github.com/evil page",
+        )) {
+            assertEquals(
+                "https://github.com/IamFaizanKhalid/Mithaq/releases/tag/v0.18.0",
+                UpdatePolicy.releasePageUrl(bad, "v0.18.0"),
+            )
+        }
+        assertEquals(
+            "https://github.com/IamFaizanKhalid/Mithaq/releases/tag/0.18.0-beta%2B1",
+            UpdatePolicy.releasePageUrl(null, "0.18.0-beta+1"),
         )
     }
 }

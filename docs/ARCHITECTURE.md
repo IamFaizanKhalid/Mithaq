@@ -634,31 +634,27 @@ responder one DH. Mithaq therefore rejects it cheaply:
   release for `IamFaizanKhalid/Mithaq`, compares the release tag with
   `BuildConfig.VERSION_NAME` using numeric version comparison, and stays
   quiet when the repository has no published release (HTTP 404).
-- A newer release downloads `app-release.apk` first, falling back to
-  `app-debug.apk`. The APK is downloaded to `filesDir/updates/` over HTTPS,
-  validated for package name and version, and kept until it is installed (the
-  running app version catches up) or a newer release replaces it. A failed
-  download never deletes the previously downloaded APK. Updates are not
-  network-checked while the universal shutdown switch is on.
-- The install-unknown-apps permission is requested on app open in the same
-  startup sequence as battery optimization and display-over-other-apps, and
-  appears as a persistent permission banner while off.
-- Mithaq first attempts a background `PackageInstaller` session with
-  `USER_ACTION_NOT_REQUIRED` and `UpdateInstallReceiver`. Android only honors
-  silent self-install for privileged/device-owner installers, so a normal
-  sideloaded build receives `STATUS_PENDING_USER_ACTION`. Mithaq then opens
-  the system confirmation when a foreground activity exists (or when overlay
-  permission allows a background launch), otherwise falls back to an ongoing
-  high-priority notification. While the APK remains uninstalled, a persisted
-  30-minute reminder job retries the background install and re-alerts the
-  notification. There is no "never ask again" state and no in-app install
-  dialog or "Later" option: whenever Mithaq resumes with an uninstalled APK it
-  directly opens Android's system updater (or the install-permission screen
-  first). A single-flight install mutex plus a per-version attempt marker keep
-  concurrent hourly and reminder jobs from starting duplicate installer
-  sessions.
-- Update checks and installer actions are appended to the same seven-day app
-  log shared by `Share app logs`.
+- Mithaq no longer downloads APKs or starts Android package-installer
+  sessions, and it does not request the install-unknown-apps permission.
+  Startup cleanup deletes any legacy `filesDir/updates/` download, its install
+  preferences, the old install-reminder job (9002) and the old "ready to
+  install" notification.
+- A newer release is presented as an in-app **Update available** popup the
+  next time Mithaq is opened. The popup offers **Install** (opens the GitHub
+  release page in the browser), **Later** (hides the prompt and asks again
+  after four hours), and a small **Skip this version** action (never prompts
+  for that release again; a newer release still can). Background checks send
+  one high-priority notification per prompt cycle when Mithaq is not in the
+  foreground; tapping it opens Mithaq and shows the popup. Hourly checks never
+  repeat the notification. Opening Mithaq also triggers a check when the last
+  check is older than 15 minutes and no prompt is already showing. Updates are
+  not network-checked while the universal shutdown switch is on.
+- The update file no longer lives on disk. Available version, release page,
+  skipped version, snooze deadline and last-notified version are persisted in
+  `mithaq_updates`; "Later" clears the notified marker so one fresh
+  notification can be sent after the snooze expires.
+- Update checks, popup actions and skip/snooze choices are appended to the
+  same seven-day app log shared by `Share app logs`.
 
 ### Universal shutdown switch
 

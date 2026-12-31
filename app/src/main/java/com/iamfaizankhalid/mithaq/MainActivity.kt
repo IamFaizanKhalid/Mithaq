@@ -194,7 +194,6 @@ class MainActivity : ComponentActivity() {
             MithaqNotifier.cancelDeviceChanged(applicationContext, contactId)
             openContactRequests.value = contactId
         }
-        runCatching { UpdateManager.handleIntent(this, intent) }
     }
 
     override fun onResume() {
@@ -214,7 +213,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        runCatching { UpdateManager.handleIntent(this, intent) }
         val engine = MithaqEngine.get(applicationContext)
         runCatching {
             startForegroundService(Intent(this, MithaqService::class.java))
@@ -368,7 +366,6 @@ internal fun MithaqApp(
     var missingPermissions by remember { mutableStateOf(missingCorePermissions(context)) }
     var batteryOptimized by remember { mutableStateOf(!isIgnoringBatteryOptimizations(context)) }
     var overlaysAllowed by remember { mutableStateOf(canDrawOverlays(context)) }
-    var installAllowed by remember { mutableStateOf(canInstallPackages(context)) }
     val permissionPrefs = remember {
         context.getSharedPreferences("mithaq_permissions", android.content.Context.MODE_PRIVATE)
     }
@@ -381,19 +378,6 @@ internal fun MithaqApp(
         missingPermissions = missingCorePermissions(context)
         batteryOptimized = !isIgnoringBatteryOptimizations(context)
         overlaysAllowed = canDrawOverlays(context)
-        installAllowed = canInstallPackages(context)
-    }
-    fun promptInstallPermissionIfNeeded() {
-        // While an update is already downloaded the install dialog asks for
-        // this permission in context, so avoid opening the same screen twice.
-        if (!canInstallPackages(context) &&
-            updateState.phase != UpdateManager.UpdatePhase.READY
-        ) {
-            awaitingSystemSetting = "install"
-            openInstallPermissionSettings(context)
-        } else {
-            awaitingSystemSetting = null
-        }
     }
     fun promptSystemSettings() {
         if (!isIgnoringBatteryOptimizations(context)) {
@@ -403,7 +387,7 @@ internal fun MithaqApp(
             awaitingSystemSetting = "overlay"
             openOverlaySettings(context)
         } else {
-            promptInstallPermissionIfNeeded()
+            awaitingSystemSetting = null
         }
     }
     val startupPermissions = rememberLauncherForActivityResult(
@@ -434,18 +418,10 @@ internal fun MithaqApp(
                                 if (!canDrawOverlays(context)) {
                                     awaitingSystemSetting = "overlay"
                                     openOverlaySettings(context)
-                                } else {
-                                    promptInstallPermissionIfNeeded()
                                 }
                             }
                         }
-                        "overlay" -> {
-                            awaitingSystemSetting = null
-                            if (canDrawOverlays(context)) {
-                                promptInstallPermissionIfNeeded()
-                            }
-                        }
-                        "install", "manual" -> awaitingSystemSetting = null
+                        "overlay", "manual" -> awaitingSystemSetting = null
                         else -> if (!promptedThisForeground) {
                             promptedThisForeground = true
                             startStartupPrompts()
@@ -1042,7 +1018,6 @@ internal fun MithaqApp(
                 nearbyMissing = nearbyPermissionsMissing(context),
                 batteryOptimized = batteryOptimized,
                 overlaysAllowed = overlaysAllowed,
-                installAllowed = installAllowed,
                 backgroundRunNeeded = needsBackgroundRunGuidance() &&
                     !backgroundGuidanceDismissed,
                 onAllowNotifications = {
@@ -1060,10 +1035,6 @@ internal fun MithaqApp(
                 onAllowOverlays = {
                     awaitingSystemSetting = "overlay"
                     openOverlaySettings(context)
-                },
-                onAllowInstall = {
-                    awaitingSystemSetting = "install"
-                    openInstallPermissionSettings(context)
                 },
                 onOpenBackgroundSettings = {
                     awaitingSystemSetting = "manual"
@@ -1514,6 +1485,44 @@ internal fun MithaqApp(
                         dismissedAccess = pendingApp.appId
                         notify("$pendingLabel blocked")
                     }) { Text("Block") }
+                }
+            },
+        )
+    }
+
+    val availableVersion = updateState.availableVersion
+    if (updateState.showPrompt && availableVersion != null &&
+        updateState.phase == UpdateManager.UpdatePhase.AVAILABLE
+    ) {
+        AlertDialog(
+            onDismissRequest = { UpdateManager.later(context) },
+            title = { Text("Update available") },
+            text = {
+                Column {
+                    Text(
+                        "Mithaq $availableVersion is available. Open the GitHub " +
+                            "release page to download it.",
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(
+                        onClick = { UpdateManager.skipVersion(context) },
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        Text(
+                            "Skip this version",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { UpdateManager.install(context) }) {
+                    Text("Install")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { UpdateManager.later(context) }) {
+                    Text("Later")
                 }
             },
         )

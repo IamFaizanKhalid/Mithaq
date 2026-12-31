@@ -1,22 +1,17 @@
 package com.iamfaizankhalid.mithaq
 
 import android.app.Activity
-import android.app.PendingIntent
 import android.app.job.JobInfo
 import android.app.job.JobScheduler
-import android.content.ClipData
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageInstaller
+import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import android.util.Log
-import androidx.core.content.FileProvider
 import com.iamfaizankhalid.mithaq.core.logging.AppLogStore
 import com.iamfaizankhalid.mithaq.service.MithaqNotifier
 import com.iamfaizankhalid.mithaq.service.UpdateCheckJobService
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,7 +21,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
@@ -38,21 +32,18 @@ import java.net.URL
 /**
  * Checks the public GitHub release feed for Mithaq updates.
  *
- * A persisted JobScheduler job runs hourly. New releases are downloaded in
- * the background, preferring `app-release.apk` and falling back to
- * `app-debug.apk`. Android does not allow a normal sideloaded app to install
- * an APK silently, so the downloaded APK is handed to the system package
- * installer. If Mithaq is in the foreground it opens the installer (or the
- * "install unknown apps" permission screen first); otherwise it posts a
- * high-priority notification and prompts again when the app is opened.
+ * Updates are never downloaded or installed in the background. A newer
+ * release shows an in-app popup the next time Mithaq is opened, or a single
+ * notification when Mithaq is in the background. "Install" opens the GitHub
+ * release page, "Later" hides the prompt for a few hours, and "Skip this
+ * version" suppresses that release until a newer one appears.
  */
 internal object UpdateManager {
     enum class UpdatePhase {
         IDLE,
         CHECKING,
-        DOWNLOADING,
         UP_TO_DATE,
-        READY,
+        AVAILABLE,
         NO_RELEASE,
         ERROR,
     }
@@ -61,40 +52,41 @@ internal object UpdateManager {
         val phase: UpdatePhase = UpdatePhase.IDLE,
         val message: String = "",
         val availableVersion: String? = null,
+        val releaseUrl: String? = null,
+        val showPrompt: Boolean = false,
         val lastCheckedAt: Long? = null,
     )
 
     private const val PREFS = "mithaq_updates"
     private const val KEY_AUTO_UPDATE = "auto_update_enabled"
-    private const val KEY_DOWNLOADED_VERSION = "downloaded_version"
-    private const val KEY_DOWNLOADED_ASSET = "downloaded_asset"
     private const val KEY_LAST_PHASE = "last_phase"
     private const val KEY_LAST_MESSAGE = "last_message"
     private const val KEY_LAST_CHECKED_AT = "last_checked_at"
     private const val KEY_AVAILABLE_VERSION = "available_version"
-    private const val KEY_INSTALL_ATTEMPT_VERSION = "install_attempt_version"
+    private const val KEY_RELEASE_URL = "release_url"
+    private const val KEY_SKIPPED_VERSION = "skipped_version"
+    private const val KEY_SNOOZED_VERSION = "snoozed_version"
+    private const val KEY_SNOOZE_UNTIL = "snooze_until"
+    private const val KEY_NOTIFIED_VERSION = "notified_version"
 
-    private const val UPDATE_DIR = "updates"
-    private const val UPDATE_FILE = "mithaq-update.apk"
-    private const val UPDATE_TEMP = "mithaq-update.apk.part"
-    private const val APK_MIME = "application/vnd.android.package-archive"
+    // Keys/files from the old forced-install updater; cleaned up on startup.
+    private const val LEGACY_KEY_DOWNLOADED_VERSION = "downloaded_version"
+    private const val LEGACY_KEY_DOWNLOADED_ASSET = "downloaded_asset"
+    private const val LEGACY_KEY_INSTALL_ATTEMPT_VERSION = "install_attempt_version"
+    private const val LEGACY_PHASE_READY = "READY"
+    private const val LEGACY_UPDATE_DIR = "updates"
 
     const val JOB_ID = 9001
-    const val REMINDER_JOB_ID = 9002
-    const val ACTION_INSTALL_STATUS =
-        "com.iamfaizankhalid.mithaq.UPDATE_INSTALL_STATUS"
-    const val EXTRA_LAUNCH_INSTALL_UI = "launch_install_ui"
-    const val EXTRA_INSTALL_VERSION = "install_version"
-    private const val INSTALL_REQUEST_CODE = 9100
+    // Old install-reminder job; kept so upgrades can cancel it.
+    private const val LEGACY_REMINDER_JOB_ID = 9002
     private const val CHECK_INTERVAL_MS = 60 * 60 * 1000L
-    private const val REMINDER_INTERVAL_MS = 30 * 60 * 1000L
+    private const val OPEN_CHECK_MIN_INTERVAL_MS = 15 * 60 * 1000L
+    private const val SNOOZE_INTERVAL_MS = 4 * 60 * 60 * 1000L
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
-    private const val DOWNLOAD_BUFFER_BYTES = 64 * 1024
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val checkMutex = Mutex()
-    private val installMutex = Mutex()
     private val _state = MutableStateFlow(UpdateUiState())
     val state: StateFlow<UpdateUiState> = _state.asStateFlow()
 
@@ -103,9 +95,6 @@ internal object UpdateManager {
 
     @Volatile
     private var foregroundActivity: WeakReference<Activity>? = null
-
-    @Volatile
-    private var awaitingUnknownSources = false
 
     private sealed interface Lookup {
         data class Found(val release: UpdateRelease) : Lookup
@@ -116,11 +105,7 @@ internal object UpdateManager {
     private sealed interface CheckOutcome {
         data class UpToDate(val version: String) : CheckOutcome
         data object NoRelease : CheckOutcome
-        data class Ready(
-            val release: UpdateRelease,
-            val asset: ReleaseAsset,
-            val downloaded: Boolean,
-        ) : CheckOutcome
+        data class Available(val release: UpdateRelease) : CheckOutcome
         data class Failure(val message: String) : CheckOutcome
     }
 
@@ -138,17 +123,17 @@ internal object UpdateManager {
         if (!prefs.contains(KEY_AUTO_UPDATE)) {
             prefs.edit().putBoolean(KEY_AUTO_UPDATE, true).apply()
         }
+        cancelReminder(app)
         ensureScheduled(app)
-        cleanupStaleDownload(app)
-        val restored = restoredState(app)
-        _state.value = restored
+        cleanupLegacyDownload(app)
+        _state.value = restoredState(app)
     }
 
     private fun cancelUpdateJobs(context: Context) {
         val scheduler = context.applicationContext
             .getSystemService(JobScheduler::class.java) ?: return
         runCatching { scheduler.cancel(JOB_ID) }
-        runCatching { scheduler.cancel(REMINDER_JOB_ID) }
+        runCatching { scheduler.cancel(LEGACY_REMINDER_JOB_ID) }
     }
 
     private fun requireApp(context: Context): Context {
@@ -176,26 +161,13 @@ internal object UpdateManager {
             .onFailure { log(app, "update: could not schedule hourly checks: ${it.message}") }
     }
 
-    private fun ensureReminderScheduled(context: Context) {
-        val app = context.applicationContext
-        val scheduler = app.getSystemService(JobScheduler::class.java) ?: return
-        if (scheduler.getPendingJob(REMINDER_JOB_ID) != null) return
-        val component = ComponentName(app, UpdateCheckJobService::class.java)
-        val job = JobInfo.Builder(REMINDER_JOB_ID, component)
-            .setPeriodic(REMINDER_INTERVAL_MS)
-            .setPersisted(true)
-            .build()
-        runCatching { scheduler.schedule(job) }
-            .onFailure { log(app, "update: could not schedule install reminders: ${it.message}") }
-    }
-
     private fun cancelReminder(context: Context) {
         val app = context.applicationContext
         val scheduler = app.getSystemService(JobScheduler::class.java) ?: return
-        runCatching { scheduler.cancel(REMINDER_JOB_ID) }
+        runCatching { scheduler.cancel(LEGACY_REMINDER_JOB_ID) }
     }
 
-    /** Entry point for the hourly JobScheduler job. */
+    /** Entry point for the persisted hourly JobScheduler job. */
     suspend fun runPeriodicCheck(context: Context) {
         val app = requireApp(context)
         if (BuildConfig.DEBUG) return
@@ -209,128 +181,140 @@ internal object UpdateManager {
         }
         checkMutex.withLock {
             if (!isAutoUpdateEnabled(app) || connectionsSuspended(app)) return
-            val outcome = checkAndPrepare(app)
-            val readyVersion = applyOutcome(app, outcome)?.version ?: readyDownloadedVersion(app)
-            if (readyVersion != null && !connectionsSuspended(app)) {
-                val foreground = foregroundActivity?.get()
-                if (foreground == null &&
-                    attemptBackgroundInstall(app, launchUiIfAllowed = true)
-                ) {
-                    // The installer session result will prompt the user if
-                    // Android refuses a silent install.
-                } else {
-                    withContext(Dispatchers.Main) {
-                        promptInstall(app, readyVersion, activity = foreground)
-                    }
-                }
-            }
+            val outcome = checkAndFetch(app)
+            applyOutcome(app, outcome)
+            presentAvailable(app, allowNotification = true)
         }
-    }
-
-    /**
-     * Entry point for the install-reminder job: retries a background install
-     * and keeps re-posting the install notification until the APK is
-     * installed or replaced by a newer download.
-     */
-    suspend fun runInstallReminder(context: Context) {
-        val app = requireApp(context)
-        if (BuildConfig.DEBUG) return
-        val version = downloadedVersion(app)
-        if (version == null) {
-            cancelReminder(app)
-            return
-        }
-        val started = attemptBackgroundInstall(app, launchUiIfAllowed = false)
-        MithaqNotifier.notifyUpdateReady(app, version)
-        log(
-            app,
-            if (started) {
-                "update: retried background install and reminded user for $version"
-            } else {
-                "update: reminded user to install $version"
-            },
-        )
     }
 
     /** User tapped "Check for updates now". */
     fun checkNow(context: Context) {
-        val activity = context as? Activity
         val app = requireApp(context)
         if (BuildConfig.DEBUG) return
         if (connectionsSuspended(app)) {
             log(app, "update: manual check skipped while connections are suspended")
             return
         }
-        if (_state.value.phase == UpdatePhase.READY && hasReadyUpdate(app)) {
-            val version = downloadedVersion(app) ?: return
-            promptInstall(app, version, activity)
-            return
-        }
-        if (_state.value.phase == UpdatePhase.CHECKING ||
-            _state.value.phase == UpdatePhase.DOWNLOADING
-        ) {
-            return
-        }
+        if (_state.value.phase == UpdatePhase.CHECKING) return
         _state.value = _state.value.copy(
             phase = UpdatePhase.CHECKING,
             message = "Checking GitHub for a new release…",
+            showPrompt = false,
         )
         scope.launch {
             checkMutex.withLock {
-                val outcome = checkAndPrepare(app)
-                val readyVersion = applyOutcome(app, outcome)?.version ?: readyDownloadedVersion(app)
-                if (readyVersion != null && !connectionsSuspended(app)) {
-                    val started = foregroundActivity?.get() == null &&
-                        attemptBackgroundInstall(app, launchUiIfAllowed = true)
-                    if (!started) {
-                        withContext(Dispatchers.Main) {
-                            promptInstall(app, readyVersion, activity = activity)
-                        }
-                    }
-                }
+                val outcome = checkAndFetch(app)
+                applyOutcome(app, outcome)
+                presentAvailable(app, allowNotification = true)
             }
-        }
-    }
-
-    fun handleIntent(activity: Activity, intent: Intent) {
-        if (!intent.getBooleanExtra(MithaqNotifier.EXTRA_INSTALL_UPDATE, false)) return
-        intent.removeExtra(MithaqNotifier.EXTRA_INSTALL_UPDATE)
-        if (foregroundActivity?.get() === activity) {
-            consumePendingInstall(activity)
         }
     }
 
     fun onActivityResumed(activity: Activity) {
         foregroundActivity = WeakReference(activity)
         val app = activity.applicationContext
-        if (awaitingUnknownSources) {
-            awaitingUnknownSources = false
-            if (activity.packageManager.canRequestPackageInstalls()) {
-                consumePendingInstall(activity)
-            } else {
-                log(app, "update: install permission was not granted")
+        if (BuildConfig.DEBUG) return
+        presentAvailable(app, allowNotification = false)
+        if (_state.value.showPrompt) return
+        if (shouldSkipOpenCheck(app)) return
+        scope.launch {
+            checkMutex.withLock {
+                if (shouldSkipOpenCheck(app)) return@withLock
+                val outcome = checkAndFetch(app)
+                applyOutcome(app, outcome)
+                presentAvailable(app, allowNotification = true)
             }
-            return
-        }
-        // Never show an in-app install dialog: whenever Mithaq comes to the
-        // foreground with a downloaded APK, open Android's system updater
-        // directly (or the install-permission screen first).
-        if (hasReadyUpdate(app)) {
-            consumePendingInstall(activity)
-        } else {
-            // Clear a stale install notification once there is nothing left
-            // to install (for example right after the update was applied).
-            MithaqNotifier.cancelUpdateReady(app)
         }
     }
 
     fun onActivityPaused(activity: Activity) {
         if (foregroundActivity?.get() === activity) {
             foregroundActivity = null
+            val current = _state.value
+            if (current.showPrompt) {
+                _state.value = current.copy(showPrompt = false)
+            }
         }
     }
 
-    private suspend fun checkAndPrepare(app: Context): CheckOutcome {
+    /** Opens the GitHub release page for the available update. */
+    fun install(context: Context) {
+        val app = context.applicationContext
+        val current = _state.value
+        val version = current.availableVersion ?: return
+        if (current.phase != UpdatePhase.AVAILABLE) return
+        val url = current.releaseUrl ?: UpdatePolicy.releasePageUrl(null, version)
+        val opened = runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }.isSuccess
+        if (!opened) {
+            log(app, "update: could not open release page")
+            return
+        }
+        // The browser is handling the install now. If the user comes back
+        // without updating, remind them again after the same snooze period
+        // instead of reopening the popup immediately.
+        snooze(app, version)
+        _state.value = _state.value.copy(
+            message = availableMessage(prefs(app), version),
+            showPrompt = false,
+        )
+        MithaqNotifier.cancelUpdate(app)
+        log(app, "update: opened release page for $version")
+    }
+
+    /** Dismisses the popup for now and asks again after a few hours. */
+    fun later(context: Context) {
+        val app = context.applicationContext
+        val version = _state.value.availableVersion ?: return
+        snooze(app, version)
+        _state.value = _state.value.copy(
+            message = availableMessage(prefs(app), version),
+            showPrompt = false,
+        )
+        MithaqNotifier.cancelUpdate(app)
+        log(app, "update: postponed $version for ${SNOOZE_INTERVAL_MS / 3_600_000} hours")
+    }
+
+    /** Never prompts or notifies for [version] again; a newer release still can. */
+    fun skipVersion(context: Context) {
+        val app = context.applicationContext
+        val version = _state.value.availableVersion ?: return
+        prefs(app).edit()
+            .putString(KEY_SKIPPED_VERSION, version)
+            .remove(KEY_SNOOZED_VERSION)
+            .remove(KEY_SNOOZE_UNTIL)
+            .remove(KEY_NOTIFIED_VERSION)
+            .apply()
+        _state.value = _state.value.copy(
+            message = availableMessage(prefs(app), version),
+            showPrompt = false,
+        )
+        MithaqNotifier.cancelUpdate(app)
+        log(app, "update: skipped $version")
+    }
+
+    private fun snooze(app: Context, version: String) {
+        prefs(app).edit()
+            .putString(KEY_SNOOZED_VERSION, version)
+            .putLong(KEY_SNOOZE_UNTIL, System.currentTimeMillis() + SNOOZE_INTERVAL_MS)
+            .remove(KEY_NOTIFIED_VERSION)
+            .apply()
+    }
+
+    private fun shouldSkipOpenCheck(app: Context): Boolean {
+        if (BuildConfig.DEBUG) return true
+        if (!isAutoUpdateEnabled(app)) return true
+        if (connectionsSuspended(app)) return true
+        if (_state.value.phase == UpdatePhase.CHECKING) return true
+        val last = prefs(app).getLong(KEY_LAST_CHECKED_AT, 0L)
+        return last > 0L && System.currentTimeMillis() - last < OPEN_CHECK_MIN_INTERVAL_MS
+    }
+
+    private suspend fun checkAndFetch(app: Context): CheckOutcome {
         setTransient(app, UpdatePhase.CHECKING, "Checking GitHub for a new release…")
         log(app, "update: checking ${UpdatePolicy.LATEST_RELEASE_URL}")
         return when (val lookup = fetchLatestRelease()) {
@@ -342,133 +326,221 @@ internal object UpdateManager {
                 log(app, "update: check failed: ${lookup.message}")
                 CheckOutcome.Failure(lookup.message)
             }
-            is Lookup.Found -> prepareRelease(app, lookup.release)
+            is Lookup.Found -> {
+                val current = BuildConfig.VERSION_NAME
+                if (!UpdatePolicy.isNewer(lookup.release.version, current)) {
+                    log(
+                        app,
+                        "update: Mithaq $current is up to date (latest ${lookup.release.version})",
+                    )
+                    CheckOutcome.UpToDate(current)
+                } else {
+                    CheckOutcome.Available(lookup.release)
+                }
+            }
         }
     }
 
-    private suspend fun prepareRelease(app: Context, release: UpdateRelease): CheckOutcome {
-        val current = BuildConfig.VERSION_NAME
-        if (!UpdatePolicy.isNewer(release.version, current)) {
-            log(app, "update: Mithaq $current is up to date (latest ${release.version})")
-            return CheckOutcome.UpToDate(current)
-        }
-        val asset = UpdatePolicy.selectAsset(release.assets)
-        if (asset == null) {
-            log(app, "update: release ${release.tagName} has no APK asset")
-            return CheckOutcome.Failure("Release has no app-release.apk or app-debug.apk")
-        }
-        if (isDownloaded(app, release, asset)) {
-            log(app, "update: using already downloaded ${release.version} (${asset.name})")
-            return CheckOutcome.Ready(release, asset, downloaded = false)
-        }
-        setTransient(app, UpdatePhase.DOWNLOADING, "Downloading Mithaq ${release.version}…")
-        log(app, "update: downloading ${asset.name} for ${release.version}")
-        return try {
-            downloadApk(app, release, asset)
-            CheckOutcome.Ready(release, asset, downloaded = true)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val reason = e.message?.takeIf { it.isNotBlank() } ?: "unknown error"
-            log(app, "update: download failed: $reason")
-            CheckOutcome.Failure("Download failed: $reason")
-        }
-    }
-
-    private fun applyOutcome(app: Context, outcome: CheckOutcome): UpdateRelease? {
+    private fun applyOutcome(app: Context, outcome: CheckOutcome) {
         val now = System.currentTimeMillis()
-        return when (outcome) {
+        when (outcome) {
             is CheckOutcome.UpToDate -> {
+                clearVersionState(app)
                 setTerminal(
                     app = app,
                     phase = UpdatePhase.UP_TO_DATE,
                     message = "Mithaq ${outcome.version} is up to date",
-                    availableVersion = null,
                     checkedAt = now,
                 )
-                null
             }
             CheckOutcome.NoRelease -> {
-                if (hasReadyUpdate(app)) {
-                    keepReadyState(app, now)
-                } else {
+                if (!keepAvailableState(app, now)) {
                     setTerminal(
                         app = app,
                         phase = UpdatePhase.NO_RELEASE,
                         message = "No published releases yet",
-                        availableVersion = null,
                         checkedAt = now,
                     )
                 }
-                null
             }
             is CheckOutcome.Failure -> {
-                if (hasReadyUpdate(app)) {
-                    keepReadyState(app, now)
-                } else {
+                if (!keepAvailableState(app, now)) {
                     setTerminal(
                         app = app,
                         phase = UpdatePhase.ERROR,
                         message = "Could not check for updates: ${outcome.message}",
-                        availableVersion = null,
                         checkedAt = now,
                     )
                 }
-                null
             }
-            is CheckOutcome.Ready -> {
-                setTerminal(
-                    app = app,
-                    phase = UpdatePhase.READY,
-                    message = "Mithaq ${outcome.release.version} is ready to install",
-                    availableVersion = outcome.release.version,
-                    checkedAt = now,
-                )
-                ensureReminderScheduled(app)
-                outcome.release
+            is CheckOutcome.Available -> {
+                val prefs = prefs(app)
+                val previous = prefs.getString(KEY_AVAILABLE_VERSION, null)
+                if (previous != null &&
+                    !UpdatePolicy.sameVersion(previous, outcome.release.version)
+                ) {
+                    // A newer release starts a fresh prompt/notification cycle.
+                    prefs.edit()
+                        .remove(KEY_SNOOZED_VERSION)
+                        .remove(KEY_SNOOZE_UNTIL)
+                        .remove(KEY_NOTIFIED_VERSION)
+                        .apply()
+                }
+                setAvailable(app, outcome.release, now)
             }
         }
     }
 
-    private fun keepReadyState(app: Context, checkedAt: Long) {
-        val ready = downloadedVersion(app) ?: return
-        setTerminal(
-            app = app,
-            phase = UpdatePhase.READY,
-            message = "Mithaq $ready is ready to install",
-            availableVersion = ready,
-            checkedAt = checkedAt,
+    private fun clearVersionState(app: Context) {
+        prefs(app).edit()
+            .remove(KEY_AVAILABLE_VERSION)
+            .remove(KEY_RELEASE_URL)
+            .remove(KEY_SKIPPED_VERSION)
+            .remove(KEY_SNOOZED_VERSION)
+            .remove(KEY_SNOOZE_UNTIL)
+            .remove(KEY_NOTIFIED_VERSION)
+            .remove(KEY_LAST_PHASE)
+            .remove(KEY_LAST_MESSAGE)
+            .apply()
+        MithaqNotifier.cancelUpdate(app)
+    }
+
+    private fun setAvailable(app: Context, release: UpdateRelease, checkedAt: Long) {
+        val prefs = prefs(app)
+        val message = availableMessage(prefs, release.version, checkedAt)
+        prefs.edit()
+            .putString(KEY_LAST_PHASE, UpdatePhase.AVAILABLE.name)
+            .putString(KEY_LAST_MESSAGE, message)
+            .putLong(KEY_LAST_CHECKED_AT, checkedAt)
+            .putString(KEY_AVAILABLE_VERSION, release.version)
+            .putString(KEY_RELEASE_URL, release.releaseUrl)
+            .apply()
+        _state.value = UpdateUiState(
+            phase = UpdatePhase.AVAILABLE,
+            message = message,
+            availableVersion = release.version,
+            releaseUrl = release.releaseUrl,
+            showPrompt = false,
+            lastCheckedAt = checkedAt,
         )
-        ensureReminderScheduled(app)
+    }
+
+    private fun keepAvailableState(app: Context, checkedAt: Long): Boolean {
+        val prefs = prefs(app)
+        val version = prefs.getString(KEY_AVAILABLE_VERSION, null) ?: return false
+        if (!UpdatePolicy.isNewer(version, BuildConfig.VERSION_NAME)) {
+            clearVersionState(app)
+            return false
+        }
+        val url = prefs.getString(KEY_RELEASE_URL, null)?.takeIf { it.isNotBlank() }
+            ?: UpdatePolicy.releasePageUrl(null, version)
+        val message = availableMessage(prefs, version, checkedAt)
+        prefs.edit()
+            .putString(KEY_LAST_PHASE, UpdatePhase.AVAILABLE.name)
+            .putString(KEY_LAST_MESSAGE, message)
+            .putLong(KEY_LAST_CHECKED_AT, checkedAt)
+            .apply()
+        _state.value = UpdateUiState(
+            phase = UpdatePhase.AVAILABLE,
+            message = message,
+            availableVersion = version,
+            releaseUrl = url,
+            showPrompt = false,
+            lastCheckedAt = checkedAt,
+        )
+        return true
+    }
+
+    private fun availableMessage(
+        prefs: android.content.SharedPreferences,
+        version: String,
+        now: Long = System.currentTimeMillis(),
+    ): String {
+        val skipped = prefs.getString(KEY_SKIPPED_VERSION, null)
+        val snoozed = prefs.getString(KEY_SNOOZED_VERSION, null)
+        val snoozeUntil = prefs.getLong(KEY_SNOOZE_UNTIL, 0L)
+        return when {
+            UpdatePolicy.isSkipped(version, skipped) -> "Mithaq $version was skipped"
+            UpdatePolicy.isSnoozed(version, snoozed, snoozeUntil, now) ->
+                "Mithaq $version is available · Later"
+            else -> "Mithaq $version is available"
+        }
+    }
+
+    @Synchronized
+    private fun presentAvailable(app: Context, allowNotification: Boolean) {
+        val current = _state.value
+        val version = current.availableVersion
+        if (current.phase != UpdatePhase.AVAILABLE || version == null) {
+            if (current.showPrompt) _state.value = current.copy(showPrompt = false)
+            // Keep an existing notification while a check is still running;
+            // the outcome will either replace it or clear it.
+            if (current.phase != UpdatePhase.CHECKING) MithaqNotifier.cancelUpdate(app)
+            return
+        }
+        val prefs = prefs(app)
+        val now = System.currentTimeMillis()
+        val skipped = prefs.getString(KEY_SKIPPED_VERSION, null)
+        val snoozed = prefs.getString(KEY_SNOOZED_VERSION, null)
+        val snoozeUntil = prefs.getLong(KEY_SNOOZE_UNTIL, 0L)
+        val eligible = !UpdatePolicy.isSkipped(version, skipped) &&
+            !UpdatePolicy.isSnoozed(version, snoozed, snoozeUntil, now)
+        val message = availableMessage(prefs, version, now)
+        if (eligible && foregroundActivity?.get() != null) {
+            // The user is looking at Mithaq now; show the in-app popup and do
+            // not also post a notification.
+            _state.value = current.copy(message = message, showPrompt = true)
+            prefs.edit().putString(KEY_NOTIFIED_VERSION, version).apply()
+            MithaqNotifier.cancelUpdate(app)
+        } else {
+            _state.value = current.copy(message = message, showPrompt = false)
+            if (!eligible) {
+                MithaqNotifier.cancelUpdate(app)
+            } else if (allowNotification) {
+                notifyOnceIfNeeded(app, version)
+            }
+        }
+    }
+
+    private fun notifyOnceIfNeeded(app: Context, version: String) {
+        val prefs = prefs(app)
+        val notified = prefs.getString(KEY_NOTIFIED_VERSION, null)
+        if (notified != null && UpdatePolicy.sameVersion(notified, version)) return
+        if (MithaqNotifier.notifyUpdateAvailable(app, version)) {
+            prefs.edit().putString(KEY_NOTIFIED_VERSION, version).apply()
+            log(app, "update: notified user once about $version")
+        }
     }
 
     private fun setTransient(app: Context, phase: UpdatePhase, message: String) {
-        _state.value = _state.value.copy(phase = phase, message = message)
+        _state.value = _state.value.copy(
+            phase = phase,
+            message = message,
+            showPrompt = false,
+        )
     }
 
     private fun setTerminal(
         app: Context,
         phase: UpdatePhase,
         message: String,
-        availableVersion: String?,
         checkedAt: Long,
     ) {
         _state.value = UpdateUiState(
             phase = phase,
             message = message,
-            availableVersion = availableVersion,
+            availableVersion = null,
+            releaseUrl = null,
+            showPrompt = false,
             lastCheckedAt = checkedAt,
         )
-        val editor = prefs(app).edit()
+        prefs(app).edit()
             .putString(KEY_LAST_PHASE, phase.name)
             .putString(KEY_LAST_MESSAGE, message)
             .putLong(KEY_LAST_CHECKED_AT, checkedAt)
-        if (availableVersion != null) {
-            editor.putString(KEY_AVAILABLE_VERSION, availableVersion)
-        } else {
-            editor.remove(KEY_AVAILABLE_VERSION)
-        }
-        editor.apply()
+            .remove(KEY_AVAILABLE_VERSION)
+            .remove(KEY_RELEASE_URL)
+            .apply()
     }
 
     private fun fetchLatestRelease(): Lookup {
@@ -521,335 +593,32 @@ internal object UpdateManager {
         val tag = json.optString("tag_name").trim()
         val version = UpdatePolicy.versionFromTag(tag)
             ?: return Lookup.Failure("Latest release tag is not a version")
-        val assetsJson = json.optJSONArray("assets")
-        val assets = ArrayList<ReleaseAsset>()
-        if (assetsJson != null) {
-            for (index in 0 until assetsJson.length()) {
-                val item = assetsJson.optJSONObject(index) ?: continue
-                val name = item.optString("name").trim()
-                val url = item.optString("browser_download_url").trim()
-                if (name.isNotEmpty() && url.isNotEmpty()) {
-                    assets += ReleaseAsset(name, url, item.optLong("size", 0L))
-                }
-            }
-        }
-        return Lookup.Found(UpdateRelease(tag, version, assets))
-    }
-
-    private fun downloadApk(app: Context, release: UpdateRelease, asset: ReleaseAsset) {
-        val url = URL(asset.url)
-        if (!url.protocol.equals("https", ignoreCase = true)) {
-            throw IOException("Update download URL is not HTTPS")
-        }
-        val dir = updateDir(app).apply { mkdirs() }
-        val temp = File(dir, UPDATE_TEMP)
-        val target = updateFile(app)
-        temp.delete()
-        val connection = (url.openConnection() as? HttpURLConnection)
-            ?: throw IOException("Download server is unavailable")
-        connection.requestMethod = "GET"
-        connection.connectTimeout = CONNECT_TIMEOUT_MS
-        connection.readTimeout = READ_TIMEOUT_MS
-        connection.instanceFollowRedirects = true
-        connection.setRequestProperty(
-            "User-Agent",
-            "Mithaq/${BuildConfig.VERSION_NAME} (Android ${Build.VERSION.SDK_INT})",
-        )
-        try {
-            val code = connection.responseCode
-            if (code !in 200..299) throw IOException("GitHub returned HTTP $code")
-            val expected = connection.contentLengthLong
-            var total = 0L
-            connection.inputStream.use { input ->
-                temp.outputStream().buffered().use { output ->
-                    val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        total += read
-                    }
-                }
-            }
-            if (expected > 0 && total != expected) {
-                throw IOException("Download was incomplete")
-            }
-            if (total <= 0) throw IOException("Downloaded file is empty")
-            if (!validateApk(app, temp, release)) {
-                throw IOException("Downloaded APK is not a valid Mithaq ${release.version} update")
-            }
-            if (target.exists() && !target.delete()) {
-                throw IOException("Could not replace the previous update file")
-            }
-            if (!temp.renameTo(target)) {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
-            }
-            prefs(app).edit()
-                .putString(KEY_DOWNLOADED_VERSION, release.version)
-                .putString(KEY_DOWNLOADED_ASSET, asset.name)
-                .remove(KEY_INSTALL_ATTEMPT_VERSION)
-                .apply()
-            ensureReminderScheduled(app)
-            log(app, "update: downloaded ${asset.name} for ${release.version} ($total bytes)")
-        } catch (e: Exception) {
-            temp.delete()
-            throw e
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    private fun apkArchiveVersion(app: Context, file: File): String? {
-        if (!file.isFile || file.length() <= 0L) return null
-        val info = app.packageManager.getPackageArchiveInfo(file.absolutePath, 0)
-            ?: return null
-        if (info.packageName != app.packageName) return null
-        return info.versionName?.takeIf { UpdatePolicy.parseVersion(it) != null }
-    }
-
-    private fun validateApk(app: Context, file: File, release: UpdateRelease): Boolean {
-        val apkVersion = apkArchiveVersion(app, file) ?: return false
-        return UpdatePolicy.sameVersion(apkVersion, release.version) &&
-            UpdatePolicy.isNewer(apkVersion, BuildConfig.VERSION_NAME)
-    }
-
-    private fun isDownloaded(app: Context, release: UpdateRelease, asset: ReleaseAsset): Boolean {
-        val prefs = prefs(app)
-        if (prefs.getString(KEY_DOWNLOADED_VERSION, null) != release.version) return false
-        if (prefs.getString(KEY_DOWNLOADED_ASSET, null) != asset.name) return false
-        val file = updateFile(app)
-        if (!file.isFile || file.length() <= 0L) return false
-        if (validateApk(app, file, release)) return true
-        file.delete()
-        clearDownloadPreferences(app)
-        return false
-    }
-
-    private fun promptInstall(app: Context, version: String, activity: Activity?) {
-        MithaqNotifier.notifyUpdateReady(app, version)
-        ensureReminderScheduled(app)
-        val target = activity ?: foregroundActivity?.get()
-        if (target != null) {
-            target.runOnUiThread {
-                if (!target.isFinishing && foregroundActivity?.get() === target) {
-                    consumePendingInstall(target)
-                }
-            }
-        }
-    }
-
-    private fun consumePendingInstall(activity: Activity) {
-        val app = activity.applicationContext
-        if (!hasReadyUpdate(app)) {
-            MithaqNotifier.cancelUpdateReady(app)
-            return
-        }
-        if (!canInstallPackages(activity)) {
-            awaitingUnknownSources = true
-            log(app, "update: waiting for install permission")
-            openInstallPermissionSettings(activity)
-            return
-        }
-        awaitingUnknownSources = false
-        val version = downloadedVersion(app)
-        runCatching {
-            val uri = FileProvider.getUriForFile(
-                activity,
-                "${activity.packageName}.files",
-                updateFile(app),
-            )
-            val install = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, APK_MIME)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                clipData = ClipData.newRawUri("Mithaq update", uri)
-            }
-            activity.startActivity(install)
-        }.onSuccess {
-            log(app, "update: opened system installer for $version")
-        }.onFailure {
-            log(app, "update: could not open installer: ${it.message}")
-            if (version != null) MithaqNotifier.notifyUpdateReady(app, version)
-        }
-    }
-
-    /**
-     * Best-effort install without leaving the app. Android only honors
-     * [PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED] for privileged
-     * installers, so on a normal sideloaded build this session reports
-     * [PackageInstaller.STATUS_PENDING_USER_ACTION] and we fall back to
-     * prompting the user instead.
-     */
-    private suspend fun attemptBackgroundInstall(
-        app: Context,
-        launchUiIfAllowed: Boolean,
-    ): Boolean = installMutex.withLock {
-        val version = downloadedVersion(app) ?: return@withLock false
-        if (hasAttemptedBackgroundInstall(app, version)) {
-            log(app, "update: background install for $version was already attempted")
-            return@withLock false
-        }
-        if (!canInstallPackages(app)) {
-            log(app, "update: install permission is off; cannot install $version in background")
-            return@withLock false
-        }
-        val file = updateFile(app)
-        val installer = app.packageManager.packageInstaller
-        var sessionId: Int? = null
-        var committed = false
-        try {
-            val params = PackageInstaller.SessionParams(
-                PackageInstaller.SessionParams.MODE_FULL_INSTALL,
-            ).apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    setRequireUserAction(
-                        PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED,
-                    )
-                }
-                setAppPackageName(app.packageName)
-                setSize(file.length())
-            }
-            val created = installer.createSession(params)
-            sessionId = created
-            val session = installer.openSession(created)
-            try {
-                session.openWrite("base.apk", 0L, file.length()).use { output ->
-                    file.inputStream().use { input -> input.copyTo(output) }
-                    session.fsync(output)
-                }
-                val resultIntent = Intent(app, UpdateInstallReceiver::class.java)
-                    .setAction(ACTION_INSTALL_STATUS)
-                    .putExtra(EXTRA_LAUNCH_INSTALL_UI, launchUiIfAllowed)
-                    .putExtra(EXTRA_INSTALL_VERSION, version)
-                val pending = PendingIntent.getBroadcast(
-                    app,
-                    INSTALL_REQUEST_CODE + created,
-                    resultIntent,
-                    pendingIntentFlags(),
-                )
-                session.commit(pending.intentSender)
-                committed = true
-            } finally {
-                session.close()
-            }
-            if (committed) {
-                prefs(app).edit()
-                    .putString(KEY_INSTALL_ATTEMPT_VERSION, version)
-                    .apply()
-            }
-            log(app, "update: started background install of $version")
-            true
-        } catch (e: SecurityException) {
-            if (!committed) {
-                sessionId?.let { id ->
-                    runCatching { installer.abandonSession(id) }
-                }
-            }
-            log(app, "update: background install is not permitted: ${e.message}")
-            false
-        } catch (e: Exception) {
-            if (!committed) {
-                sessionId?.let { id ->
-                    runCatching { installer.abandonSession(id) }
-                }
-            }
-            log(app, "update: background install failed to start: ${e.message}")
-            false
-        }
-    }
-
-    private fun pendingIntentFlags(): Int {
-        val mutability = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            PendingIntent.FLAG_MUTABLE
-        } else {
-            0
-        }
-        return PendingIntent.FLAG_UPDATE_CURRENT or mutability
-    }
-
-    private fun hasAttemptedBackgroundInstall(app: Context, version: String): Boolean {
-        val attempted = prefs(app).getString(KEY_INSTALL_ATTEMPT_VERSION, null)
-            ?: return false
-        return UpdatePolicy.sameVersion(attempted, version)
-    }
-
-    /** Called by [UpdateInstallReceiver] with the installer session result. */
-    fun onInstallSessionResult(
-        context: Context,
-        status: Int,
-        message: String?,
-        launchUi: Boolean,
-        confirmIntent: Intent?,
-        resultVersion: String?,
-    ) {
-        val app = requireApp(context)
-        val version = resultVersion?.takeIf { it.isNotBlank() }
-            ?: downloadedVersion(app)
-            ?: prefs(app).getString(KEY_DOWNLOADED_VERSION, null)
-        when (status) {
-            PackageInstaller.STATUS_SUCCESS -> {
-                log(app, "update: installed ${version ?: "update"} in background")
-                prefs(app).edit().remove(KEY_INSTALL_ATTEMPT_VERSION).apply()
-                MithaqNotifier.cancelUpdateReady(app)
-            }
-            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                log(
-                    app,
-                    "update: Android requires user confirmation to install ${version ?: "update"}",
-                )
-                val activity = foregroundActivity?.get()
-                if (confirmIntent != null && activity != null) {
-                    activity.runOnUiThread {
-                        runCatching { activity.startActivity(confirmIntent) }
-                            .onFailure { remindUser(app, version) }
-                    }
-                } else if (
-                    confirmIntent != null &&
-                    launchUi &&
-                    Settings.canDrawOverlays(app)
-                ) {
-                    val launched = runCatching {
-                        app.startActivity(
-                            Intent(confirmIntent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                        true
-                    }.getOrDefault(false)
-                    if (launched) {
-                        log(app, "update: opened system install confirmation from background")
-                    } else {
-                        remindUser(app, version)
-                    }
-                } else {
-                    remindUser(app, version)
-                }
-            }
-            else -> {
-                val reason = message?.takeIf { it.isNotBlank() } ?: "installer status $status"
-                log(app, "update: background install did not complete: $reason")
-                prefs(app).edit().remove(KEY_INSTALL_ATTEMPT_VERSION).apply()
-                remindUser(app, version)
-            }
-        }
-    }
-
-    private fun remindUser(app: Context, version: String?) {
-        ensureReminderScheduled(app)
-        if (version != null) MithaqNotifier.notifyUpdateReady(app, version)
+        val releaseUrl = UpdatePolicy.releasePageUrl(json.optString("html_url"), tag)
+        return Lookup.Found(UpdateRelease(tag, version, releaseUrl))
     }
 
     private fun restoredState(app: Context): UpdateUiState {
         val prefs = prefs(app)
         val checkedAt = prefs.getLong(KEY_LAST_CHECKED_AT, 0L).takeIf { it > 0L }
-        if (hasReadyUpdate(app)) {
-            val downloaded = prefs.getString(KEY_DOWNLOADED_VERSION, null).orEmpty()
+        val available = prefs.getString(KEY_AVAILABLE_VERSION, null)
+        if (available != null && UpdatePolicy.isNewer(available, BuildConfig.VERSION_NAME)) {
+            val url = prefs.getString(KEY_RELEASE_URL, null)?.takeIf { it.isNotBlank() }
+                ?: UpdatePolicy.releasePageUrl(null, available)
             return UpdateUiState(
-                phase = UpdatePhase.READY,
-                message = "Mithaq $downloaded is ready to install",
-                availableVersion = downloaded,
+                phase = UpdatePhase.AVAILABLE,
+                message = availableMessage(prefs, available),
+                availableVersion = available,
+                releaseUrl = url,
+                showPrompt = false,
                 lastCheckedAt = checkedAt,
             )
         }
-        val phase = when (prefs.getString(KEY_LAST_PHASE, null)) {
+        val storedPhase = prefs.getString(KEY_LAST_PHASE, null)
+        if (storedPhase == UpdatePhase.AVAILABLE.name || available != null) {
+            // The installed app has caught up with the stored release.
+            clearVersionState(app)
+        }
+        val phase = when (storedPhase) {
             UpdatePhase.UP_TO_DATE.name -> UpdatePhase.UP_TO_DATE
             UpdatePhase.NO_RELEASE.name -> UpdatePhase.NO_RELEASE
             UpdatePhase.ERROR.name -> UpdatePhase.ERROR
@@ -858,74 +627,42 @@ internal object UpdateManager {
         return UpdateUiState(
             phase = phase,
             message = prefs.getString(KEY_LAST_MESSAGE, null).orEmpty(),
-            availableVersion = prefs.getString(KEY_AVAILABLE_VERSION, null),
+            availableVersion = null,
+            releaseUrl = null,
+            showPrompt = false,
             lastCheckedAt = checkedAt,
         )
     }
 
-    private fun cleanupStaleDownload(app: Context) {
-        val dir = updateDir(app)
-        File(dir, UPDATE_TEMP).delete()
-        // Keep the downloaded APK until it is installed (the installed app
-        // version catches up) or a newer release replaces it.
-        if (hasReadyUpdate(app)) {
-            ensureReminderScheduled(app)
-            return
-        }
-        updateFile(app).delete()
-        clearDownloadPreferences(app)
-        cancelReminder(app)
-        MithaqNotifier.cancelUpdateReady(app)
+    /** Removes the old downloaded APK, install preferences and reminder state. */
+    private fun cleanupLegacyDownload(app: Context) {
         val prefs = prefs(app)
-        if (prefs.getString(KEY_LAST_PHASE, null) == UpdatePhase.READY.name) {
-            prefs.edit()
-                .remove(KEY_LAST_PHASE)
+        val dir = File(app.filesDir, LEGACY_UPDATE_DIR)
+        val oldPhase = prefs.getString(KEY_LAST_PHASE, null)
+        val hadLegacy = dir.exists() ||
+            prefs.contains(LEGACY_KEY_DOWNLOADED_VERSION) ||
+            prefs.contains(LEGACY_KEY_DOWNLOADED_ASSET) ||
+            prefs.contains(LEGACY_KEY_INSTALL_ATTEMPT_VERSION) ||
+            oldPhase == LEGACY_PHASE_READY
+        dir.deleteRecursively()
+        val editor = prefs.edit()
+            .remove(LEGACY_KEY_DOWNLOADED_VERSION)
+            .remove(LEGACY_KEY_DOWNLOADED_ASSET)
+            .remove(LEGACY_KEY_INSTALL_ATTEMPT_VERSION)
+        if (oldPhase == LEGACY_PHASE_READY) {
+            editor.remove(KEY_LAST_PHASE)
                 .remove(KEY_LAST_MESSAGE)
                 .remove(KEY_AVAILABLE_VERSION)
-                .apply()
+                .remove(KEY_RELEASE_URL)
         }
-    }
-
-    /**
-     * True while a valid downloaded APK newer than the running app is still
-     * on disk. Recovers the recorded version from the APK itself if the
-     * preference was lost, so the download is never discarded prematurely.
-     */
-    private fun hasReadyUpdate(app: Context): Boolean {
-        val apkVersion = apkArchiveVersion(app, updateFile(app)) ?: return false
-        if (!UpdatePolicy.isNewer(apkVersion, BuildConfig.VERSION_NAME)) return false
-        val prefs = prefs(app)
-        val recorded = prefs.getString(KEY_DOWNLOADED_VERSION, null)
-        if (recorded == null || !UpdatePolicy.sameVersion(recorded, apkVersion)) {
-            prefs.edit().putString(KEY_DOWNLOADED_VERSION, apkVersion).apply()
+        if (hadLegacy) {
+            // Let the new notifier announce an available release once instead
+            // of leaving a stale "update ready to install" notification.
+            editor.remove(KEY_NOTIFIED_VERSION)
+            MithaqNotifier.cancelUpdate(app)
         }
-        return true
+        editor.apply()
     }
-
-    private fun downloadedVersion(app: Context): String? {
-        if (!hasReadyUpdate(app)) return null
-        return apkArchiveVersion(app, updateFile(app))
-            ?: prefs(app).getString(KEY_DOWNLOADED_VERSION, null)
-    }
-
-    private fun readyDownloadedVersion(app: Context): String? = downloadedVersion(app)
-
-    private fun clearDownloadPreferences(app: Context) {
-        prefs(app).edit()
-            .remove(KEY_DOWNLOADED_VERSION)
-            .remove(KEY_DOWNLOADED_ASSET)
-            .remove(KEY_INSTALL_ATTEMPT_VERSION)
-            .apply()
-        cancelReminder(app)
-        val current = _state.value
-        if (current.phase == UpdatePhase.READY) {
-            _state.value = current.copy(phase = UpdatePhase.IDLE, message = "", availableVersion = null)
-        }
-    }
-
-    private fun updateDir(app: Context): File = File(app.filesDir, UPDATE_DIR)
-
-    private fun updateFile(app: Context): File = File(updateDir(app), UPDATE_FILE)
 
     private fun prefs(app: Context) =
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

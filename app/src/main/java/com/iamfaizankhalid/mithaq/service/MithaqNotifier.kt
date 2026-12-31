@@ -32,8 +32,6 @@ object MithaqNotifier {
         "com.iamfaizankhalid.mithaq.DEVICE_CHANGE_DISMISS"
     const val EXTRA_APP_ID = "com.iamfaizankhalid.mithaq.extra.APP_ID"
     const val EXTRA_CONTACT_ID = "contactId"
-    const val EXTRA_INSTALL_UPDATE =
-        "com.iamfaizankhalid.mithaq.extra.INSTALL_UPDATE"
 
     fun appLabel(context: Context, appId: String): String =
         runCatching {
@@ -227,47 +225,49 @@ object MithaqNotifier {
             ?.cancel(deviceChangedNotificationId(contactId))
     }
 
-    /** Prompts the user to run Android's package installer for a downloaded update. */
-    fun notifyUpdateReady(context: Context, version: String) {
+    /**
+     * Posts one notification for an available release and returns true when
+     * it was actually shown. Tapping it opens Mithaq, which then shows the
+     * in-app update popup.
+     */
+    fun notifyUpdateAvailable(context: Context, version: String): Boolean {
         ensureChannels(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            return
+            return false
         }
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        val open = Intent(context, MainActivity::class.java)
-            .putExtra(EXTRA_INSTALL_UPDATE, true)
-            .addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
-            )
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return false
+        val open = Intent(context, MainActivity::class.java).addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP,
+        )
         val pending = PendingIntent.getActivity(
             context,
             UPDATE_NOTIFICATION_ID,
             open,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val text = "Version $version is downloaded. Tap to install."
+        val text = "Mithaq $version is available. Tap to view."
         val notification = NotificationCompat.Builder(context, CHANNEL_UPDATES)
             .setSmallIcon(R.drawable.ic_mithaq_notification)
-            .setContentTitle("Mithaq update ready")
+            .setContentTitle("Mithaq update available")
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_SYSTEM)
-            .setOnlyAlertOnce(false)
-            .setOngoing(true)
-            .setAutoCancel(false)
+            .setAutoCancel(true)
             .setContentIntent(pending)
-            .addAction(0, "Install", pending)
             .build()
-        runCatching { manager.notify(UPDATE_NOTIFICATION_ID, notification) }
+        return runCatching {
+            manager.notify(UPDATE_NOTIFICATION_ID, notification)
+            true
+        }.getOrDefault(false)
     }
 
-    fun cancelUpdateReady(context: Context) {
+    fun cancelUpdate(context: Context) {
         context.getSystemService(NotificationManager::class.java)
             ?.cancel(UPDATE_NOTIFICATION_ID)
     }

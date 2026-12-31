@@ -56,30 +56,6 @@ internal fun isIgnoringBatteryOptimizations(context: Context): Boolean {
 
 internal fun canDrawOverlays(context: Context): Boolean = AndroidSettings.canDrawOverlays(context)
 
-/**
- * Whether Android will let Mithaq hand a downloaded APK to its package
- * installer. This is the \"install unknown apps\" app-op, not a runtime
- * permission dialog, so it is granted from a settings screen.
- */
-internal fun canInstallPackages(context: Context): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
-        context.packageManager.canRequestPackageInstalls()
-
-internal fun openInstallPermissionSettings(context: Context) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-        openAppDetails(context)
-        return
-    }
-    runCatching {
-        context.startActivity(
-            Intent(
-                AndroidSettings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}"),
-            ),
-        )
-    }.onFailure { openAppDetails(context) }
-}
-
 /** Honor/Huawei phones hide background-running controls behind their own manager. */
 internal fun needsBackgroundRunGuidance(): Boolean {
     val maker = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()

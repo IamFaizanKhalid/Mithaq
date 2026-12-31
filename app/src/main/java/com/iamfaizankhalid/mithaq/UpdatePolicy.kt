@@ -1,15 +1,11 @@
 package com.iamfaizankhalid.mithaq
 
-internal data class ReleaseAsset(
-    val name: String,
-    val url: String,
-    val size: Long = 0L,
-)
+import java.net.URLEncoder
 
 internal data class UpdateRelease(
     val tagName: String,
     val version: String,
-    val assets: List<ReleaseAsset>,
+    val releaseUrl: String,
 )
 
 /** Pure release/version rules for the GitHub update checker. */
@@ -17,8 +13,6 @@ internal object UpdatePolicy {
     const val REPOSITORY = "IamFaizanKhalid/Mithaq"
     const val LATEST_RELEASE_URL =
         "https://api.github.com/repos/$REPOSITORY/releases/latest"
-    const val PREFERRED_ASSET = "app-release.apk"
-    const val FALLBACK_ASSET = "app-debug.apk"
 
     private val VERSION_PATTERN = Regex("""^(\d+(?:\.\d+)*)(?:[-+].*)?$""")
 
@@ -54,6 +48,38 @@ internal object UpdatePolicy {
     fun sameVersion(first: String?, second: String?): Boolean =
         compare(first, second) == 0 && parseVersion(first) != null
 
+    fun isSkipped(version: String?, skippedVersion: String?): Boolean =
+        version != null && skippedVersion != null && sameVersion(version, skippedVersion)
+
+    fun isSnoozed(
+        version: String?,
+        snoozedVersion: String?,
+        snoozeUntil: Long,
+        now: Long,
+    ): Boolean = version != null &&
+        snoozedVersion != null &&
+        sameVersion(version, snoozedVersion) &&
+        now < snoozeUntil
+
+    /**
+     * Uses the API's GitHub release page when it is an HTTPS github.com URL;
+     * otherwise falls back to the tag page constructed from the release tag.
+     */
+    fun releasePageUrl(apiHtmlUrl: String?, tagName: String): String {
+        val candidate = apiHtmlUrl?.trim().orEmpty()
+        if (
+            candidate.startsWith("https://github.com/", ignoreCase = true) &&
+            !candidate.contains(' ') &&
+            !candidate.contains('\n') &&
+            !candidate.contains('\r')
+        ) {
+            return candidate
+        }
+        val tag = tagName.trim()
+        val encoded = URLEncoder.encode(tag, "UTF-8").replace("+", "%20")
+        return "https://github.com/$REPOSITORY/releases/tag/$encoded"
+    }
+
     private fun compare(candidate: String?, current: String?): Int {
         val left = parseVersion(candidate) ?: return 0
         val right = parseVersion(current) ?: return 0
@@ -64,13 +90,5 @@ internal object UpdatePolicy {
             if (a != b) return a.compareTo(b)
         }
         return 0
-    }
-
-    /** Prefer app-release.apk; fall back to app-debug.apk when release is absent. */
-    fun selectAsset(assets: List<ReleaseAsset>): ReleaseAsset? {
-        fun find(name: String) = assets.firstOrNull {
-            it.name.substringAfterLast('/').equals(name, ignoreCase = true)
-        }
-        return find(PREFERRED_ASSET) ?: find(FALLBACK_ASSET)
     }
 }
