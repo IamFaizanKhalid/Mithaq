@@ -185,6 +185,27 @@ import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private val openContactRequests = MutableStateFlow<String?>(null)
+    private var pendingDebugUpdateVersion: String? = null
+    private var pendingDebugUpdateUrl: String? = null
+
+    private fun captureDebugUpdateIntent(intent: Intent?) {
+        if (!BuildConfig.DEBUG || intent == null) return
+        val version = intent.getStringExtra(UpdateManager.EXTRA_DEBUG_EMULATE_VERSION)
+            ?: return
+        pendingDebugUpdateVersion = version
+        pendingDebugUpdateUrl = intent.getStringExtra(UpdateManager.EXTRA_DEBUG_EMULATE_URL)
+        intent.removeExtra(UpdateManager.EXTRA_DEBUG_EMULATE_VERSION)
+        intent.removeExtra(UpdateManager.EXTRA_DEBUG_EMULATE_URL)
+    }
+
+    private fun applyPendingDebugUpdate() {
+        val version = pendingDebugUpdateVersion ?: return
+        val url = pendingDebugUpdateUrl
+        pendingDebugUpdateVersion = null
+        pendingDebugUpdateUrl = null
+        UpdateManager.setDebugEmulatedRelease(this, version, url)
+        UpdateManager.checkNow(this)
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -194,11 +215,17 @@ class MainActivity : ComponentActivity() {
             MithaqNotifier.cancelDeviceChanged(applicationContext, contactId)
             openContactRequests.value = contactId
         }
+        captureDebugUpdateIntent(intent)
+        if (pendingDebugUpdateVersion != null) {
+            runCatching { UpdateManager.onActivityResumed(this) }
+            runCatching { applyPendingDebugUpdate() }
+        }
     }
 
     override fun onResume() {
         super.onResume()
         runCatching { UpdateManager.onActivityResumed(this) }
+        runCatching { applyPendingDebugUpdate() }
         // Somebody opening Mithaq is usually about to exchange a contact, so
         // make peers visible now rather than on the next background burst.
         runCatching { MithaqEngine.get(applicationContext).setUiVisible(true) }
@@ -212,6 +239,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        captureDebugUpdateIntent(intent)
         enableEdgeToEdge()
         val engine = MithaqEngine.get(applicationContext)
         runCatching {

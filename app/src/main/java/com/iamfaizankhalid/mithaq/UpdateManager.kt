@@ -68,6 +68,8 @@ internal object UpdateManager {
     private const val KEY_SNOOZED_VERSION = "snoozed_version"
     private const val KEY_SNOOZE_UNTIL = "snooze_until"
     private const val KEY_NOTIFIED_VERSION = "notified_version"
+    private const val DEBUG_KEY_VERSION = "debug_emulated_version"
+    private const val DEBUG_KEY_URL = "debug_emulated_url"
 
     // Keys/files from the old forced-install updater; cleaned up on startup.
     private const val LEGACY_KEY_DOWNLOADED_VERSION = "downloaded_version"
@@ -77,6 +79,10 @@ internal object UpdateManager {
     private const val LEGACY_UPDATE_DIR = "updates"
 
     const val JOB_ID = 9001
+    const val EXTRA_DEBUG_EMULATE_VERSION =
+        "com.iamfaizankhalid.mithaq.debug.EMULATE_UPDATE_VERSION"
+    const val EXTRA_DEBUG_EMULATE_URL =
+        "com.iamfaizankhalid.mithaq.debug.EMULATE_UPDATE_URL"
     // Old install-reminder job; kept so upgrades can cancel it.
     private const val LEGACY_REMINDER_JOB_ID = 9002
     private const val CHECK_INTERVAL_MS = 60 * 60 * 1000L
@@ -114,7 +120,7 @@ internal object UpdateManager {
         if (initialized) return
         val app = context.applicationContext
         initialized = true
-        if (BuildConfig.DEBUG) {
+        if (updatesDisabledForBuild(app)) {
             cancelUpdateJobs(app)
             _state.value = UpdateUiState(message = "Updates are disabled in debug builds")
             return
@@ -170,17 +176,13 @@ internal object UpdateManager {
     /** Entry point for the persisted hourly JobScheduler job. */
     suspend fun runPeriodicCheck(context: Context) {
         val app = requireApp(context)
-        if (BuildConfig.DEBUG) return
+        if (updatesDisabledForBuild(app)) return
         if (!isAutoUpdateEnabled(app)) {
             log(app, "update: automatic checks are off")
             return
         }
-        if (connectionsSuspended(app)) {
-            log(app, "update: skipped while connections are suspended")
-            return
-        }
         checkMutex.withLock {
-            if (!isAutoUpdateEnabled(app) || connectionsSuspended(app)) return
+            if (!isAutoUpdateEnabled(app)) return
             val outcome = checkAndFetch(app)
             applyOutcome(app, outcome)
             presentAvailable(app, allowNotification = true)
@@ -190,11 +192,7 @@ internal object UpdateManager {
     /** User tapped "Check for updates now". */
     fun checkNow(context: Context) {
         val app = requireApp(context)
-        if (BuildConfig.DEBUG) return
-        if (connectionsSuspended(app)) {
-            log(app, "update: manual check skipped while connections are suspended")
-            return
-        }
+        if (updatesDisabledForBuild(app)) return
         if (_state.value.phase == UpdatePhase.CHECKING) return
         _state.value = _state.value.copy(
             phase = UpdatePhase.CHECKING,
@@ -213,7 +211,7 @@ internal object UpdateManager {
     fun onActivityResumed(activity: Activity) {
         foregroundActivity = WeakReference(activity)
         val app = activity.applicationContext
-        if (BuildConfig.DEBUG) return
+        if (updatesDisabledForBuild(app)) return
         presentAvailable(app, allowNotification = false)
         if (_state.value.showPrompt) return
         if (shouldSkipOpenCheck(app)) return
@@ -306,9 +304,8 @@ internal object UpdateManager {
     }
 
     private fun shouldSkipOpenCheck(app: Context): Boolean {
-        if (BuildConfig.DEBUG) return true
+        if (updatesDisabledForBuild(app)) return true
         if (!isAutoUpdateEnabled(app)) return true
-        if (connectionsSuspended(app)) return true
         if (_state.value.phase == UpdatePhase.CHECKING) return true
         val last = prefs(app).getLong(KEY_LAST_CHECKED_AT, 0L)
         return last > 0L && System.currentTimeMillis() - last < OPEN_CHECK_MIN_INTERVAL_MS
@@ -317,7 +314,7 @@ internal object UpdateManager {
     private suspend fun checkAndFetch(app: Context): CheckOutcome {
         setTransient(app, UpdatePhase.CHECKING, "Checking GitHub for a new release…")
         log(app, "update: checking ${UpdatePolicy.LATEST_RELEASE_URL}")
-        return when (val lookup = fetchLatestRelease()) {
+        return when (val lookup = fetchLatestRelease(app)) {
             Lookup.NoRelease -> {
                 log(app, "update: no published release yet")
                 CheckOutcome.NoRelease
@@ -543,7 +540,8 @@ internal object UpdateManager {
             .apply()
     }
 
-    private fun fetchLatestRelease(): Lookup {
+    private fun fetchLatestRelease(app: Context): Lookup {
+        if (BuildConfig.DEBUG) return debugEmulatedRelease(app)
         val connection = try {
             URL(UpdatePolicy.LATEST_RELEASE_URL).openConnection() as? HttpURLConnection
         } catch (e: IOException) {
@@ -664,16 +662,84 @@ internal object UpdateManager {
         editor.apply()
     }
 
-    private fun prefs(app: Context) =
-        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private fun updatesDisabledForBuild(app: Context): Boolean =
+        BuildConfig.DEBUG && !isDebugEmulationActive(app)
+
+    /** True when a debug build is deliberately emulating a newer release. */
+    fun isDebugEmulationActive(context: Context): Boolean =
+        debugEmulatedVersion(context) != null
+
+    /** The emulated release tag in debug builds, or null outside emulation. */
+    fun debugEmulatedVersion(context: Context): String? {
+        if (!BuildConfig.DEBUG) return null
+        return prefs(context.applicationContext)
+            .getString(DEBUG_KEY_VERSION, null)
+            ?.takeIf { it.isNotBlank() }
+    }
 
     /**
-     * Read the engine's persisted shutdown state without instantiating the
-     * engine, so an update-only check never starts transports as a side effect.
+     * Debug-only adb hook for exercising the real update prompt/notification
+     * flow without a published release. Disabled in release builds.
      */
-    private fun connectionsSuspended(app: Context): Boolean =
-        app.getSharedPreferences("mithaq", Context.MODE_PRIVATE)
-            .getBoolean("connectionsSuspended", false)
+    fun setDebugEmulatedRelease(
+        context: Context,
+        version: String?,
+        releaseUrl: String? = null,
+    ) {
+        if (!BuildConfig.DEBUG) return
+        val app = context.applicationContext
+        val prefs = prefs(app)
+        if (version.isNullOrBlank() || version.trim().equals("clear", ignoreCase = true)) {
+            prefs.edit()
+                .remove(DEBUG_KEY_VERSION)
+                .remove(DEBUG_KEY_URL)
+                .apply()
+            cancelUpdateJobs(app)
+            clearVersionState(app)
+            _state.value = UpdateUiState(message = "Updates are disabled in debug builds")
+            log(app, "update: debug emulation cleared")
+            return
+        }
+        val tag = version.trim()
+        if (UpdatePolicy.versionFromTag(tag) == null) {
+            log(app, "update: debug emulation ignored invalid tag $tag")
+            return
+        }
+        val url = UpdatePolicy.releasePageUrl(releaseUrl, tag)
+        prefs.edit()
+            .putString(DEBUG_KEY_VERSION, tag)
+            .putString(DEBUG_KEY_URL, url)
+            .remove(KEY_LAST_PHASE)
+            .remove(KEY_LAST_MESSAGE)
+            .remove(KEY_LAST_CHECKED_AT)
+            .remove(KEY_AVAILABLE_VERSION)
+            .remove(KEY_RELEASE_URL)
+            .remove(KEY_SKIPPED_VERSION)
+            .remove(KEY_SNOOZED_VERSION)
+            .remove(KEY_SNOOZE_UNTIL)
+            .remove(KEY_NOTIFIED_VERSION)
+            .apply()
+        _state.value = UpdateUiState()
+        MithaqNotifier.cancelUpdate(app)
+        ensureScheduled(app)
+        log(app, "update: debug emulation set to $tag ($url)")
+    }
+
+    private fun debugEmulatedRelease(app: Context): Lookup {
+        val prefs = prefs(app)
+        val tag = prefs.getString(DEBUG_KEY_VERSION, null)?.takeIf { it.isNotBlank() }
+            ?: return Lookup.NoRelease
+        val version = UpdatePolicy.versionFromTag(tag)
+            ?: return Lookup.Failure("Debug emulated tag is not a version")
+        val url = UpdatePolicy.releasePageUrl(
+            prefs.getString(DEBUG_KEY_URL, null),
+            tag,
+        )
+        return Lookup.Found(UpdateRelease(tag, version, url))
+    }
+
+    private fun prefs(app: Context) =
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     private fun log(app: Context, message: String) {
         Log.d("Mithaq", message)

@@ -205,6 +205,7 @@ internal fun SettingsScreen(
     val pinSet = AppLock.pinSet
     val updateState by UpdateManager.state.collectAsStateWithLifecycle()
     val autoUpdateOn = UpdateManager.isAutoUpdateEnabled(context)
+    val debugEmulatedVersion = UpdateManager.debugEmulatedVersion(context)
     var showAppLock by remember { mutableStateOf(false) }
     var showMithaqDrop by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -480,7 +481,11 @@ internal fun SettingsScreen(
                     SettingsRowLabels(
                         "Auto update",
                         if (BuildConfig.DEBUG) {
-                            "Updates are disabled in debug builds."
+                            if (debugEmulatedVersion != null) {
+                                "Debug · Emulating update $debugEmulatedVersion."
+                            } else {
+                                "Updates are disabled in debug builds."
+                            }
                         } else {
                             "On · Checks GitHub hourly and when Mithaq opens."
                         },
@@ -496,7 +501,7 @@ internal fun SettingsScreen(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 UpdateCheckRow(
                     state = updateState,
-                    suspended = state.connectionsSuspended,
+                    debugEmulationActive = debugEmulatedVersion != null,
                     onClick = { UpdateManager.checkNow(context) },
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -550,14 +555,14 @@ internal fun SettingsScreen(
 @Composable
 private fun UpdateCheckRow(
     state: UpdateManager.UpdateUiState,
-    suspended: Boolean,
+    debugEmulationActive: Boolean,
     onClick: () -> Unit,
 ) {
     val busy = state.phase == UpdateManager.UpdatePhase.CHECKING
-    val enabled = !suspended && !busy && !BuildConfig.DEBUG
+    val updatesDisabled = BuildConfig.DEBUG && !debugEmulationActive
+    val enabled = !busy && !updatesDisabled
     val subtitle = when {
-        BuildConfig.DEBUG -> "Updates are disabled in debug builds"
-        suspended -> "Resume connections to check for updates"
+        updatesDisabled -> "Updates are disabled in debug builds"
         state.message.isNotBlank() -> state.message
         else -> "Check GitHub for a new release"
     }

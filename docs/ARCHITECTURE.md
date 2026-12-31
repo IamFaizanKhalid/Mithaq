@@ -647,8 +647,14 @@ responder one DH. Mithaq therefore rejects it cheaply:
   one high-priority notification per prompt cycle when Mithaq is not in the
   foreground; tapping it opens Mithaq and shows the popup. Hourly checks never
   repeat the notification. Opening Mithaq also triggers a check when the last
-  check is older than 15 minutes and no prompt is already showing. Updates are
-  not network-checked while the universal shutdown switch is on.
+  check is older than 15 minutes and no prompt is already showing.
+- Update checks are independent of Mithaq's connection state: suspending
+  connections does not disable checks, popups or notifications.
+- Debug builds normally disable updates. For field testing, a debug-only
+  intent extra on `MainActivity` (`EXTRA_DEBUG_EMULATE_VERSION`, optionally
+  `EXTRA_DEBUG_EMULATE_URL`; value `clear` removes it) injects an emulated
+  newer release through the real check/prompt/notification pipeline without
+  any GitHub request. Release builds ignore the extras.
 - The update file no longer lives on disk. Available version, release page,
   skipped version, snooze deadline and last-notified version are persisted in
   `mithaq_updates`; "Later" clears the notified marker so one fresh
