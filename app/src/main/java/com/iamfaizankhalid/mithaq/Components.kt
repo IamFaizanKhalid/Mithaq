@@ -591,22 +591,39 @@ internal fun TrafficInfoRow(
     ) {
         Text(label, style = MaterialTheme.typography.bodyLarge)
         Spacer(Modifier.height(4.dp))
-        Text(
-            if (connected) "${formatBytes(bytesSent)} up" else "- up",
-            style = MaterialTheme.typography.bodyMedium,
-            fontFamily = FontFamily.Monospace,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.End,
-            modifier = Modifier.fillMaxWidth(),
+        TrafficLine(
+            "Up:",
+            if (connected) formatBytes(bytesSent) else "–",
         )
         Spacer(Modifier.height(2.dp))
+        TrafficLine(
+            "Down:",
+            if (connected) formatBytes(bytesReceived) else "–",
+        )
+    }
+}
+
+@Composable
+private fun TrafficLine(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(
-            if (connected) "${formatBytes(bytesReceived)} down" else "- down",
+            label,
+            style = MaterialTheme.typography.bodyMedium,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(52.dp),
+        )
+        Text(
+            value,
             style = MaterialTheme.typography.bodyMedium,
             fontFamily = FontFamily.Monospace,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.End,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.width(104.dp),
         )
     }
 }

@@ -3329,11 +3329,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 closed = true,
             )
         }
-        // Older records only kept the endpoint. Show it as a closed path too.
+        // Older records only kept the endpoint. Keep its transport name.
         val endpoint = contact.lastEndpoint ?: return null
         val isBluetooth = BLUETOOTH_ADDRESS.matches(endpoint.host)
         return PathView(
-            transport = if (isBluetooth) "Bluetooth" else "Last path",
+            transport = if (isBluetooth) "Bluetooth" else "Wi-Fi",
             address = if (isBluetooth) endpoint.host else endpoint.label(),
             active = false,
             standby = false,
