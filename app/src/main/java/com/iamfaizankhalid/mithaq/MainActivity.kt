@@ -1382,10 +1382,8 @@ internal fun MithaqApp(
                 PersonDialog(
                     person = person,
                     allDevices = state.contacts,
-                    traffic = trafficSummary(
-                        person.devices.sumOf { it.bytesSent },
-                        person.devices.sumOf { it.bytesReceived },
-                    ),
+                    bytesSent = person.devices.sumOf { it.bytesSent },
+                    bytesReceived = person.devices.sumOf { it.bytesReceived },
                     phoneToMithaqSync = state.photoSync == PhotoSyncMode.PHONE_TO_MITHAQ,
                     onDismiss = ::popContactNav,
                     onOpenDevice = { deviceId ->
@@ -1466,7 +1464,8 @@ internal fun MithaqApp(
                         engine.requestConnection(contact.contactId)
                         notify("Connection request sent")
                     },
-                    traffic = trafficSummary(contact.bytesSent, contact.bytesReceived),
+                    bytesSent = contact.bytesSent,
+                    bytesReceived = contact.bytesReceived,
                 )
             }
         }

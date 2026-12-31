@@ -505,6 +505,7 @@ internal fun PathRow(path: PathView) {
         else -> hostOnly(path.address)
     }
     val color = when {
+        path.closed -> MaterialTheme.colorScheme.onSurfaceVariant
         path.active -> ActivePathGreen
         path.standby -> StandbyPathAmber
         else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -523,7 +524,11 @@ internal fun PathRow(path: PathView) {
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    if (path.active) "Active" else "Standby",
+                    when {
+                        path.closed -> "Closed"
+                        path.active -> "Active"
+                        else -> "Standby"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = color,
                 )
@@ -570,6 +575,38 @@ internal fun LongInfoRow(label: String, value: String) {
             style = MaterialTheme.typography.bodyMedium,
             fontFamily = FontFamily.Monospace,
             modifier = Modifier.padding(top = 4.dp),
+        )
+    }
+}
+
+@Composable
+internal fun TrafficInfoRow(
+    label: String,
+    bytesSent: Long,
+    bytesReceived: Long,
+    connected: Boolean,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyLarge)
+        Spacer(Modifier.height(4.dp))
+        Text(
+            if (connected) "${formatBytes(bytesSent)} up" else "- up",
+            style = MaterialTheme.typography.bodyMedium,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.End,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            if (connected) "${formatBytes(bytesReceived)} down" else "- down",
+            style = MaterialTheme.typography.bodyMedium,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.End,
+            modifier = Modifier.fillMaxWidth(),
         )
     }
 }

@@ -261,7 +261,8 @@ internal fun ContactNameDialog(
 internal fun PersonDialog(
     person: ContactGroupView,
     allDevices: List<ContactView>,
-    traffic: String,
+    bytesSent: Long,
+    bytesReceived: Long,
     phoneToMithaqSync: Boolean,
     onDismiss: () -> Unit,
     onOpenDevice: (String) -> Unit,
@@ -438,7 +439,12 @@ internal fun PersonDialog(
                         SettingsCard {
                             InfoRow("Status", contactGroupStatus(person))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Traffic", traffic)
+                            TrafficInfoRow(
+                                "Traffic",
+                                bytesSent,
+                                bytesReceived,
+                                person.devices.any { it.reachability == Reachability.REACHABLE },
+                            )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             InfoRow("Last connected", formatTime(person.lastConnectedAtEpochMs))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -826,7 +832,8 @@ internal fun ContactDialog(
     onApprove: () -> Unit,
     onDeny: () -> Unit,
     onRequest: () -> Unit,
-    traffic: String,
+    bytesSent: Long,
+    bytesReceived: Long,
 ) {
     val context = LocalContext.current
     var confirmRemove by remember { mutableStateOf(false) }
@@ -1070,15 +1077,31 @@ internal fun ContactDialog(
                         SettingsCard {
                             InfoRow("Status", contactStatus(contact))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Traffic", traffic)
+                            TrafficInfoRow(
+                                "Traffic",
+                                bytesSent,
+                                bytesReceived,
+                                contact.reachability == Reachability.REACHABLE,
+                            )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
                                 if (contact.paths.isEmpty()) {
-                                    Text(
-                                        "No live path right now",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                                    val lastPath = contact.lastPath
+                                    if (lastPath != null) {
+                                        Text(
+                                            "Last connected path",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Spacer(Modifier.height(8.dp))
+                                        PathRow(lastPath)
+                                    } else {
+                                        Text(
+                                            "No live path right now",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                 } else {
                                     contact.paths.forEachIndexed { index, path ->
                                         if (index > 0) {

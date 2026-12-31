@@ -112,6 +112,12 @@ data class Contact(
     val lastEndpoint: Endpoint? = null,
     val blocked: Boolean = false,
     val lastConnectedAtEpochMs: Long = 0L,
+    /** Kind of the most recent live path (wifi, p2p, relay, ...). */
+    val lastPathKind: String = "",
+    /** Address of the most recent live path. */
+    val lastPathAddress: String = "",
+    /** Transport label of the most recent live path. */
+    val lastPathTransport: String = "",
     val approved: Boolean = true,
     val pendingIncoming: Boolean = false,
     val pendingOutgoing: Boolean = false,
@@ -184,6 +190,9 @@ data class Contact(
         .put("addedAt", addedAtEpochMs)
         .put("blocked", blocked)
         .put("lastConnectedAt", lastConnectedAtEpochMs)
+        .put("lastPathKind", lastPathKind)
+        .put("lastPathAddress", lastPathAddress)
+        .put("lastPathTransport", lastPathTransport)
         .put("approved", approved)
         .put("pendingIncoming", pendingIncoming)
         .put("pendingOutgoing", pendingOutgoing)
@@ -274,6 +283,9 @@ data class Contact(
                 lastEndpoint = if (host != null && port > 0) Endpoint(host, port) else null,
                 blocked = json.optBoolean("blocked", false),
                 lastConnectedAtEpochMs = json.optLong("lastConnectedAt", 0L),
+                lastPathKind = json.optString("lastPathKind"),
+                lastPathAddress = json.optString("lastPathAddress"),
+                lastPathTransport = json.optString("lastPathTransport"),
                 approved = json.optBoolean("approved", true),
                 pendingIncoming = json.optBoolean("pendingIncoming", false),
                 pendingOutgoing = json.optBoolean("pendingOutgoing", false),
@@ -655,6 +667,36 @@ class ContactStore private constructor(
             persist()
         }
         onChange()
+    }
+
+    /**
+     * Remembers the last path a contact actually connected over. Called while
+     * building snapshots, so it deliberately never invokes [onChange].
+     */
+    fun rememberLastPath(
+        contactId: String,
+        kind: String,
+        address: String,
+        transport: String,
+    ) {
+        val cleanKind = kind.trim()
+        val cleanAddress = address.trim()
+        val cleanTransport = transport.trim()
+        synchronized(lock) {
+            val existing = contacts[contactId] ?: return
+            if (existing.lastPathKind == cleanKind &&
+                existing.lastPathAddress == cleanAddress &&
+                existing.lastPathTransport == cleanTransport
+            ) {
+                return
+            }
+            contacts[contactId] = existing.copy(
+                lastPathKind = cleanKind,
+                lastPathAddress = cleanAddress,
+                lastPathTransport = cleanTransport,
+            )
+            persist()
+        }
     }
 
     fun setBlocked(contactId: String, blocked: Boolean) {

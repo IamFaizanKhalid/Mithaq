@@ -145,6 +145,8 @@ data class ContactView(
     val awaitingMyRotation: Boolean = false,
     val requestedAtEpochMs: Long = 0L,
     val paths: List<PathView> = emptyList(),
+    /** The most recent path that carried this contact, shown after it closes. */
+    val lastPath: PathView? = null,
     val phoneContactId: Long = 0L,
     val phoneContactName: String = "",
     val avatarPath: String = "",
@@ -310,6 +312,8 @@ data class PathView(
     val ip: String? = null,
     val relay: String? = null,
     val note: String? = null,
+    /** A remembered path from an earlier connection, not currently open. */
+    val closed: Boolean = false,
 )
 
 data class AppConnectionView(

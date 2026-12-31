@@ -3304,6 +3304,44 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
+    /** The last path this contact connected over, kept for disconnected details. */
+    private fun lastPathFor(contact: Contact): PathView? {
+        val kind = contact.lastPathKind
+        val address = contact.lastPathAddress
+        val transport = contact.lastPathTransport
+        if (kind.isNotBlank() || address.isNotBlank()) {
+            return PathView(
+                transport = transport.ifBlank {
+                    when (kind) {
+                        "wifi" -> "Wi-Fi"
+                        "wifi_direct" -> "Wi-Fi Direct"
+                        "bluetooth" -> "Bluetooth"
+                        "relay" -> "Relay"
+                        "p2p" -> "Iroh"
+                        else -> "Network"
+                    }
+                },
+                address = address,
+                active = false,
+                standby = false,
+                mac = address.takeIf { kind == "bluetooth" },
+                relay = address.takeIf { kind == "relay" },
+                closed = true,
+            )
+        }
+        // Older records only kept the endpoint. Show it as a closed path too.
+        val endpoint = contact.lastEndpoint ?: return null
+        val isBluetooth = BLUETOOTH_ADDRESS.matches(endpoint.host)
+        return PathView(
+            transport = if (isBluetooth) "Bluetooth" else "Last path",
+            address = if (isBluetooth) endpoint.host else endpoint.label(),
+            active = false,
+            standby = false,
+            mac = endpoint.host.takeIf { isBluetooth },
+            closed = true,
+        )
+    }
+
     /**
      * Applies transport switches immediately. New dials honour the choices and
      * any live link on a disabled transport is closed instead of lingering.
@@ -5408,6 +5446,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val contactViews = allDevices.map { contact ->
             val activeEndpoint = connections.activeEndpoint(contact.contactId)
             val activePath = connections.activePath(contact.contactId)
+            val activeTransport = connections.activeTransport(contact.contactId)
+            if (activePath != null) {
+                contacts.rememberLastPath(
+                    contact.contactId,
+                    activePath.kind,
+                    activePath.address,
+                    activeTransport?.label.orEmpty(),
+                )
+            }
             val personId = contact.personId.ifBlank { contact.contactId }
             val person = personViews[personId]
             ContactView(
@@ -5441,6 +5488,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 awaitingMyRotation = contact.awaitingMyRotation,
                 requestedAtEpochMs = contact.requestedAtEpochMs,
                 paths = pathsFor(contact.contactId),
+                lastPath = lastPathFor(contact),
                 phoneContactId = person?.phoneContactId ?: 0L,
                 phoneContactName = person?.phoneContactName.orEmpty(),
                 avatarPath = person?.avatarPath.orEmpty(),
@@ -5651,6 +5699,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         private const val KEY_USE_IROH_DISCOVERY = "useIrohDiscovery"
         private const val KEY_USE_STUN = "useStun"
         private val IPV4 = Regex("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$")
+        private val BLUETOOTH_ADDRESS = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
         private const val PAIRING_WINDOW_MS = 6 * 60_000L
         private const val KEY_REVOKED_APPS = "revokedApps"
         private const val KEY_APPROVED_APPS = "approvedApps"
