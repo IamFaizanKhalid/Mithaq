@@ -584,9 +584,9 @@ member. Recoverable and simple; revisit if a stolen device becomes a concern.
 
 ### App permissions
 
-Since the SDK is not published, change the original contract instead of adding
-a V2: fold a permission list into `registerApplication` and bump the declared
-API version.
+Since SDK `1.0.1` is published, add a V2 API instead of changing the frozen v1
+contract: fold a permission list into `registerApplication` and bump the
+declared API version.
 
 - `CONTACTS` gates `listContacts()`.
 - `MY_DEVICES` gates `listMyDevices()`, returning the current device plus
