@@ -15,7 +15,7 @@ data class PairingTicket(
     val publicKey: ByteArray,
     val displayName: String,
     val deviceKind: String = "",
-    /** Ed25519 key that verifies signed identity moves from this contact. */
+    /** Ed25519 key that verifies signed identity moves from this device. */
     val signingKey: ByteArray? = null,
 ) {
     companion object {

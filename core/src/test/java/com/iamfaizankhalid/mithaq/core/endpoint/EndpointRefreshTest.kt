@@ -1,7 +1,7 @@
 package com.iamfaizankhalid.mithaq.core.endpoint
 
-import com.iamfaizankhalid.mithaq.core.contacts.Contact
-import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.contacts.Device
+import com.iamfaizankhalid.mithaq.core.contacts.DeviceStore
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.transport.IrohTicket
 import kotlinx.coroutines.runBlocking
@@ -195,27 +195,27 @@ class EndpointRefreshTest {
             )
             val aliceNode = EndpointDirectory(
                 identity = alice,
-                contacts = aliceDirectory.contacts,
+                devices = aliceDirectory.devices,
                 dht = client,
                 clock = { now },
             )
             val bobNode = EndpointDirectory(
                 identity = bob,
-                contacts = bobDirectory.contacts,
+                devices = bobDirectory.devices,
                 dht = client,
                 clock = { now },
             )
             // Alice has Bob; Bob has Alice.
-            aliceDirectory.contacts.upsert(contactFor(bob, approved = true))
-            bobDirectory.contacts.upsert(contactFor(alice, approved = true))
+            aliceDirectory.devices.upsert(contactFor(bob, approved = true))
+            bobDirectory.devices.upsert(contactFor(alice, approved = true))
 
             val published = aliceNode.publishAll(local)
-            assertEquals(1, published.contacts)
+            assertEquals(1, published.devices)
             assertTrue(published.stored >= 1)
             assertEquals(1, dht.storedCount())
             assertTrue(dht.lastPutVerified)
 
-            val resolved = bobNode.lookup(bobDirectory.contacts.get(alice.contactId)!!)
+            val resolved = bobNode.lookup(bobDirectory.devices.get(alice.contactId)!!)
             assertNotNull(resolved)
             assertEquals(local.endpointId, resolved!!.endpointId)
             assertEquals(local.relay, resolved.relay)
@@ -223,7 +223,7 @@ class EndpointRefreshTest {
             assertEquals(local.directAddresses, resolved.directAddresses)
             assertEquals(local.tcpAddresses, resolved.tcpAddresses)
 
-            val saved = bobDirectory.contacts.get(alice.contactId)!!.irohTicket
+            val saved = bobDirectory.devices.get(alice.contactId)!!.irohTicket
             val savedJson = JSONObject(saved!!)
             assertEquals(local.endpointId, savedJson.getString("id"))
             assertEquals(local.relay, savedJson.getString("relay"))
@@ -231,11 +231,11 @@ class EndpointRefreshTest {
             // An expired record is rejected and leaves the saved ticket alone.
             val expiredDirectory = EndpointDirectory(
                 identity = bob,
-                contacts = bobDirectory.contacts,
+                devices = bobDirectory.devices,
                 dht = client,
                 clock = { now + EndpointRecord.DEFAULT_TTL_MS + 1_000 },
             )
-            assertNull(expiredDirectory.lookup(bobDirectory.contacts.get(alice.contactId)!!))
+            assertNull(expiredDirectory.lookup(bobDirectory.devices.get(alice.contactId)!!))
         }
     }
 
@@ -255,18 +255,18 @@ class EndpointRefreshTest {
                 )
                 val aliceNode = EndpointDirectory(
                     identity = alice,
-                    contacts = aliceDirectory.contacts,
+                    devices = aliceDirectory.devices,
                     dht = client,
                     clock = { now },
                 )
                 val bobNode = EndpointDirectory(
                     identity = bob,
-                    contacts = bobDirectory.contacts,
+                    devices = bobDirectory.devices,
                     dht = client,
                     clock = { now },
                 )
-                aliceDirectory.contacts.upsert(contactFor(bob, approved = true))
-                bobDirectory.contacts.upsert(contactFor(alice, approved = true))
+                aliceDirectory.devices.upsert(contactFor(bob, approved = true))
+                bobDirectory.devices.upsert(contactFor(alice, approved = true))
                 val local = LocalEndpoint(
                     endpointId = "ab".repeat(32),
                     relay = null,
@@ -275,16 +275,16 @@ class EndpointRefreshTest {
                     tcpAddresses = emptyList(),
                 )
 
-                assertEquals(1, aliceNode.publishAll(local).contacts)
+                assertEquals(1, aliceNode.publishAll(local).devices)
                 assertEquals(1, first.storedCount())
                 assertEquals(0, second.storedCount())
-                assertNotNull(bobNode.lookup(bobDirectory.contacts.get(alice.contactId)!!))
+                assertNotNull(bobNode.lookup(bobDirectory.devices.get(alice.contactId)!!))
 
                 client.setBootstrap(listOf("127.0.0.1" to second.port))
-                assertNull(bobNode.lookup(bobDirectory.contacts.get(alice.contactId)!!))
-                assertEquals(1, aliceNode.publishAll(local).contacts)
+                assertNull(bobNode.lookup(bobDirectory.devices.get(alice.contactId)!!))
+                assertEquals(1, aliceNode.publishAll(local).devices)
                 assertEquals(1, second.storedCount())
-                assertNotNull(bobNode.lookup(bobDirectory.contacts.get(alice.contactId)!!))
+                assertNotNull(bobNode.lookup(bobDirectory.devices.get(alice.contactId)!!))
             }
         }
     }
@@ -306,27 +306,27 @@ class EndpointRefreshTest {
             )
             val a07Node = EndpointDirectory(
                 identity = restoredA07,
-                contacts = a07.contacts,
+                devices = a07.devices,
                 dht = client,
                 clock = { now },
             )
             val a35Node = EndpointDirectory(
                 identity = a35,
-                contacts = a35Fixture.contacts,
+                devices = a35Fixture.devices,
                 dht = client,
                 clock = { now },
             )
             // A35 still knows A07's pre-restore identity; restored A07 knows
             // A35 and is waiting to announce its new identity on the first
             // connection. The backup recorded which old key A35 knew.
-            a35Fixture.contacts.upsert(contactFor(oldA07, approved = true))
-            a07.contacts.upsert(contactFor(a35, approved = true))
-            a07.contacts.markAllAwaitingMyRotation(
+            a35Fixture.devices.upsert(contactFor(oldA07, approved = true))
+            a07.devices.upsert(contactFor(a35, approved = true))
+            a07.devices.markAllAwaitingMyRotation(
                 defaultKnownLocalKeyId = oldA07.contactId,
             )
             assertEquals(
                 oldA07.contactId,
-                a07.contacts.get(a35.contactId)!!.knownLocalKeyId,
+                a07.devices.get(a35.contactId)!!.knownLocalKeyId,
             )
 
             val local = LocalEndpoint(
@@ -336,16 +336,16 @@ class EndpointRefreshTest {
                 directAddresses = emptyList(),
                 tcpAddresses = listOf("198.51.100.20:47821"),
             )
-            assertEquals(1, a35Node.publishAll(local).contacts)
+            assertEquals(1, a35Node.publishAll(local).devices)
 
-            val resolved = a07Node.lookup(a07.contacts.get(a35.contactId)!!)
+            val resolved = a07Node.lookup(a07.devices.get(a35.contactId)!!)
             assertNotNull(resolved)
             assertEquals(local.endpointId, resolved!!.endpointId)
 
             // After A35 acknowledges the move, normal new-identity lookups
             // apply and the old pairwise address no longer resolves.
-            a07.contacts.markMyRotationDelivered(a35.contactId, restoredA07.contactId)
-            assertNull(a07Node.lookup(a07.contacts.get(a35.contactId)!!))
+            a07.devices.markMyRotationDelivered(a35.contactId, restoredA07.contactId)
+            assertNull(a07Node.lookup(a07.devices.get(a35.contactId)!!))
         }
     }
 
@@ -365,20 +365,20 @@ class EndpointRefreshTest {
             )
             val a07Node = EndpointDirectory(
                 identity = restoredA07,
-                contacts = a07.contacts,
+                devices = a07.devices,
                 dht = client,
                 clock = { now },
             )
             val a35Node = EndpointDirectory(
                 identity = a35,
-                contacts = a35Fixture.contacts,
+                devices = a35Fixture.devices,
                 dht = client,
                 clock = { now },
             )
             // A35 still has restored A07 under the old key and signing key.
-            a35Fixture.contacts.upsert(contactFor(oldA07, approved = true))
-            a07.contacts.upsert(contactFor(a35, approved = true))
-            a07.contacts.markAllAwaitingMyRotation(
+            a35Fixture.devices.upsert(contactFor(oldA07, approved = true))
+            a07.devices.upsert(contactFor(a35, approved = true))
+            a07.devices.markAllAwaitingMyRotation(
                 defaultKnownLocalKeyId = oldA07.contactId,
             )
 
@@ -389,10 +389,10 @@ class EndpointRefreshTest {
                 directAddresses = listOf("203.0.113.44:47822"),
                 tcpAddresses = emptyList(),
             )
-            assertEquals(1, a07Node.publishAll(local).contacts)
+            assertEquals(1, a07Node.publishAll(local).devices)
 
             // A35 verifies the record against the old identity key it knows.
-            val resolved = a35Node.lookup(a35Fixture.contacts.get(oldA07.contactId)!!)
+            val resolved = a35Node.lookup(a35Fixture.devices.get(oldA07.contactId)!!)
             assertNotNull(resolved)
             assertEquals(local.endpointId, resolved!!.endpointId)
             assertEquals(oldA07.contactId, resolved.contactId)
@@ -401,15 +401,15 @@ class EndpointRefreshTest {
             // A peer that adopted the new key resolves the fresh record; the
             // previously published address stays in the DHT only until its
             // TTL expires.
-            a07.contacts.markMyRotationDelivered(a35.contactId, restoredA07.contactId)
-            assertEquals(1, a07Node.publishAll(local.copy(endpointId = "12".repeat(32))).contacts)
-            val adopted = a35Fixture.contacts.applyKeyChange(
+            a07.devices.markMyRotationDelivered(a35.contactId, restoredA07.contactId)
+            assertEquals(1, a07Node.publishAll(local.copy(endpointId = "12".repeat(32))).devices)
+            val adopted = a35Fixture.devices.applyKeyChange(
                 oldA07.contactId,
                 restoredA07.publicKey,
                 restoredA07.signingPublicKey,
             )
             assertNotNull(adopted)
-            val fresh = a35Node.lookup(a35Fixture.contacts.get(restoredA07.contactId)!!)
+            val fresh = a35Node.lookup(a35Fixture.devices.get(restoredA07.contactId)!!)
             assertNotNull(fresh)
             assertEquals("12".repeat(32), fresh!!.endpointId)
         }
@@ -431,18 +431,18 @@ class EndpointRefreshTest {
             var clock = now
             val aliceNode = EndpointDirectory(
                 identity = alice,
-                contacts = aliceDirectory.contacts,
+                devices = aliceDirectory.devices,
                 dht = client,
                 clock = { clock },
             )
             val bobNode = EndpointDirectory(
                 identity = bob,
-                contacts = bobDirectory.contacts,
+                devices = bobDirectory.devices,
                 dht = client,
                 clock = { clock },
             )
-            aliceDirectory.contacts.upsert(contactFor(bob, approved = true))
-            bobDirectory.contacts.upsert(contactFor(alice, approved = true))
+            aliceDirectory.devices.upsert(contactFor(bob, approved = true))
+            bobDirectory.devices.upsert(contactFor(alice, approved = true))
 
             val initial = LocalEndpoint(
                 endpointId = "cd".repeat(32),
@@ -452,7 +452,7 @@ class EndpointRefreshTest {
                 tcpAddresses = emptyList(),
             )
             assertTrue(aliceNode.publishAll(initial).stored >= 1)
-            assertNotNull(bobNode.lookup(bobDirectory.contacts.get(alice.contactId)!!))
+            assertNotNull(bobNode.lookup(bobDirectory.devices.get(alice.contactId)!!))
 
             clock += 1_000L
             val relayless = initial.copy(
@@ -461,11 +461,11 @@ class EndpointRefreshTest {
                 directAddresses = listOf("203.0.113.11:47822"),
             )
             assertTrue(aliceNode.publishAll(relayless).stored >= 1)
-            val record = bobNode.lookup(bobDirectory.contacts.get(alice.contactId)!!)
+            val record = bobNode.lookup(bobDirectory.devices.get(alice.contactId)!!)
             assertNotNull(record)
             assertNull(record!!.relay)
 
-            val savedTicket = bobDirectory.contacts.get(alice.contactId)!!.irohTicket
+            val savedTicket = bobDirectory.devices.get(alice.contactId)!!.irohTicket
             assertEquals(
                 listOf("https://aps1.relay.example/", "https://euc1.relay.example/"),
                 IrohTicket.relays(savedTicket),
@@ -482,8 +482,8 @@ class EndpointRefreshTest {
         val bob = Identity.generate()
         val aliceDirectory = DirectoryFixture(alice)
         val bobDirectory = DirectoryFixture(bob)
-        aliceDirectory.contacts.upsert(contactFor(bob, approved = true))
-        bobDirectory.contacts.upsert(contactFor(alice, approved = true))
+        aliceDirectory.devices.upsert(contactFor(bob, approved = true))
+        bobDirectory.devices.upsert(contactFor(alice, approved = true))
         FakeDht().use { dht ->
             val client = DhtClient(
                 bootstrap = listOf("127.0.0.1" to dht.port),
@@ -494,7 +494,7 @@ class EndpointRefreshTest {
             var clock = now
             val directory = EndpointDirectory(
                 identity = alice,
-                contacts = aliceDirectory.contacts,
+                devices = aliceDirectory.devices,
                 dht = client,
                 clock = { clock },
             )
@@ -506,27 +506,27 @@ class EndpointRefreshTest {
                 tcpAddresses = emptyList(),
             )
             val first = directory.publishAll(local)
-            assertEquals(1, first.contacts)
+            assertEquals(1, first.devices)
             assertEquals(0, first.skipped)
 
             val repeated = directory.publishAll(local)
-            assertEquals(0, repeated.contacts)
+            assertEquals(0, repeated.devices)
             assertEquals(0, repeated.stored)
             assertEquals(1, repeated.skipped)
 
             // Default 12 min TTL renews inside the last quarter (3 min).
             clock += 9 * 60_000L
             val renewed = directory.publishAll(local)
-            assertEquals(1, renewed.contacts)
+            assertEquals(1, renewed.devices)
             assertEquals(0, renewed.skipped)
 
             val changed = local.copy(directAddresses = listOf("203.0.113.31:47822"))
             val moved = directory.publishAll(changed)
-            assertEquals(1, moved.contacts)
+            assertEquals(1, moved.devices)
             assertEquals(0, moved.skipped)
             clock += 1_000L
             val afterMove = directory.publishAll(changed)
-            assertEquals(0, afterMove.contacts)
+            assertEquals(0, afterMove.devices)
             assertEquals(1, afterMove.skipped)
         }
     }
@@ -536,7 +536,7 @@ class EndpointRefreshTest {
         val alice = Identity.generate()
         val bob = Identity.generate()
         val aliceDirectory = DirectoryFixture(alice)
-        aliceDirectory.contacts.upsert(contactFor(bob, approved = true))
+        aliceDirectory.devices.upsert(contactFor(bob, approved = true))
         // Hold then release a local UDP port so the DHT bootstrap points at
         // a port where nobody answers.
         val deadPort = DatagramSocket(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0)).use {
@@ -550,7 +550,7 @@ class EndpointRefreshTest {
         )
         val directory = EndpointDirectory(
             identity = alice,
-            contacts = aliceDirectory.contacts,
+            devices = aliceDirectory.devices,
             dht = client,
             clock = { now },
         )
@@ -562,7 +562,7 @@ class EndpointRefreshTest {
             tcpAddresses = emptyList(),
         )
         val result = directory.publishAll(local)
-        assertEquals(0, result.contacts)
+        assertEquals(0, result.devices)
         assertEquals(0, result.stored)
         assertEquals(0, result.skipped)
         assertEquals(1, result.failed)
@@ -575,13 +575,13 @@ class EndpointRefreshTest {
         }
 
     private class DirectoryFixture(val identity: Identity) {
-        val contacts: ContactStore = run {
+        val devices: DeviceStore = run {
             val dir = Files.createTempDirectory("mithaq-endpoint-test").toFile()
-            ContactStore(dir)
+            DeviceStore(dir)
         }
     }
 
-    private fun contactFor(identity: Identity, approved: Boolean = true) = Contact(
+    private fun contactFor(identity: Identity, approved: Boolean = true) = Device(
         contactId = identity.contactId,
         displayName = "Peer",
         publicKey = identity.publicKey.copyOf(),

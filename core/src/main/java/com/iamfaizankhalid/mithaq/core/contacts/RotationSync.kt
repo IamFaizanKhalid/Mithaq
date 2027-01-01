@@ -4,7 +4,7 @@ package com.iamfaizankhalid.mithaq.core.contacts
  * Draining schedule for telling contacts about a restored identity.
  *
  * The first attempt runs immediately when the restored device starts. If a
- * contact cannot be reached, later attempts wait 5m, 15m, 30m, 1h, 2h, 6h and
+ * device cannot be reached, later attempts wait 5m, 15m, 30m, 1h, 2h, 6h and
  * 12h after the preceding failure, then once per day for as long as needed.
  */
 object RotationSync {
@@ -38,18 +38,18 @@ object RotationSync {
     fun nextAttemptAt(nowEpochMs: Long, failedAttempts: Int): Long =
         nowEpochMs + retryDelayMs(failedAttempts)
 
-    /** Whether this contact still needs to learn our restored identity. */
-    fun isPending(contact: Contact): Boolean =
-        contact.awaitingMyRotation &&
-            contact.approved &&
-            !contact.blocked &&
-            !contact.unpaired &&
-            !contact.removedByPeer &&
-            !contact.keyMismatch
+    /** Whether this device still needs to learn our restored identity. */
+    fun isPending(device: Device): Boolean =
+        device.awaitingMyRotation &&
+            device.approved &&
+            !device.blocked &&
+            !device.unpaired &&
+            !device.removedByPeer &&
+            !device.keyMismatch
 
-    /** Whether a pending contact's next scheduled attempt is due. */
-    fun isDue(contact: Contact, nowEpochMs: Long): Boolean =
-        isPending(contact) &&
-            (contact.myRotationNextAttemptAtEpochMs <= 0L ||
-                contact.myRotationNextAttemptAtEpochMs <= nowEpochMs)
+    /** Whether a pending device's next scheduled attempt is due. */
+    fun isDue(device: Device, nowEpochMs: Long): Boolean =
+        isPending(device) &&
+            (device.myRotationNextAttemptAtEpochMs <= 0L ||
+                device.myRotationNextAttemptAtEpochMs <= nowEpochMs)
 }

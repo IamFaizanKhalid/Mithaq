@@ -7,15 +7,15 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
-import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
 import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
-import com.iamfaizankhalid.mithaq.core.contacts.Contact
-import com.iamfaizankhalid.mithaq.core.contacts.ContactAddOutcome
-import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.contacts.AddNearbyDeviceResult
+import com.iamfaizankhalid.mithaq.core.contacts.Device
+import com.iamfaizankhalid.mithaq.core.contacts.DeviceAddOutcome
+import com.iamfaizankhalid.mithaq.core.contacts.DeviceStore
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
-import com.iamfaizankhalid.mithaq.core.contacts.Person
-import com.iamfaizankhalid.mithaq.core.contacts.PersonStore
+import com.iamfaizankhalid.mithaq.core.contacts.Contact
+import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.contacts.ProfileStore
 import com.iamfaizankhalid.mithaq.core.contacts.RequestNotifier
 import com.iamfaizankhalid.mithaq.core.contacts.RotationSync
@@ -88,7 +88,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Process-wide Mithaq engine. It is shared by the UI and the exported service;
- * there is exactly one identity, one contact book, one transport listener and
+ * there is exactly one identity, one device book, one transport listener and
  * one set of sessions per device.
  */
 class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
@@ -102,12 +102,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     @Volatile
     private var restoringBackup = false
     private val identityPruneLock = Any()
-    val contacts = ContactStore(appContext) {
+    val devices = DeviceStore(appContext) {
         refresh()
         rotationSyncWake.trySend(Unit)
         pruneRetiredLocalKeys()
     }
-    private val persons = PersonStore(appContext) { refresh() }
+    private val contacts = ContactStore(appContext) { refresh() }
     private val notifier = RequestNotifier(appContext)
     private val prefs = appContext.getSharedPreferences("mithaq", Context.MODE_PRIVATE)
     private val phonebookPrefs = appContext.getSharedPreferences(
@@ -123,7 +123,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /**
      * Universal shutdown switch. While true Mithaq does not listen, discover,
-     * publish endpoints, dial or accept app streams. Identity, contacts and
+     * publish endpoints, dial or accept app streams. Identity, devices and
      * saved settings stay untouched, and the state persists across restarts.
      */
     @Volatile
@@ -144,7 +144,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private var dropCandidate: DropCandidateView? = null
     /** A just-added device that may still be filed under an existing contact. */
     @Volatile
-    private var pendingGrouping: String? = null
+    private var pendingContactOffer: String? = null
     private var dropTag = ""
     private var dropSinceEpochMs = 0L
     /** A tag the user just declined; do not ask again for a while. */
@@ -228,7 +228,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     )
     private val endpointDirectory = EndpointDirectory(
         identity = identity,
-        contacts = contacts,
+        devices = devices,
         dht = endpointDht,
         log = ::log,
         selectedRelays = { iroh.selectedRelayUrls() },
@@ -258,7 +258,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         localDisplayName = { displayName() },
         localDeviceKind = { localDeviceKind.id },
         tcpPort = { transport.port },
-        contacts = contacts,
+        devices = devices,
         discoverable = ::isVisible,
         onDiscovered = { refresh() },
         externalPort = { nat.externalPort() },
@@ -267,7 +267,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     )
     private val connections = ConnectionManager(
         identity = identity,
-        contacts = contacts,
+        devices = devices,
         transport = transport,
         discovery = discovery,
         ble = ble,
@@ -275,7 +275,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         wifiAware = wifiAware,
         iroh = iroh,
         localIrohTicket = { localIrohTicket() },
-        resolveEndpointRecord = { contact -> endpointDirectory.lookup(contact) },
+        resolveEndpointRecord = { device -> endpointDirectory.lookup(device) },
         pairingOpen = ::pairingOpen,
         dropEnabled = { mithaqDrop },
         localCard = { inviteCode(dropLabel(displayName())) },
@@ -304,7 +304,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     )
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
-    /** Last path value each contact reported to apps, to emit only changes. */
+    /** Last path value each device reported to apps, to emit only changes. */
     private val appConnectionTypes = ConcurrentHashMap<String, Int>()
     private var pathWatchJob: Job? = null
     /** Wakes the path watcher when a session appears, instead of polling blind. */
@@ -380,51 +380,51 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /**
      * Older builds stored the phone link, photo and blocked flag on each
-     * device. Move that state to the local person that owns the device, then
-     * make sure a blocked person blocks every one of their devices.
+     * device. Move that state to the local contact that owns the device, then
+     * make sure a blocked contact blocks every one of its devices.
      */
-    private fun migratePersons() {
-        val devices = contacts.all()
-        devices.forEach { contact ->
-            ensurePerson(contact)
-            // The person store is authoritative from now on. Leaving legacy
+    private fun migrateContacts() {
+        val allDevices = devices.all()
+        allDevices.forEach { device ->
+            ensureContact(device)
+            // The contact store is authoritative from now on. Leaving legacy
             // copies on devices would let an unlink or a move reappear later.
-            contacts.clearPersonalMetadata(contact.contactId)
+            devices.clearContactMetadata(device.contactId)
         }
-        persons.all().forEach { person ->
-            if (!person.blocked) return@forEach
-            devices.filter {
-                it.personId.ifBlank { it.contactId } == person.personId && !it.blocked
-            }.forEach { contacts.setBlocked(it.contactId, true) }
+        contacts.all().forEach { contact ->
+            if (!contact.blocked) return@forEach
+            allDevices.filter {
+                it.localContactId.ifBlank { it.contactId } == contact.localContactId && !it.blocked
+            }.forEach { devices.setBlocked(it.contactId, true) }
         }
     }
 
-    private fun ensurePerson(contact: Contact): Person = persons.ensure(
-        personId = contact.personId.ifBlank { contact.contactId },
-        name = contact.personName.ifBlank {
-            contact.phoneContactName.ifBlank {
-                contact.alias.ifBlank { contact.displayName }
+    private fun ensureContact(device: Device): Contact = contacts.ensure(
+        localContactId = device.localContactId.ifBlank { device.contactId },
+        name = device.localContactName.ifBlank {
+            device.phoneContactName.ifBlank {
+                device.alias.ifBlank { device.displayName }
             }
         },
-        phoneContactId = contact.phoneContactId,
-        phoneContactName = contact.phoneContactName,
-        avatarPath = contact.avatarPath,
-        avatarOrigin = contact.avatarOrigin,
-        avatarSyncedHash = contact.avatarSyncedHash,
-        avatarPhoneHash = contact.avatarPhoneHash,
-        phonePhotoSetByUs = contact.phonePhotoSetByUs,
-        blocked = contact.blocked,
-        createdAtEpochMs = contact.addedAtEpochMs,
+        phoneContactId = device.phoneContactId,
+        phoneContactName = device.phoneContactName,
+        avatarPath = device.avatarPath,
+        avatarOrigin = device.avatarOrigin,
+        avatarSyncedHash = device.avatarSyncedHash,
+        avatarPhoneHash = device.avatarPhoneHash,
+        phonePhotoSetByUs = device.phonePhotoSetByUs,
+        blocked = device.blocked,
+        createdAtEpochMs = device.addedAtEpochMs,
     )
 
-    private fun devicesOf(personId: String): List<Contact> =
-        contacts.all().filter { it.personId.ifBlank { it.contactId } == personId }
+    private fun devicesOf(localContactId: String): List<Device> =
+        devices.all().filter { it.localContactId.ifBlank { it.contactId } == localContactId }
 
     private val _state = MutableStateFlow(emptySnapshot())
     val state: StateFlow<EngineSnapshot> = _state.asStateFlow()
 
     init {
-        migratePersons()
+        migrateContacts()
     }
 
     @Volatile
@@ -513,7 +513,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             return
         }
         pruneRetiredLocalKeys()
-        contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
+        devices.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         ensureRelaySelection()
         // A mapped UDP port turns a relayed iroh session into a direct one.
         // The mapping is requested for the exact port iroh binds, and the
@@ -585,7 +585,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         nat.stop()
         ble.setDropMode(false)
         clearDropCandidate()
-        pendingGrouping = null
+        pendingContactOffer = null
         connections.stop(reason)
     }
 
@@ -597,7 +597,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     /**
      * Universal shutdown switch. Turning it on immediately closes app streams
      * and peer sessions, then stops every connection operation until the user
-     * turns it back off. Identity, contacts and saved settings are preserved.
+     * turns it back off. Identity, devices and saved settings are preserved.
      */
     fun setConnectionsSuspended(suspended: Boolean) {
         if (connectionsSuspended == suspended) return
@@ -913,9 +913,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
-     * Deletes old local identity key pairs that no unsynced contact needs
-     * anymore. Runs after every contact change so the key is removed as soon
-     * as the last contact that knew it has synced or was removed.
+     * Deletes old local identity key pairs that no unsynced device needs
+     * anymore. Runs after every device change so the key is removed as soon
+     * as the last device that knew it has synced or was removed.
      */
     private fun pruneRetiredLocalKeys() {
         if (restoringBackup) return
@@ -924,7 +924,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private fun pruneRetiredLocalKeysLocked(target: Identity) {
         val lastRetired = target.previousKeys.lastOrNull()?.contactId
-        val needed = contacts.neededLocalKeyIds(legacyAwaitingKeyId = lastRetired)
+        val needed = devices.neededLocalKeyIds(legacyAwaitingKeyId = lastRetired)
         val removed = target.retainPreviousKeys(needed)
         if (removed <= 0) return
         Identity.persist(appContext, target)
@@ -932,8 +932,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
-     * Keeps telling every contact about the identity restored on this device.
-     * The first attempt is immediate; failed contacts wait on the persisted
+     * Keeps telling every device about the identity restored on this device.
+     * The first attempt is immediate; failed devices wait on the persisted
      * [RotationSync] schedule and stay marked until a handshake confirms they
      * learned the new key.
      */
@@ -942,7 +942,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         rotationSyncJob = scope.launch(Dispatchers.IO) {
             while (started && !identityLocked && !connectionsSuspended) {
                 val now = System.currentTimeMillis()
-                val pending = contacts.all().filter(RotationSync::isPending)
+                val pending = devices.all().filter(RotationSync::isPending)
                 if (pending.isEmpty()) {
                     rotationSyncWake.receive()
                     continue
@@ -954,8 +954,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     withTimeoutOrNull(waitMs) { rotationSyncWake.receive() }
                     continue
                 }
-                val jobs = due.mapNotNull { contact ->
-                    val id = contact.contactId
+                val jobs = due.mapNotNull { device ->
+                    val id = device.contactId
                     if (rotationSyncAttempts[id]?.isActive == true) {
                         null
                     } else {
@@ -981,19 +981,19 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private suspend fun attemptRotationSync(contactId: String) {
         if (connectionsSuspended) return
-        val contact = contacts.get(contactId) ?: return
-        if (!RotationSync.isDue(contact, System.currentTimeMillis())) return
+        val device = devices.get(contactId) ?: return
+        if (!RotationSync.isDue(device, System.currentTimeMillis())) return
         val connected = runCatching {
             connections.ensureConnection(contactId, force = true)
         }.isSuccess
-        if (connected && contacts.get(contactId)?.awaitingMyRotation != true) {
-            log("identity sync: ${contact.displayName} learned the new identity")
+        if (connected && devices.get(contactId)?.awaitingMyRotation != true) {
+            log("identity sync: ${device.displayName} learned the new identity")
             return
         }
-        val updated = contacts.markMyRotationAttemptFailed(contactId) ?: return
+        val updated = devices.markMyRotationAttemptFailed(contactId) ?: return
         val waitSeconds = RotationSync.retryDelayMs(updated.myRotationAttempts) / 1_000
         log(
-            "identity sync: ${contact.displayName} " +
+            "identity sync: ${device.displayName} " +
                 (if (connected) "not confirmed" else "unavailable") +
                 "; retry #${updated.myRotationAttempts} in ${waitSeconds}s",
         )
@@ -1065,7 +1065,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
-    // ---- Identity and contacts -------------------------------------------------
+    // ---- Identity and devices -------------------------------------------------
 
     fun displayName(): String = profile.displayName.ifBlank { deviceName() }
 
@@ -1474,32 +1474,32 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
-    fun setContactAlias(contactId: String, alias: String) {
-        contacts.setAlias(contactId, alias)
+    fun setDeviceAlias(contactId: String, alias: String) {
+        devices.setAlias(contactId, alias)
         refresh()
     }
 
     /**
      * Renames a local contact. A device that is its own contact may not have a
-     * person row yet, so ensure one before renaming it.
+     * contact row yet, so ensure one before renaming it.
      */
-    fun renamePerson(personId: String, name: String) {
+    fun renameContact(localContactId: String, name: String) {
         val cleaned = name.trim().take(40)
         if (cleaned.isEmpty()) return
-        persons.ensure(personId, cleaned)
-        persons.rename(personId, cleaned)
+        contacts.ensure(localContactId, cleaned)
+        contacts.rename(localContactId, cleaned)
         refresh()
     }
 
-    fun moveDeviceToPerson(contactId: String, personId: String) {
-        val device = contacts.get(contactId) ?: return
-        val previousPerson = device.personId.ifBlank { device.contactId }
-        val target = persons.get(personId) ?: return
-        contacts.assignPerson(contactId, personId, target.name)
-        contacts.clearPersonalMetadata(contactId)
-        if (target.blocked != device.blocked) contacts.setBlocked(contactId, target.blocked)
-        if (previousPerson != personId && devicesOf(previousPerson).isEmpty()) {
-            persons.remove(previousPerson)
+    fun moveDeviceToContact(contactId: String, localContactId: String) {
+        val device = devices.get(contactId) ?: return
+        val previousContact = device.localContactId.ifBlank { device.contactId }
+        val target = contacts.get(localContactId) ?: return
+        devices.assignContact(contactId, localContactId, target.name)
+        devices.clearContactMetadata(contactId)
+        if (target.blocked != device.blocked) devices.setBlocked(contactId, target.blocked)
+        if (previousContact != localContactId && devicesOf(previousContact).isEmpty()) {
+            contacts.remove(previousContact)
         }
         refresh()
     }
@@ -1510,115 +1510,115 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * own name and photo, but adopts the source photo or phone link when it
      * has none, and blocking is merged conservatively.
      */
-    fun mergePersons(sourceId: String, targetId: String) {
+    fun mergeContacts(sourceId: String, targetId: String) {
         if (sourceId == targetId) return
-        val source = persons.get(sourceId) ?: return
-        val target = persons.get(targetId) ?: return
+        val source = contacts.get(sourceId) ?: return
+        val target = contacts.get(targetId) ?: return
         val blocked = target.blocked || source.blocked
-        // Move the devices first: removing the source person while it still
+        // Move the devices first: removing the source contact while it still
         // owns devices would make the next snapshot recreate it.
         devicesOf(sourceId).forEach { device ->
-            contacts.assignPerson(device.contactId, targetId, target.name)
-            contacts.clearPersonalMetadata(device.contactId)
-            if (device.blocked != blocked) contacts.setBlocked(device.contactId, blocked)
+            devices.assignContact(device.contactId, targetId, target.name)
+            devices.clearContactMetadata(device.contactId)
+            if (device.blocked != blocked) devices.setBlocked(device.contactId, blocked)
         }
-        persons.merge(sourceId, targetId)
+        contacts.merge(sourceId, targetId)
         log("contact: merged $sourceId into $targetId")
         refresh()
     }
 
-    fun personIdOf(contactId: String): String? =
-        contacts.get(contactId)?.let { it.personId.ifBlank { it.contactId } }
+    fun localContactIdOf(contactId: String): String? =
+        devices.get(contactId)?.let { it.localContactId.ifBlank { it.contactId } }
 
     /**
-     * Offers the optional grouping step for a device that still sits in its
+     * Offers the optional contact step for a device that still sits in its
      * own default contact. The device exists and its request is already sent,
      * so this only changes how it is filed; dismissing keeps it separate.
      */
-    fun offerGrouping(contactId: String) {
+    fun offerContact(contactId: String) {
         if (!uiVisible) return
-        val contact = contacts.get(contactId) ?: return
-        if (contact.blocked) return
-        if (personIdOf(contactId) != contactId) return
-        val hasOtherPeople = contacts.all()
-            .groupBy { it.personId.ifBlank { it.contactId } }
-            .any { (personId, devices) ->
-                personId != contactId &&
-                    !(persons.get(personId)?.blocked ?: devices.all { it.blocked })
+        val device = devices.get(contactId) ?: return
+        if (device.blocked) return
+        if (localContactIdOf(contactId) != contactId) return
+        val hasOtherContacts = devices.all()
+            .groupBy { it.localContactId.ifBlank { it.contactId } }
+            .any { (localContactId, contactDevices) ->
+                localContactId != contactId &&
+                    !(contacts.get(localContactId)?.blocked ?: contactDevices.all { it.blocked })
             }
-        if (!hasOtherPeople) return
-        pendingGrouping = contactId
+        if (!hasOtherContacts) return
+        pendingContactOffer = contactId
         refresh()
     }
 
     /** Leaves the just-added device as its own contact, as it was before. */
-    fun dismissGrouping() {
-        if (pendingGrouping == null) return
-        pendingGrouping = null
+    fun dismissContactOffer() {
+        if (pendingContactOffer == null) return
+        pendingContactOffer = null
         refresh()
     }
 
     /** Splits one device out into its own local contact. */
     fun detachDevice(contactId: String) {
-        val device = contacts.get(contactId) ?: return
-        val previousPerson = device.personId.ifBlank { contactId }
-        persons.ensure(
-            personId = contactId,
+        val device = devices.get(contactId) ?: return
+        val previousContact = device.localContactId.ifBlank { contactId }
+        contacts.ensure(
+            localContactId = contactId,
             name = device.alias.ifBlank { device.displayName },
-            blocked = persons.get(previousPerson)?.blocked == true,
+            blocked = contacts.get(previousContact)?.blocked == true,
             createdAtEpochMs = device.addedAtEpochMs,
         )
-        contacts.assignPerson(contactId, contactId, device.alias.ifBlank { device.displayName })
-        contacts.clearPersonalMetadata(contactId)
-        if (previousPerson != contactId && devicesOf(previousPerson).isEmpty()) {
-            persons.remove(previousPerson)
+        devices.assignContact(contactId, contactId, device.alias.ifBlank { device.displayName })
+        devices.clearContactMetadata(contactId)
+        if (previousContact != contactId && devicesOf(previousContact).isEmpty()) {
+            contacts.remove(previousContact)
         }
         refresh()
     }
 
-    fun setPersonAvatar(personId: String, path: String) {
-        persons.setAvatar(personId, path)
+    fun setContactAvatar(localContactId: String, path: String) {
+        contacts.setAvatar(localContactId, path)
         refresh()
     }
 
-    fun clearPersonAvatar(personId: String, phoneHash: String) {
-        persons.clearAvatar(personId, phoneHash)
+    fun clearContactAvatar(localContactId: String, phoneHash: String) {
+        contacts.clearAvatar(localContactId, phoneHash)
         refresh()
     }
 
-    fun applyPersonPhotoSync(
-        personId: String,
+    fun applyContactPhotoSync(
+        localContactId: String,
         path: String,
         origin: String,
         syncedHash: String,
         phoneHash: String,
         setByUs: Boolean,
     ) {
-        persons.applyPhotoSync(personId, path, origin, syncedHash, phoneHash, setByUs)
+        contacts.applyPhotoSync(localContactId, path, origin, syncedHash, phoneHash, setByUs)
         refresh()
     }
 
-    fun linkPersonPhoneContact(personId: String, phoneContactId: Long, phoneContactName: String) {
-        persons.setPhoneContact(personId, phoneContactId, phoneContactName)
+    fun linkContactPhoneContact(localContactId: String, phoneContactId: Long, phoneContactName: String) {
+        contacts.setPhoneContact(localContactId, phoneContactId, phoneContactName)
         refresh()
     }
 
-    fun unlinkPersonPhoneContact(personId: String) {
-        persons.clearPhoneContact(personId)
+    fun unlinkContactPhoneContact(localContactId: String) {
+        contacts.clearPhoneContact(localContactId)
         refresh()
     }
 
     // Device-scoped wrappers keep older call sites working while the UI moves
-    // to person-level photos and phone links.
-    fun setContactAvatar(contactId: String, path: String) {
-        personIdOf(contactId)?.let { setPersonAvatar(it, path) }
+    // to contact-level photos and phone links.
+    fun setDeviceAvatar(contactId: String, path: String) {
+        localContactIdOf(contactId)?.let { setContactAvatar(it, path) }
     }
 
-    fun clearContactAvatar(contactId: String, phoneHash: String) {
-        personIdOf(contactId)?.let { clearPersonAvatar(it, phoneHash) }
+    fun clearDeviceAvatar(contactId: String, phoneHash: String) {
+        localContactIdOf(contactId)?.let { clearContactAvatar(it, phoneHash) }
     }
 
-    fun applyContactPhotoSync(
+    fun applyDevicePhotoSync(
         contactId: String,
         path: String,
         origin: String,
@@ -1626,58 +1626,58 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         phoneHash: String,
         setByUs: Boolean,
     ) {
-        personIdOf(contactId)?.let {
-            applyPersonPhotoSync(it, path, origin, syncedHash, phoneHash, setByUs)
+        localContactIdOf(contactId)?.let {
+            applyContactPhotoSync(it, path, origin, syncedHash, phoneHash, setByUs)
         }
     }
 
-    fun linkPhoneContact(contactId: String, phoneContactId: Long, phoneContactName: String) {
-        personIdOf(contactId)?.let { linkPersonPhoneContact(it, phoneContactId, phoneContactName) }
+    fun linkDevicePhoneContact(contactId: String, phoneContactId: Long, phoneContactName: String) {
+        localContactIdOf(contactId)?.let { linkContactPhoneContact(it, phoneContactId, phoneContactName) }
     }
 
-    fun contactPublicKeyBase64(contactId: String): String? =
-        contacts.get(contactId)?.publicKey
+    fun devicePublicKeyBase64(contactId: String): String? =
+        devices.get(contactId)?.publicKey
             ?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
 
     /**
-     * Imports an identity that was saved into one of the user's phone contacts.
+     * Imports an identity that was saved into one of the user's phone devices.
      * The key is validated against the ContactID before anything is stored.
      */
-    fun importContact(
+    fun importDevice(
         contactId: String,
         displayName: String,
         publicKey: ByteArray,
         fromPhoneLink: Boolean = false,
-    ): AddContactResult {
-        if (contactId == identity.contactId) return AddContactResult.Invalid("that is this device")
-        if (!fromPhoneLink && !canImportPhonebookContact(contactId)) {
-            return AddContactResult.Invalid("not in the restored contact book")
+    ): AddDeviceResult {
+        if (contactId == identity.contactId) return AddDeviceResult.Invalid("that is this device")
+        if (!fromPhoneLink && !canImportPhonebookDevice(contactId)) {
+            return AddDeviceResult.Invalid("not in the restored device book")
         }
-        contacts.resolve(contactId)?.takeIf { it.contactId != contactId }?.let { moved ->
-            return AddContactResult.AlreadyExists(moved)
+        devices.resolve(contactId)?.takeIf { it.contactId != contactId }?.let { moved ->
+            return AddDeviceResult.AlreadyExists(moved)
         }
-        val result = contacts.add(
+        val result = devices.add(
             contactId = contactId,
             displayName = displayName,
             publicKey = publicKey,
             endpoint = null,
             approved = true,
         )
-        if (result is AddContactResult.Added) {
-            log("contact: imported ${result.contact.displayName} from the phonebook")
+        if (result is AddDeviceResult.Added) {
+            log("device: imported ${result.device.displayName} from the phonebook")
         }
         refresh()
         return result
     }
 
     /**
-     * After a restore, the restored contact book is authoritative. Phonebook
+     * After a restore, the restored device book is authoritative. Phonebook
      * identities that were not part of it are only linked when they already
-     * exist, never added as new contacts automatically.
+     * exist, never added as new devices automatically.
      */
-    fun canImportPhonebookContact(contactId: String): Boolean {
+    fun canImportPhonebookDevice(contactId: String): Boolean {
         if (!phonebookPrefs.getBoolean(KEY_PHONEBOOK_RESTORE_ONLY, false)) return true
-        return contacts.resolve(contactId) != null
+        return devices.resolve(contactId) != null
     }
 
     fun exportIdentity(password: String): String {
@@ -1685,7 +1685,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return IdentityBackup.encode(identity, displayName(), password)
     }
 
-    /** Full backup: identity, contacts, settings and app settings together. */
+    /** Full backup: identity, devices, settings and app settings together. */
     fun exportBackup(password: String): String = exportBackup(password, IdentityBackup.Selection())
 
     /**
@@ -1698,7 +1698,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             throw IllegalArgumentException("A backup needs a password")
         }
         pruneRetiredLocalKeys()
-        val contactsJson = JSONArray().apply { contacts.all().forEach { put(it.toBackupJson()) } }
+        val contactsJson = JSONArray().apply { devices.all().forEach { put(it.toBackupJson()) } }
         return IdentityBackup.encode(
             IdentityBackup.Bundle(
                 identity = identity,
@@ -1717,8 +1717,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /**
      * Restores the selected sections from a backup bundle. A restore is a
-     * full replacement for the selected sections: previous contacts, removal
-     * records, people and settings are cleared before backup data is applied.
+     * full replacement for the selected sections: previous devices, removal
+     * records, contacts and settings are cleared before backup data is applied.
      *
      * Contacts restored without identity keys become unpaired address-book
      * entries; they must be paired fresh. An identity restore overwrites the
@@ -1736,7 +1736,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             throw IllegalArgumentException("This backup has no identity")
         }
         if (selection.contacts && !bundle.hasContacts) {
-            throw IllegalArgumentException("This backup has no contacts")
+            throw IllegalArgumentException("This backup has no devices")
         }
         if (selection.settings && !bundle.hasSettings) {
             throw IllegalArgumentException("This backup has no settings")
@@ -1759,8 +1759,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 appConnectionTypes.clear()
                 contactBytesSent.clear()
                 contactBytesReceived.clear()
+                devices.clearAll()
                 contacts.clearAll()
-                persons.clearAll()
                 clearAvatarFiles()
             }
             if (selection.settings) clearSettingsState()
@@ -1770,7 +1770,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (selection.identity) {
                 // Restoring never makes the backed-up key active again: a
                 // fresh key pair becomes current. Old key pairs are kept only
-                // for contacts that still know them and pruned below.
+                // for devices that still know them and pruned below.
                 val successor = Identity.successorOf(
                     backupIdentity!!,
                     alsoRetired = listOf(liveIdentity),
@@ -1794,7 +1794,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
             val legacyAwaitingKnownKeyId = backupIdentity?.previousKeys?.lastOrNull()?.contactId
             val contactsRestored = if (selection.contacts) {
-                contacts.restoreFromBackup(
+                devices.restoreFromBackup(
                     bundle.contacts!!,
                     unpaired = !identityRestored,
                     awaitingMyRotation = identityRestored,
@@ -1810,10 +1810,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     .apply()
             }
             if (identityRestored) {
-                // Any contact that was already on this device also still knows an
+                // Any device that was already on this device also still knows an
                 // old key and must learn the new one on its next handshake, even
-                // when the contacts section was not selected.
-                contacts.markAllAwaitingMyRotation(
+                // when the devices section was not selected.
+                devices.markAllAwaitingMyRotation(
                     defaultKnownLocalKeyId = liveIdentity.contactId,
                     legacyAwaitingLocalKeyId =
                         liveIdentity.previousKeys.lastOrNull()?.contactId,
@@ -1838,9 +1838,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             } else {
                 0
             }
-            // Delete every old local key pair that no restored contact still
+            // Delete every old local key pair that no restored device still
             // needs. This both trims what was persisted above and removes
-            // leftovers when only contacts were replaced.
+            // leftovers when only devices were replaced.
             synchronized(identityPruneLock) {
                 pruneRetiredLocalKeysLocked(restoredIdentity ?: identity)
             }
@@ -2110,14 +2110,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         shareScreenOpen = false
     }
 
-    fun addContact(code: String): AddContactResult {
-        if (connectionsSuspended) return AddContactResult.Invalid("Connections are suspended")
+    fun addDevice(code: String): AddDeviceResult {
+        if (connectionsSuspended) return AddDeviceResult.Invalid("Connections are suspended")
         val parsed = runCatching { InviteCode.parse(code) }
-            .getOrElse { return AddContactResult.Invalid(it.message ?: "invalid invite code") }
+            .getOrElse { return AddDeviceResult.Invalid(it.message ?: "invalid invite code") }
         if (parsed.contactId == identity.contactId) {
-            return AddContactResult.Invalid("that is this device's own invite code")
+            return AddDeviceResult.Invalid("that is this device's own invite code")
         }
-        return contacts.addFromInvite(parsed)
+        return devices.addFromInvite(parsed)
     }
 
     /**
@@ -2136,7 +2136,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val signingKey = runCatching { Base64.decode(peer.signingKeyBase64, Base64.NO_WRAP) }
             .getOrNull()
             ?.takeIf { it.size == 32 }
-        val result = contacts.add(
+        val result = devices.add(
             contactId,
             peer.displayName,
             key,
@@ -2147,19 +2147,19 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             signingKey = signingKey,
         )
         return when (result) {
-            is AddContactResult.Added -> {
-                log("contact: added ${result.contact.displayName} from nearby; request pending")
-                // Storing a pending outgoing contact is not enough: keep
+            is AddDeviceResult.Added -> {
+                log("device: added ${result.device.displayName} from nearby; request pending")
+                // Storing a pending outgoing device is not enough: keep
                 // dialling the peer until the approval request gets through.
                 requestConnection(contactId)
                 "ADDED"
             }
-            is AddContactResult.AlreadyExists -> {
-                contacts.updateEndpoint(contactId, peer.endpoint)
+            is AddDeviceResult.AlreadyExists -> {
+                devices.updateEndpoint(contactId, peer.endpoint)
                 requestConnection(contactId)
                 "EXISTS"
             }
-            is AddContactResult.Invalid -> "INVALID"
+            is AddDeviceResult.Invalid -> "INVALID"
         }
     }
 
@@ -2217,7 +2217,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /**
      * Publishes this device's signed, short-lived endpoint record for each
-     * approved contact under that pair's DHT target. There is no timer and no
+     * approved device under that pair's DHT target. There is no timer and no
      * background refresh: it runs on startup, network changes, explicit
      * connection/app events and foreground. Event-triggered refreshes are
      * throttled so frequent stream opens do not flood the DHT, while a record
@@ -2307,7 +2307,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
-    /** One publish attempt; confirmed only when every eligible contact is stored or already current. */
+    /** One publish attempt; confirmed only when every eligible device is stored or already current. */
     private suspend fun publishEndpointRecordOnce(reason: String): EndpointPublishAttempt {
         if (!iroh.awaitReady(15_000)) {
             log("endpoint refresh: iroh not ready; publish unconfirmed ($reason)")
@@ -2338,7 +2338,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         val result = endpointDirectory.publishAll(local)
         if (!result.confirmed) {
-            log("endpoint refresh: ${result.failed} contact(s) unconfirmed ($reason)")
+            log("endpoint refresh: ${result.failed} device(s) unconfirmed ($reason)")
             return EndpointPublishAttempt(
                 confirmed = false,
                 stored = result.stored,
@@ -2445,10 +2445,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /**
      * Claims a code and connects to the device behind it. The ticket carries
-     * the peer's identity, so the usual contact request and approval flow runs
+     * the peer's identity, so the usual device request and approval flow runs
      * unchanged and no manual address entry is needed.
      */
-    suspend fun joinWithCode(code: String): Result<ContactAddOutcome> =
+    suspend fun joinWithCode(code: String): Result<DeviceAddOutcome> =
         joinWithPairingCode(code, expected = null)
 
     /**
@@ -2458,7 +2458,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * offline), fall back to adding the pinned public key so other channels
      * such as the same Wi-Fi can still connect.
      */
-    suspend fun joinShareCode(code: String): Result<ContactAddOutcome> = runCatching {
+    suspend fun joinShareCode(code: String): Result<DeviceAddOutcome> = runCatching {
         if (connectionsSuspended) throw IOException("Connections are suspended")
         val parsed = runCatching { InviteCode.parse(code) }.getOrElse {
             throw java.io.IOException(it.message ?: "invalid share code")
@@ -2475,17 +2475,17 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     paired.exceptionOrNull()?.message,
             )
         }
-        when (val result = contacts.addFromInvite(parsed)) {
-            is AddContactResult.Added -> ContactAddOutcome(result.contact, true)
-            is AddContactResult.AlreadyExists -> ContactAddOutcome(result.contact, false)
-            is AddContactResult.Invalid -> throw java.io.IOException(result.reason)
+        when (val result = devices.addFromInvite(parsed)) {
+            is AddDeviceResult.Added -> DeviceAddOutcome(result.device, true)
+            is AddDeviceResult.AlreadyExists -> DeviceAddOutcome(result.device, false)
+            is AddDeviceResult.Invalid -> throw java.io.IOException(result.reason)
         }
     }
 
     private suspend fun joinWithPairingCode(
         code: String,
         expected: InviteCode.Parsed?,
-    ): Result<ContactAddOutcome> = runCatching {
+    ): Result<DeviceAddOutcome> = runCatching {
         if (connectionsSuspended) throw IOException("Connections are suspended")
         if (!options.rendezvous) throw java.io.IOException("Rendezvous is disabled in settings")
         val normalized = RendezvousClient.normalizeCode(code)
@@ -2520,7 +2520,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }.ifBlank { "Mithaq peer" }
         val deviceKind = ticket.deviceKind.ifBlank { expected?.deviceKind.orEmpty() }
         val signingKey = ticket.signingKey ?: expected?.signingKey
-        val result = contacts.add(
+        val result = devices.add(
             ticket.contactId,
             displayName,
             ticket.publicKey,
@@ -2530,14 +2530,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             deviceKind = deviceKind,
             signingKey = signingKey,
         )
-        val contact = when (result) {
-            is AddContactResult.Added -> result.contact
-            is AddContactResult.AlreadyExists -> result.contact
-            is AddContactResult.Invalid -> throw java.io.IOException(result.reason)
+        val device = when (result) {
+            is AddDeviceResult.Added -> result.device
+            is AddDeviceResult.AlreadyExists -> result.device
+            is AddDeviceResult.Invalid -> throw java.io.IOException(result.reason)
         }
-        val added = result is AddContactResult.Added
-        contacts.setIroh(ticket.contactId, raw)
-        log("pairing: claimed code for ${contact.displayName}")
+        val added = result is AddDeviceResult.Added
+        devices.setIroh(ticket.contactId, raw)
+        log("pairing: claimed code for ${device.displayName}")
         runCatching {
             connections.ensureConnection(
                 ticket.contactId,
@@ -2546,7 +2546,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 announce = true,
             )
         }.onFailure { log("pairing: connect failed: ${it.message}") }
-        ContactAddOutcome(contact, added)
+        DeviceAddOutcome(device, added)
     }.onFailure { log("pairing: ${it.message}") }
 
     // ---- Local hotspot ---------------------------------------------------------
@@ -2612,10 +2612,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     /**
      * Joins the hotspot behind a scanned code, pins the host identity and
-     * sends the usual contact request. The process stays on the hotspot network
+     * sends the usual device request. The process stays on the hotspot network
      * long enough for the TCP dial to open.
      */
-    suspend fun joinHotspot(code: String): Result<ContactAddOutcome> = runCatching {
+    suspend fun joinHotspot(code: String): Result<DeviceAddOutcome> = runCatching {
         if (connectionsSuspended) throw IOException("Connections are suspended")
         val invite = HotspotCode.parse(code)
             ?: throw IOException("That is not a Mithaq hotspot code")
@@ -2628,7 +2628,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (!hotspot.join(invite.ssid, invite.password)) {
             throw IOException("Could not join that hotspot")
         }
-        val result = contacts.add(
+        val result = devices.add(
             invite.contactId,
             invite.displayName,
             invite.publicKey,
@@ -2638,25 +2638,25 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             deviceKind = invite.deviceKind,
             signingKey = invite.signingKey,
         )
-        val contact = when (result) {
-            is AddContactResult.Added -> result.contact
-            is AddContactResult.AlreadyExists -> result.contact
-            is AddContactResult.Invalid -> throw IOException(result.reason)
+        val device = when (result) {
+            is AddDeviceResult.Added -> result.device
+            is AddDeviceResult.AlreadyExists -> result.device
+            is AddDeviceResult.Invalid -> throw IOException(result.reason)
         }
-        val added = result is AddContactResult.Added
+        val added = result is AddDeviceResult.Added
         if (invite.host.isNotBlank() && invite.port in 1..65535) {
-            contacts.updateEndpoint(contact.contactId, Endpoint(invite.host, invite.port))
+            devices.updateEndpoint(device.contactId, Endpoint(invite.host, invite.port))
         }
-        log("hotspot: joined ${invite.ssid}, asking ${contact.displayName}")
+        log("hotspot: joined ${invite.ssid}, asking ${device.displayName}")
         runCatching {
             connections.ensureConnection(
-                contact.contactId,
+                device.contactId,
                 allowUnapproved = true,
                 force = true,
                 announce = true,
             )
         }.onFailure { log("hotspot: connect failed: ${it.message}") }
-        ContactAddOutcome(contact, added)
+        DeviceAddOutcome(device, added)
     }.onFailure { log("hotspot: ${it.message}") }
 
     // ---- Rendezvous servers ----------------------------------------------------
@@ -2944,7 +2944,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             // Base the explanation on the path that is carrying data. A relay
             // kept warm as a backup does not make the active link relayed.
             val links = connections.activeLinks()
-            val remote = links.mapNotNull { contacts.get(it.contactId)?.irohTicket }
+            val remote = links.mapNotNull { devices.get(it.contactId)?.irohTicket }
             val remoteAddrs = remote.flatMap(::ticketAddresses)
             val localAddrs = if (options.iroh) iroh.directAddresses() else emptyList()
             val reason = com.iamfaizankhalid.mithaq.core.net.explainRelay(
@@ -3008,9 +3008,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             )
         }
         run {
-            val approved = contacts.all().filter { it.approved }
+            val approved = devices.all().filter { it.approved }
             if (approved.isEmpty()) {
-                add("Activity", "Reachability state", DiagStatus.SKIP, "No approved contacts")
+                add("Activity", "Reachability state", DiagStatus.SKIP, "No approved devices")
             } else {
                 val reachable = approved.count {
                     connections.currentReachability(it.contactId) == Reachability.REACHABLE
@@ -3218,14 +3218,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 "No live links"
             } else {
                 val links = connections.allLinks()
-                // A contact can hold an active link plus a warm standby; show it
+                // A device can hold an active link plus a warm standby; show it
                 // once with its link count instead of repeating the name.
-                val perContact = links.groupingBy { it.contactId }.eachCount()
-                val names = perContact.entries.take(3).joinToString(" · ") { (id, count) ->
-                    val name = contacts.get(id)?.displayName ?: id.take(6)
+                val perDevice = links.groupingBy { it.contactId }.eachCount()
+                val names = perDevice.entries.take(3).joinToString(" · ") { (id, count) ->
+                    val name = devices.get(id)?.displayName ?: id.take(6)
                     if (count > 1) "$name ×$count" else name
                 }
-                "${links.size} live · $names" + if (perContact.size > 3) " …" else ""
+                "${links.size} live · $names" + if (perDevice.size > 3) " …" else ""
             },
         )
         add(
@@ -3236,9 +3236,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         )
         add(
             "This device",
-            "Contacts",
+            "Devices",
             DiagStatus.PASS,
-            "${contacts.all().count { it.approved }} approved of ${contacts.all().size}",
+            "${devices.all().count { it.approved }} approved of ${devices.all().size}",
         )
         // The pairing probe is the slowest local check; await it last so every
         // other row has already reported.
@@ -3275,10 +3275,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             android.content.pm.PackageManager.PERMISSION_GRANTED
     }
 
-    /** Every physical route to a contact, active first. */
+    /** Every physical route to a device, active first. */
     fun pathsFor(contactId: String): List<PathView> {
-        val contact = contacts.get(contactId)
-        val relayUrl = contact?.irohTicket?.let { raw ->
+        val device = devices.get(contactId)
+        val relayUrl = device?.irohTicket?.let { raw ->
             runCatching { JSONObject(raw).optString("relay") }
                 .getOrNull()?.takeIf { it.isNotBlank() }
         }
@@ -3317,11 +3317,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
     }
 
-    /** The last path this contact connected over, kept for disconnected details. */
-    private fun lastPathFor(contact: Contact): PathView? {
-        val kind = contact.lastPathKind
-        val address = contact.lastPathAddress
-        val transport = contact.lastPathTransport
+    /** The last path this device connected over, kept for disconnected details. */
+    private fun lastPathFor(device: Device): PathView? {
+        val kind = device.lastPathKind
+        val address = device.lastPathAddress
+        val transport = device.lastPathTransport
         if (kind.isNotBlank() || address.isNotBlank()) {
             return PathView(
                 transport = transport.ifBlank {
@@ -3343,7 +3343,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             )
         }
         // Older records only kept the endpoint. Keep its transport name.
-        val endpoint = contact.lastEndpoint ?: return null
+        val endpoint = device.lastEndpoint ?: return null
         val isBluetooth = BLUETOOTH_ADDRESS.matches(endpoint.host)
         return PathView(
             transport = if (isBluetooth) "Bluetooth" else "Wi-Fi",
@@ -3512,7 +3512,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     fun nearbyTick() {
         if (!ConnectionSuspensionPolicy.connectionsAllowed(started, identityLocked, connectionsSuspended)) return
         connections.restartBluetooth()
-        contacts.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
+        devices.expirePendingIncoming(PENDING_REQUEST_TTL_MS)
         discovery.prune(NEARBY_TTL_MS)
         scanDrop()
         refresh()
@@ -3541,9 +3541,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /** Connects to a Bluetooth-only peer found by the LE scan. */
-    suspend fun addBluetoothPeer(tag: String): AddDeviceResult {
-        if (connectionsSuspended) return AddDeviceResult("Connections are suspended")
-        val alreadyKnown = contacts.all().map { it.contactId }.toSet()
+    suspend fun addBluetoothPeer(tag: String): AddNearbyDeviceResult {
+        if (connectionsSuspended) return AddNearbyDeviceResult("Connections are suspended")
+        val alreadyKnown = devices.all().map { it.contactId }.toSet()
         val label = ble.freshest(tag, 60_000)?.name ?: "That device"
         var lastError = "Could not reach $label"
         repeat(60) {
@@ -3557,15 +3557,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 requestConnection(contactId)
                 refresh()
                 return if (contactId in alreadyKnown) {
-                    AddDeviceResult(
-                        message = "$name is already a contact",
-                        contactId = contactId,
+                    AddNearbyDeviceResult(
+                        message = "$name is already added",
+                        deviceId = contactId,
                         displayName = name,
                     )
                 } else {
-                    AddDeviceResult(
+                    AddNearbyDeviceResult(
                         message = "Added $name, connection request sent",
-                        contactId = contactId,
+                        deviceId = contactId,
                         displayName = name,
                         added = true,
                     )
@@ -3574,38 +3574,38 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             lastError = name
             kotlinx.coroutines.delay(400)
         }
-        return AddDeviceResult(lastError)
+        return AddNearbyDeviceResult(lastError)
     }
 
-    /** Adds a contact by dialing a LAN address directly (no invite code). */
-    suspend fun addByHost(host: String): AddDeviceResult {
-        if (connectionsSuspended) return AddDeviceResult("Connections are suspended")
-        val peer = discovery.probeHost(host) ?: return AddDeviceResult(
+    /** Adds a device by dialing a LAN address directly (no invite code). */
+    suspend fun addByHost(host: String): AddNearbyDeviceResult {
+        if (connectionsSuspended) return AddNearbyDeviceResult("Connections are suspended")
+        val peer = discovery.probeHost(host) ?: return AddNearbyDeviceResult(
             "No Mithaq device answered at $host",
         )
         if (peer.contactId == identity.contactId) {
-            return AddDeviceResult("That is this device")
+            return AddNearbyDeviceResult("That is this device")
         }
         return when (addNearby(peer.contactId)) {
             "ADDED" -> {
                 connections.requestReachability(peer.contactId)
-                AddDeviceResult(
+                AddNearbyDeviceResult(
                     message = "Added ${peer.displayName}",
-                    contactId = peer.contactId,
+                    deviceId = peer.contactId,
                     displayName = peer.displayName,
                     added = true,
                 )
             }
             "EXISTS" -> {
                 connections.requestReachability(peer.contactId)
-                AddDeviceResult(
-                    message = "${peer.displayName} is already a contact",
-                    contactId = peer.contactId,
+                AddNearbyDeviceResult(
+                    message = "${peer.displayName} is already added",
+                    deviceId = peer.contactId,
                     displayName = peer.displayName,
                 )
             }
-            "SELF" -> AddDeviceResult("That is this device")
-            else -> AddDeviceResult("Could not add the device at $host")
+            "SELF" -> AddNearbyDeviceResult("That is this device")
+            else -> AddNearbyDeviceResult("Could not add the device at $host")
         }
     }
 
@@ -3636,61 +3636,61 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
-     * Dismisses the key-change notice and deletes the contact's old key from
+     * Dismisses the key-change notice and deletes the device's old key from
      * this device.
      */
     fun dismissRotationNotice(contactId: String) {
-        contacts.dismissRotationNotice(contactId)
+        devices.dismissRotationNotice(contactId)
         refresh()
     }
 
     /** Marks the Android device-change notification as posted for this notice. */
     fun markRotationAlerted(contactId: String) {
-        contacts.markRotationAlerted(contactId)
+        devices.markRotationAlerted(contactId)
     }
 
     /** Shows the persistent "Device changed" pill after the alert is dismissed. */
     fun showRotationPill(contactId: String) {
-        contacts.showRotationPill(contactId)
+        devices.showRotationPill(contactId)
     }
 
     /**
-     * The user says the new identity was not really their contact. The moved
-     * contact is removed so they would have to pair again from scratch.
+     * The user says the new identity was not really this device. The changed
+     * device is removed so they would have to pair again from scratch.
      */
     fun rejectRotation(contactId: String) {
-        removeContact(contactId)
-        log("identity: user rejected key change for $contactId; contact removed")
+        removeDevice(contactId)
+        log("identity: user rejected key change for $contactId; device removed")
     }
 
-    fun removeContact(contactId: String) {
-        val personId = personIdOf(contactId)
+    fun removeDevice(contactId: String) {
+        val localContactId = localContactIdOf(contactId)
         // Tell the peer before the local record disappears. The other side
-        // keeps the identity but marks it as no longer a contact.
+        // keeps the identity but marks it as no longer added.
         connections.sendContactRemoved(contactId)
         forgetPeerLinks(contactId)
-        connections.disconnect(contactId, "contact removed")
-        contacts.remove(contactId)
-        if (personId != null && devicesOf(personId).isEmpty()) persons.remove(personId)
+        connections.disconnect(contactId, "device removed")
+        devices.remove(contactId)
+        if (localContactId != null && devicesOf(localContactId).isEmpty()) contacts.remove(localContactId)
         refresh()
     }
 
-    /** Blocks or unblocks a whole contact, covering every device they own. */
-    fun setPersonBlocked(personId: String, blocked: Boolean) {
-        persons.setBlocked(personId, blocked)
-        devicesOf(personId).forEach { device ->
+    /** Blocks or unblocks a whole contact, covering every device it owns. */
+    fun setContactBlocked(localContactId: String, blocked: Boolean) {
+        contacts.setBlocked(localContactId, blocked)
+        devicesOf(localContactId).forEach { device ->
             val pending = device.pendingIncoming || device.pendingOutgoing
             if (blocked && pending) {
-                contacts.deny(device.contactId)
+                devices.deny(device.contactId)
                 incomingDropOffers.remove(device.contactId)
                 notifier.cancel(device.contactId)
                 connections.sendContactDecision(device.contactId, approved = false)
             } else {
-                contacts.setBlocked(device.contactId, blocked)
+                devices.setBlocked(device.contactId, blocked)
             }
         }
         if (blocked) {
-            devicesOf(personId).forEach {
+            devicesOf(localContactId).forEach {
                 streams.values
                     .filter { handle -> handle.contactId == it.contactId }
                     .toList()
@@ -3701,43 +3701,43 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
     }
 
-    fun setBlocked(contactId: String, blocked: Boolean) {
-        personIdOf(contactId)?.let { setPersonBlocked(it, blocked) }
+    fun setDeviceBlocked(contactId: String, blocked: Boolean) {
+        localContactIdOf(contactId)?.let { setContactBlocked(it, blocked) }
     }
 
-    /** The user allows this contact, covering every device they own. */
-    fun approvePerson(personId: String) {
+    /** The user allows this contact, covering every device it owns. */
+    fun approveContact(localContactId: String) {
         // Approve the devices first: a pending request is stored as blocked,
-        // and the snapshot's person sync would otherwise copy that back onto
-        // the person after the person was already unblocked.
-        val approvedDevices = devicesOf(personId)
+        // and the snapshot's contact sync would otherwise copy that back onto
+        // the contact after the contact was already unblocked.
+        val approvedDevices = devicesOf(localContactId)
         val wasRequest = approvedDevices.any { it.pendingIncoming || it.blocked }
         approvedDevices.forEach { device ->
-            contacts.approve(device.contactId)
+            devices.approve(device.contactId)
             incomingDropOffers.remove(device.contactId)
             notifier.cancel(device.contactId)
             connections.sendContactDecision(device.contactId, approved = true)
         }
-        persons.setBlocked(personId, false)
-        log("contact: approved $personId")
+        contacts.setBlocked(localContactId, false)
+        log("contact: approved $localContactId")
         refresh()
         // Allowing a single new device is also an add: offer to file it under
-        // an existing contact. Multi-device contacts are already organised.
+        // an existing contact. Multi-device devices are already organised.
         if (wasRequest && approvedDevices.size == 1) {
-            offerGrouping(approvedDevices.first().contactId)
+            offerContact(approvedDevices.first().contactId)
         }
     }
 
-    /** The user denies or blocks this contact, covering every device. */
-    fun denyPerson(personId: String) {
-        persons.setBlocked(personId, true)
-        devicesOf(personId).forEach { device ->
-            contacts.deny(device.contactId)
+    /** The user denies or blocks this contact, covering every device it owns. */
+    fun denyContact(localContactId: String) {
+        contacts.setBlocked(localContactId, true)
+        devicesOf(localContactId).forEach { device ->
+            devices.deny(device.contactId)
             incomingDropOffers.remove(device.contactId)
             notifier.cancel(device.contactId)
             connections.sendContactDecision(device.contactId, approved = false)
         }
-        log("contact: blocked $personId")
+        log("contact: blocked $localContactId")
         refresh()
     }
 
@@ -3745,30 +3745,30 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
      * The user declines a pending request without blocking. The contact stays
      * saved, the sender sees "Request rejected", and either side can ask again.
      */
-    fun rejectPerson(personId: String) {
-        devicesOf(personId).forEach { device ->
-            contacts.reject(device.contactId)
+    fun rejectContact(localContactId: String) {
+        devicesOf(localContactId).forEach { device ->
+            devices.reject(device.contactId)
             incomingDropOffers.remove(device.contactId)
             notifier.cancel(device.contactId)
             connections.sendContactDecision(device.contactId, approved = false)
         }
-        // Rejecting a request is not a block; leaving the person blocked would
+        // Rejecting a request is not a block; leaving the contact blocked would
         // keep showing "Blocked" after the user only declined this attempt.
-        persons.setBlocked(personId, false)
-        log("contact: rejected $personId")
+        contacts.setBlocked(localContactId, false)
+        log("contact: rejected $localContactId")
         refresh()
     }
 
-    fun approveContact(contactId: String) {
-        personIdOf(contactId)?.let { approvePerson(it) }
+    fun approveDevice(contactId: String) {
+        localContactIdOf(contactId)?.let { approveContact(it) }
     }
 
-    fun denyContact(contactId: String) {
-        personIdOf(contactId)?.let { denyPerson(it) }
+    fun denyDevice(contactId: String) {
+        localContactIdOf(contactId)?.let { denyContact(it) }
     }
 
-    fun rejectContact(contactId: String) {
-        personIdOf(contactId)?.let { rejectPerson(it) }
+    fun rejectDevice(contactId: String) {
+        localContactIdOf(contactId)?.let { rejectContact(it) }
     }
 
     /** How an app's live session is carried: direct, relayed, or none. */
@@ -3834,38 +3834,38 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         } else {
             discovery.known().mapTo(HashSet()) { it.contactId }
         }
-        contacts.all().forEach { contact ->
-            val activeEndpoint = connections.activeEndpoint(contact.contactId)
-            // The person name can change after the device was linked, so read
-            // the current value from the person store instead of the snapshot
-            // saved on the contact.
-            val personId = contact.personId.ifBlank { contact.contactId }
-            val personName = persons.get(personId)?.name
-                ?.ifBlank { contact.personName }
-                ?: contact.personName.ifBlank { contact.displayName }
+        devices.all().forEach { device ->
+            val activeEndpoint = connections.activeEndpoint(device.contactId)
+            // The contact name can change after the device was linked, so read
+            // the current value from the contact store instead of the snapshot
+            // saved on the device.
+            val localContactId = device.localContactId.ifBlank { device.contactId }
+            val localContactName = contacts.get(localContactId)?.name
+                ?.ifBlank { device.localContactName }
+                ?: device.localContactName.ifBlank { device.displayName }
             array.put(
                 JSONObject()
-                    .put("contactId", contact.contactId)
-                    .put("displayName", contact.displayName)
+                    .put("contactId", device.contactId)
+                    .put("displayName", device.displayName)
                     // The peer's own device name, kept separate from any local
-                    // person-level name the user has linked to this device.
-                    .put("personId", contact.personId)
-                    .put("personName", personName)
-                    .put("deviceKind", contact.deviceKind)
-                    .put("removedByPeer", contact.removedByPeer)
-                    .put("keyMismatch", contact.keyMismatch)
-                    .put("reachability", reachability(contact.contactId))
-                    .put("connectionType", connectionType(contact.contactId))
-                    .put("endpoint", (activeEndpoint ?: contact.lastEndpoint)?.label() ?: JSONObject.NULL)
-                    .put("nearby", contact.contactId in discoveredIds)
-                    .put("blocked", contact.blocked)
-                    .put("approved", contact.approved)
-                    .put("pendingIncoming", contact.pendingIncoming)
-                    .put("pendingOutgoing", contact.pendingOutgoing)
-                    .put("requestedAt", contact.requestedAtEpochMs)
+                    // contact-level name the user has linked to this device.
+                    .put("localContactId", device.localContactId)
+                    .put("localContactName", localContactName)
+                    .put("deviceKind", device.deviceKind)
+                    .put("removedByPeer", device.removedByPeer)
+                    .put("keyMismatch", device.keyMismatch)
+                    .put("reachability", reachability(device.contactId))
+                    .put("connectionType", connectionType(device.contactId))
+                    .put("endpoint", (activeEndpoint ?: device.lastEndpoint)?.label() ?: JSONObject.NULL)
+                    .put("nearby", device.contactId in discoveredIds)
+                    .put("blocked", device.blocked)
+                    .put("approved", device.approved)
+                    .put("pendingIncoming", device.pendingIncoming)
+                    .put("pendingOutgoing", device.pendingOutgoing)
+                    .put("requestedAt", device.requestedAtEpochMs)
                     .put(
                         "apps",
-                        JSONArray(remoteApps[contact.contactId] ?: emptyList<String>()),
+                        JSONArray(remoteApps[device.contactId] ?: emptyList<String>()),
                     ),
             )
         }
@@ -3873,41 +3873,41 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
-     * Application-facing phonebook: approved contacts only, grouped into
-     * Contact -> Device. Pending, blocked, mismatched devices and all internal
+     * Application-facing phonebook: approved devices only, grouped into
+     * Device -> Device. Pending, blocked, mismatched devices and all internal
      * endpoints/diagnostics stay inside Mithaq.
      */
     fun publicContactsJson(): String {
-        val groups = LinkedHashMap<String, JSONObject>()
-        val devices = LinkedHashMap<String, JSONArray>()
-        contacts.all().forEach { contact ->
-            if (!contact.approved || contact.blocked || contact.keyMismatch ||
-                contact.removedByPeer || contact.unpaired
+        val contactBooks = LinkedHashMap<String, JSONObject>()
+        val deviceLists = LinkedHashMap<String, JSONArray>()
+        devices.all().forEach { storedDevice ->
+            if (!storedDevice.approved || storedDevice.blocked || storedDevice.keyMismatch ||
+                storedDevice.removedByPeer || storedDevice.unpaired
             ) return@forEach
-            val personId = contact.personId.ifBlank { contact.contactId }
-            val personName = persons.get(personId)?.name
-                ?.ifBlank { contact.personName }
-                ?: contact.personName.ifBlank { contact.displayName }
-            val group = groups.getOrPut(personId) {
-                devices[personId] = JSONArray()
+            val localContactId = storedDevice.localContactId.ifBlank { storedDevice.contactId }
+            val localContactName = contacts.get(localContactId)?.name
+                ?.ifBlank { storedDevice.localContactName }
+                ?: storedDevice.localContactName.ifBlank { storedDevice.displayName }
+            val contactBook = contactBooks.getOrPut(localContactId) {
+                deviceLists[localContactId] = JSONArray()
                 JSONObject()
-                    .put("id", personId)
-                    .put("name", personName)
+                    .put("id", localContactId)
+                    .put("name", localContactName)
             }
-            if ((group.optString("name")).isBlank() && personName.isNotBlank()) {
-                group.put("name", personName)
+            if ((contactBook.optString("name")).isBlank() && localContactName.isNotBlank()) {
+                contactBook.put("name", localContactName)
             }
-            val device = JSONObject()
-                .put("id", contact.contactId)
-                .put("name", contact.alias.ifBlank { contact.displayName })
-                .put("available", reachability(contact.contactId) == Reachability.REACHABLE)
-            if (contact.deviceKind.isNotBlank()) device.put("kind", contact.deviceKind)
-            devices.getValue(personId).put(device)
+            val deviceJson = JSONObject()
+                .put("id", storedDevice.contactId)
+                .put("name", storedDevice.alias.ifBlank { storedDevice.displayName })
+                .put("available", reachability(storedDevice.contactId) == Reachability.REACHABLE)
+            if (storedDevice.deviceKind.isNotBlank()) deviceJson.put("kind", storedDevice.deviceKind)
+            deviceLists.getValue(localContactId).put(deviceJson)
         }
         val array = JSONArray()
-        groups.values.forEach { group ->
-            group.put("devices", devices.getValue(group.getString("id")))
-            array.put(group)
+        contactBooks.values.forEach { contactBook ->
+            contactBook.put("devices", deviceLists.getValue(contactBook.getString("id")))
+            array.put(contactBook)
         }
         return array.toString()
     }
@@ -3920,7 +3920,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                     .put("contactId", it.contactId)
                     .put("displayName", it.displayName)
                     .put("endpoint", it.endpoint.label())
-                    .put("known", contacts.get(it.contactId) != null),
+                    .put("known", devices.get(it.contactId) != null),
             )
         }
         return array.toString()
@@ -3988,10 +3988,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             return
         }
         val now = System.currentTimeMillis()
-        // Do not offer a phone that is already a contact, already has a request
+        // Do not offer a phone that is already added, already has a request
         // in flight, or is blocked. A rejected or peer-removed record is not an
         // active relationship, so a deliberate close-range share can ask again.
-        val knownTags = contacts.all()
+        val knownTags = devices.all()
             .filter {
                 it.approved || it.pendingIncoming || it.pendingOutgoing ||
                     it.requestQueued || it.blocked
@@ -4069,18 +4069,18 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (connectionsSuspended) return "Connections are suspended"
         val peer = ble.freshest(tag, 15_000)
             ?: return "That device moved away"
-        val known = contacts.all().firstOrNull { BleTransport.tagFor(it.publicKey) == tag }
-        if (known?.approved == true) return "${known.displayName} is already a contact"
+        val known = devices.all().firstOrNull { BleTransport.tagFor(it.publicKey) == tag }
+        if (known?.approved == true) return "${known.displayName} is already added"
         val (contactId, name) = connections.addBluetooth(peer, drop = true)
         if (contactId.isEmpty()) {
             return "Could not share with ${peer.name}. Check that MithaqDrop is on there " +
                 "and the phone is still close."
         }
-        if (contactId == "!") return "That contact already exists with a different key"
-        // Both phones showed their own prompt. If the other person offered
+        if (contactId == "!") return "That device already exists with a different key"
+        // Both phones showed their own prompt. If the other device offered
         // first, this tap is the confirmation of that offer, not a second one.
-        if (contacts.get(contactId)?.pendingIncoming == true) {
-            approveContact(contactId)
+        if (devices.get(contactId)?.pendingIncoming == true) {
+            approveDevice(contactId)
             dropCandidate = null
             dropTag = ""
             dropSinceEpochMs = 0L
@@ -4099,7 +4099,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         refresh()
         // A Drop share is an add too: offer to file the new device under an
         // existing contact once the offer is on its way.
-        offerGrouping(contactId)
+        offerContact(contactId)
         return "Asked $name to allow the connection"
     }
 
@@ -4131,34 +4131,34 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
-     * Sends a fresh connection request for a contact that is not approved yet.
+     * Sends a fresh connection request for a device that is not approved yet.
      * The request is queued and retried over every path until it reaches the
      * peer, so it works even if the peer is offline when the user taps.
      */
     fun requestConnection(contactId: String, drop: Boolean = false) {
         if (connectionsSuspended || identityLocked) return
-        val contact = contacts.get(contactId) ?: return
-        if (contact.blocked || contact.keyMismatch) return
-        if (contact.approved) {
+        val device = devices.get(contactId) ?: return
+        if (device.blocked || device.keyMismatch) return
+        if (device.approved) {
             connections.requestReachability(contactId, force = true, announce = true)
             return
         }
-        log("contact: queued a new request for ${contact.displayName}")
-        contacts.queueRequest(contactId)
+        log("device: queued a new request for ${device.displayName}")
+        devices.queueRequest(contactId)
         connections.requestAgain(contactId, drop)
     }
 
-    /** Queues a fresh request for every device in a contact. */
-    fun requestPerson(personId: String) {
-        devicesOf(personId).forEach { requestConnection(it.contactId) }
+    /** Queues a fresh request for every device owned by a contact. */
+    fun requestContact(localContactId: String) {
+        devicesOf(localContactId).forEach { requestConnection(it.contactId) }
         refresh()
     }
 
-    /** True only for approved, usable contacts exposed through the public book. */
+    /** True only for approved, usable devices exposed through the public book. */
     fun isPublicDevice(deviceId: String): Boolean {
-        val contact = contacts.get(deviceId) ?: return false
-        return contact.approved && !contact.blocked && !contact.keyMismatch &&
-            !contact.removedByPeer && !contact.unpaired
+        val device = devices.get(deviceId) ?: return false
+        return device.approved && !device.blocked && !device.keyMismatch &&
+            !device.removedByPeer && !device.unpaired
     }
 
     fun reachability(contactId: String): Int = ConnectionSuspensionPolicy.reachability(
@@ -4342,7 +4342,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 streamId = handle.globalId,
                 appId = handle.appId,
                 contactId = handle.contactId,
-                displayName = contacts.get(handle.contactId)?.displayName ?: handle.contactId.take(10),
+                displayName = devices.get(handle.contactId)?.displayName ?: handle.contactId.take(10),
                 port = handle.port,
                 incoming = handle.incoming,
                 transport = connection?.transport?.label ?: "Waiting",
@@ -4359,12 +4359,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 val paths = connections.pathsFor(contactId)
                 if (paths.isEmpty()) return@forEach
                 val (connection, active) = paths.firstOrNull { it.second } ?: paths.first()
-                val contact = contacts.get(contactId)
+                val device = devices.get(contactId)
                 rows += AppConnectionView(
                     streamId = -1,
                     appId = appId,
                     contactId = contactId,
-                    displayName = contact?.alias?.ifBlank { contact.displayName } ?: contactId.take(10),
+                    displayName = device?.alias?.ifBlank { device.displayName } ?: contactId.take(10),
                     port = 0,
                     incoming = false,
                     transport = connection.transport.label,
@@ -4399,7 +4399,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     }
 
     /**
-     * Opens the app's port on a contact device. Device IDs are addresses and
+     * Opens the app's port on a device. Device IDs are addresses and
      * the calling package is the port; the app never chooses a path or a
      * stream name. Failures use standard socket meanings via [MithaqConnectError].
      */
@@ -4419,7 +4419,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         } else {
             Long.MAX_VALUE
         }
-        // Mithaq owns the retry pace for an offline contact. Apps may ask as
+        // Mithaq owns the retry pace for an offline device. Apps may ask as
         // often as they like; a dial that just failed holds off the next full
         // multi-transport attempt instead of repeating it.
         val cooling = connections.inReachabilityCooldown(deviceId) &&
@@ -4520,9 +4520,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         if (!isApplicationApproved(appId)) {
             throw MithaqConnectException(MithaqConnectError.SECURITY, "app access is not approved")
         }
-        val contact = contacts.get(deviceId)
-        if (contact == null || contact.blocked || contact.keyMismatch ||
-            !contact.approved || contact.removedByPeer || contact.unpaired
+        val device = devices.get(deviceId)
+        if (device == null || device.blocked || device.keyMismatch ||
+            !device.approved || device.removedByPeer || device.unpaired
         ) {
             throw MithaqConnectException(MithaqConnectError.UNKNOWN_HOST, "unknown device")
         }
@@ -4558,9 +4558,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             if (connectionsSuspended) {
                 throw MithaqConnectException(MithaqConnectError.SECURITY, "connections are suspended", error)
             }
-            val contact = contacts.get(deviceId)
-            if (contact == null || contact.blocked || contact.keyMismatch ||
-                !contact.approved || contact.removedByPeer || contact.unpaired
+            val device = devices.get(deviceId)
+            if (device == null || device.blocked || device.keyMismatch ||
+                !device.approved || device.removedByPeer || device.unpaired
             ) {
                 throw MithaqConnectException(MithaqConnectError.UNKNOWN_HOST, "unknown device", error)
             }
@@ -4971,7 +4971,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     override fun onAvailability(contactId: String, apps: List<String>) {
         remoteApps[contactId] = apps
-        contacts.setRemoteApps(contactId, apps)
+        devices.setRemoteApps(contactId, apps)
         refresh()
         // A queued send may have been waiting for the peer application to
         // start. Tell local apps as soon as the peer app list changes so they
@@ -4989,7 +4989,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     override fun onContactRequested(contactId: String, displayName: String, dropOffer: Boolean) {
         if (dropOffer) incomingDropOffers.add(contactId)
         notifier.notifyRequest(contactId, displayName)
-        log("contact: request from $displayName")
+        log("device: request from $displayName")
         refresh()
     }
 
@@ -4997,40 +4997,40 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         incomingDropOffers.remove(contactId)
         notifier.cancel(contactId)
         if (approved) {
-            personIdOf(contactId)?.let { persons.setBlocked(it, false) }
-            // A newly approved contact is a new pair target. Publish now so a
+            localContactIdOf(contactId)?.let { contacts.setBlocked(it, false) }
+            // A newly approved device is a new pair target. Publish now so a
             // cold connection later does not have to wait for an app restart.
             publishEndpointRecords()
         }
-        log("contact: ${if (approved) "allowed" else "denied"} $contactId")
+        log("device: ${if (approved) "allowed" else "denied"} $contactId")
         refresh()
     }
 
     override fun onContactRemoved(contactId: String) {
-        log("contact: peer $contactId removed this device")
-        val contact = contacts.markRemovedByPeer(contactId) ?: return
+        log("device: peer $contactId removed this device")
+        val device = devices.markRemovedByPeer(contactId) ?: return
         notifier.cancel(contactId)
         forgetPeerLinks(contactId)
         connections.disconnect(contactId, "removed by peer")
-        log("contact: ${contact.displayName} removed this device")
+        log("device: ${device.displayName} removed this device")
         refresh()
     }
 
     override fun onContactNotAContact(contactId: String, reason: String) {
-        val current = contacts.get(contactId) ?: return
+        val current = devices.get(contactId) ?: return
         if (current.keyMismatch) return
-        log("contact: ${current.displayName} rejected connection: $reason")
-        val contact = contacts.markKeyMismatch(contactId) ?: return
+        log("device: ${current.displayName} rejected connection: $reason")
+        val device = devices.markKeyMismatch(contactId) ?: return
         notifier.cancel(contactId)
         forgetPeerLinks(contactId)
         connections.cancelContactRetries(contactId)
-        connections.disconnect(contactId, "not a contact: $reason")
-        log("contact: ${contact.displayName} is not a contact anymore ($reason)")
+        connections.disconnect(contactId, "not added: $reason")
+        log("device: ${device.displayName} is no longer added ($reason)")
         refresh()
     }
 
     /**
-     * Stops everything a former contact was using: its advertised apps, the
+     * Stops everything a removed device was using: its advertised apps, the
      * app links shown to the user, and every open stream.
      */
     private fun forgetPeerLinks(contactId: String) {
@@ -5039,7 +5039,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         streams.values
             .filter { it.contactId == contactId }
             .toList()
-            .forEach { resetStreamHandle(it, "contact removed") }
+            .forEach { resetStreamHandle(it, "device removed") }
     }
 
     override fun onActiveConnectionChanged(
@@ -5246,11 +5246,11 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                                 it.unboundSinceEpochMs > 0L
                         }
                         .forEach {
-                            resetStreamHandle(it, "contact unreachable", notifyApp = !it.state.isLocalClosed)
+                            resetStreamHandle(it, "device unreachable", notifyApp = !it.state.isLocalClosed)
                         }
                     if (streams.values.none { it.contactId == contactId }) {
                         if (connections.find(contactId) == null) {
-                            connections.disconnect(contactId, "contact unreachable")
+                            connections.disconnect(contactId, "device unreachable")
                         }
                         val replacement = connections.find(contactId)
                         connections.setReachability(
@@ -5343,10 +5343,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                                 it.connection == null
                         }
                         .forEach {
-                            resetStreamHandle(it, "contact unreachable", notifyApp = !it.state.isLocalClosed)
+                            resetStreamHandle(it, "device unreachable", notifyApp = !it.state.isLocalClosed)
                         }
                     if (streams.values.none { it.contactId == contactId }) {
-                        connections.disconnect(contactId, "contact unreachable")
+                        connections.disconnect(contactId, "device unreachable")
                     }
                     connections.setReachability(contactId, Reachability.UNREACHABLE)
                 } finally {
@@ -5443,7 +5443,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private fun buildSnapshot(): EngineSnapshot {
         val apps = callbacks.keys.sorted()
         val discoveredIds = discovery.known().mapTo(HashSet()) { it.contactId }
-        val allDevices = contacts.all()
+        val allDevices = devices.all()
         val nearbyBluetoothIds = ble.peers()
             .mapNotNull { peer ->
                 allDevices.firstOrNull {
@@ -5451,114 +5451,114 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 }?.contactId
             }
             .toSet()
-        // Person creation is silent and idempotent, so it is safe to run while
+        // Contact row creation is silent and idempotent, so it is safe to run while
         // building a snapshot. Migrated device fields are cleared once at
-        // startup by migratePersons(), never inside refresh().
-        allDevices.forEach { ensurePerson(it) }
-        val personViews = persons.all().associateBy { it.personId }
-        val contactViews = allDevices.map { contact ->
-            val activeEndpoint = connections.activeEndpoint(contact.contactId)
-            val activePath = connections.activePath(contact.contactId)
-            val activeTransport = connections.activeTransport(contact.contactId)
+        // startup by migrateContacts(), never inside refresh().
+        allDevices.forEach { ensureContact(it) }
+        val contactsById = contacts.all().associateBy { it.localContactId }
+        val deviceViews = allDevices.map { device ->
+            val activeEndpoint = connections.activeEndpoint(device.contactId)
+            val activePath = connections.activePath(device.contactId)
+            val activeTransport = connections.activeTransport(device.contactId)
             if (activePath != null) {
-                contacts.rememberLastPath(
-                    contact.contactId,
+                devices.rememberLastPath(
+                    device.contactId,
                     activePath.kind,
                     activePath.address,
                     activeTransport?.label.orEmpty(),
                 )
             }
-            val personId = contact.personId.ifBlank { contact.contactId }
-            val person = personViews[personId]
-            ContactView(
-                contactId = contact.contactId,
-                displayName = contact.alias.ifBlank { contact.displayName },
-                peerDisplayName = contact.displayName,
-                reachability = connections.currentReachability(contact.contactId),
-                remoteApps = remoteApps[contact.contactId] ?: contact.remoteApps,
-                endpoint = (activeEndpoint ?: contact.lastEndpoint)?.label(),
-                transport = connections.activeTransport(contact.contactId)?.label,
+            val localContactId = device.localContactId.ifBlank { device.contactId }
+            val contactRecord = contactsById[localContactId]
+            DeviceView(
+                contactId = device.contactId,
+                displayName = device.alias.ifBlank { device.displayName },
+                peerDisplayName = device.displayName,
+                reachability = connections.currentReachability(device.contactId),
+                remoteApps = remoteApps[device.contactId] ?: device.remoteApps,
+                endpoint = (activeEndpoint ?: device.lastEndpoint)?.label(),
+                transport = connections.activeTransport(device.contactId)?.label,
                 pathKind = activePath?.kind,
                 pathAddress = activePath?.address,
-                blocked = contact.blocked,
-                addedAtEpochMs = contact.addedAtEpochMs,
-                lastConnectedAtEpochMs = contact.lastConnectedAtEpochMs,
-                nearby = !contact.unpaired && (
-                    contact.contactId in discoveredIds ||
-                        contact.contactId in nearbyBluetoothIds
+                blocked = device.blocked,
+                addedAtEpochMs = device.addedAtEpochMs,
+                lastConnectedAtEpochMs = device.lastConnectedAtEpochMs,
+                nearby = !device.unpaired && (
+                    device.contactId in discoveredIds ||
+                        device.contactId in nearbyBluetoothIds
                     ),
-                approved = contact.approved,
-                pendingIncoming = contact.pendingIncoming,
-                pendingOutgoing = contact.pendingOutgoing,
-                requestQueued = contact.requestQueued,
-                rejected = contact.rejected,
-                removedByPeer = contact.removedByPeer,
-                keyMismatch = contact.keyMismatch,
-                unpaired = contact.unpaired,
-                rotationNotice = contact.rotationNotice,
-                rotationAlerted = contact.rotationAlerted,
-                rotationPill = contact.rotationPill,
-                awaitingMyRotation = contact.awaitingMyRotation,
-                requestedAtEpochMs = contact.requestedAtEpochMs,
-                paths = pathsFor(contact.contactId),
-                lastPath = lastPathFor(contact),
-                phoneContactId = person?.phoneContactId ?: 0L,
-                phoneContactName = person?.phoneContactName.orEmpty(),
-                avatarPath = person?.avatarPath.orEmpty(),
-                avatarOrigin = person?.avatarOrigin.orEmpty(),
-                avatarSyncedHash = person?.avatarSyncedHash.orEmpty(),
-                avatarPhoneHash = person?.avatarPhoneHash.orEmpty(),
-                phonePhotoSetByUs = person?.phonePhotoSetByUs ?: false,
-                deviceKind = DeviceKind.from(contact.deviceKind, contact.displayName),
-                personId = personId,
-                personName = person?.name?.ifBlank { contact.personName }
-                    ?: contact.personName.ifBlank { contact.displayName },
-                dropOffer = contact.contactId in incomingDropOffers,
-                bytesSent = contactBytesSent[contact.contactId]?.get() ?: 0L,
-                bytesReceived = contactBytesReceived[contact.contactId]?.get() ?: 0L,
+                approved = device.approved,
+                pendingIncoming = device.pendingIncoming,
+                pendingOutgoing = device.pendingOutgoing,
+                requestQueued = device.requestQueued,
+                rejected = device.rejected,
+                removedByPeer = device.removedByPeer,
+                keyMismatch = device.keyMismatch,
+                unpaired = device.unpaired,
+                rotationNotice = device.rotationNotice,
+                rotationAlerted = device.rotationAlerted,
+                rotationPill = device.rotationPill,
+                awaitingMyRotation = device.awaitingMyRotation,
+                requestedAtEpochMs = device.requestedAtEpochMs,
+                paths = pathsFor(device.contactId),
+                lastPath = lastPathFor(device),
+                phoneContactId = contactRecord?.phoneContactId ?: 0L,
+                phoneContactName = contactRecord?.phoneContactName.orEmpty(),
+                avatarPath = contactRecord?.avatarPath.orEmpty(),
+                avatarOrigin = contactRecord?.avatarOrigin.orEmpty(),
+                avatarSyncedHash = contactRecord?.avatarSyncedHash.orEmpty(),
+                avatarPhoneHash = contactRecord?.avatarPhoneHash.orEmpty(),
+                phonePhotoSetByUs = contactRecord?.phonePhotoSetByUs ?: false,
+                deviceKind = DeviceKind.from(device.deviceKind, device.displayName),
+                localContactId = localContactId,
+                localContactName = contactRecord?.name?.ifBlank { device.localContactName }
+                    ?: device.localContactName.ifBlank { device.displayName },
+                dropOffer = device.contactId in incomingDropOffers,
+                bytesSent = contactBytesSent[device.contactId]?.get() ?: 0L,
+                bytesReceived = contactBytesReceived[device.contactId]?.get() ?: 0L,
             )
         }
-        val contactGroups = contactViews
-            .groupBy { view -> view.personId.ifBlank { view.contactId } }
-            .map { (personId, devices) ->
-                val person = personViews[personId]
-                val first = devices.first()
-                ContactGroupView(
-                    groupId = personId,
-                    displayName = person?.name?.ifBlank {
-                        devices.firstOrNull { it.personName.isNotBlank() }?.personName
+        val contactViews = deviceViews
+            .groupBy { view -> view.localContactId.ifBlank { view.contactId } }
+            .map { (localContactId, contactDevices) ->
+                val contactRecord = contactsById[localContactId]
+                val first = contactDevices.first()
+                ContactView(
+                    localContactId = localContactId,
+                    displayName = contactRecord?.name?.ifBlank {
+                        contactDevices.firstOrNull { it.localContactName.isNotBlank() }?.localContactName
                             ?: first.displayName
-                    } ?: first.personName.ifBlank { first.displayName },
-                    phoneContactId = person?.phoneContactId ?: 0L,
-                    phoneContactName = person?.phoneContactName.orEmpty(),
-                    avatarPath = person?.avatarPath.orEmpty(),
-                    avatarOrigin = person?.avatarOrigin.orEmpty(),
-                    avatarSyncedHash = person?.avatarSyncedHash.orEmpty(),
-                    avatarPhoneHash = person?.avatarPhoneHash.orEmpty(),
-                    phonePhotoSetByUs = person?.phonePhotoSetByUs ?: false,
-                    devices = devices,
-                    reachability = devices.maxOf { it.reachability },
-                    approved = devices.all { it.approved },
-                    blocked = person?.blocked ?: devices.all { it.blocked },
-                    pendingIncoming = devices.any { it.pendingIncoming },
-                    pendingOutgoing = devices.any { it.pendingOutgoing },
-                    requestQueued = devices.any { it.requestQueued },
-                    rejected = devices.all { it.rejected },
-                    removedByPeer = devices.all { it.removedByPeer },
-                    keyMismatch = devices.all { it.keyMismatch },
-                    unpaired = devices.all { it.unpaired },
-                    awaitingMyRotation = devices.any { it.awaitingMyRotation },
-                    nearby = devices.any { it.nearby },
-                    addedAtEpochMs = devices
+                    } ?: first.localContactName.ifBlank { first.displayName },
+                    phoneContactId = contactRecord?.phoneContactId ?: 0L,
+                    phoneContactName = contactRecord?.phoneContactName.orEmpty(),
+                    avatarPath = contactRecord?.avatarPath.orEmpty(),
+                    avatarOrigin = contactRecord?.avatarOrigin.orEmpty(),
+                    avatarSyncedHash = contactRecord?.avatarSyncedHash.orEmpty(),
+                    avatarPhoneHash = contactRecord?.avatarPhoneHash.orEmpty(),
+                    phonePhotoSetByUs = contactRecord?.phonePhotoSetByUs ?: false,
+                    devices = contactDevices,
+                    reachability = contactDevices.maxOf { it.reachability },
+                    approved = contactDevices.all { it.approved },
+                    blocked = contactRecord?.blocked ?: contactDevices.all { it.blocked },
+                    pendingIncoming = contactDevices.any { it.pendingIncoming },
+                    pendingOutgoing = contactDevices.any { it.pendingOutgoing },
+                    requestQueued = contactDevices.any { it.requestQueued },
+                    rejected = contactDevices.all { it.rejected },
+                    removedByPeer = contactDevices.all { it.removedByPeer },
+                    keyMismatch = contactDevices.all { it.keyMismatch },
+                    unpaired = contactDevices.all { it.unpaired },
+                    awaitingMyRotation = contactDevices.any { it.awaitingMyRotation },
+                    nearby = contactDevices.any { it.nearby },
+                    addedAtEpochMs = contactDevices
                         .map { it.addedAtEpochMs }
                         .filter { it > 0L }
                         .minOrNull() ?: 0L,
-                    lastConnectedAtEpochMs = devices.maxOf { it.lastConnectedAtEpochMs },
-                    commonApps = devices
+                    lastConnectedAtEpochMs = contactDevices.maxOf { it.lastConnectedAtEpochMs },
+                    commonApps = contactDevices
                         .flatMap { it.remoteApps }
                         .distinct()
                         .sorted(),
-                    dropOffer = devices.any { it.dropOffer },
+                    dropOffer = contactDevices.any { it.dropOffer },
                 )
             }
         return EngineSnapshot(
@@ -5566,26 +5566,26 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             displayName = displayName(),
             inviteCode = inviteCode(),
             tcpPort = transport.port,
+            devices = deviceViews,
             contacts = contactViews,
-            contactGroups = contactGroups,
             discovered = if (connectionsSuspended) emptyList() else discovery.known(),
             nearbyVisible = discoverable,
             registeredApps = apps,
             apps = appViews(),
             bluetoothPeers = if (connectionsSuspended) emptyList() else run {
-                val known = contacts.all().associateBy { BleTransport.tagFor(it.publicKey) }
+                val known = devices.all().associateBy { BleTransport.tagFor(it.publicKey) }
                 ble.peers()
                     .sortedByDescending { it.lastSeenEpochMs }
                     .distinctBy { it.tag }
                     .map {
-                        val contact = known[it.tag]
+                        val knownDevice = known[it.tag]
                         BluetoothPeerView(
                             mac = it.mac,
-                            displayName = contact?.alias?.ifBlank { contact.displayName } ?: it.name,
+                            displayName = knownDevice?.alias?.ifBlank { knownDevice.displayName } ?: it.name,
                             psm = it.psm,
                             tag = it.tag,
                             kind = it.kind,
-                            knownContactId = contact?.contactId,
+                            knownContactId = knownDevice?.contactId,
                             rssi = it.rssi,
                         )
                     }
@@ -5602,7 +5602,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             nat = lastNat,
             mithaqDrop = mithaqDrop,
             dropCandidate = dropCandidate,
-            pendingGrouping = pendingGrouping,
+            pendingContactOffer = pendingContactOffer,
             identityLocked = identityLocked,
             connectionsSuspended = connectionsSuspended,
         )
@@ -5613,7 +5613,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         displayName = "",
         inviteCode = "",
         tcpPort = 0,
-        contacts = emptyList(),
+        devices = emptyList(),
         discovered = emptyList(),
         nearbyVisible = true,
         registeredApps = emptyList(),
@@ -5631,7 +5631,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         nat = lastNat,
         mithaqDrop = mithaqDrop,
         dropCandidate = dropCandidate,
-        pendingGrouping = pendingGrouping,
+        pendingContactOffer = pendingContactOffer,
         identityLocked = identityLocked,
         connectionsSuspended = connectionsSuspended,
     )

@@ -12,7 +12,7 @@ import java.nio.file.Files
 class RotationSyncTest {
     private fun dir() = Files.createTempDirectory("mithaq-rotation-sync-test").toFile()
 
-    private fun addPeer(store: ContactStore, identity: Identity): Contact {
+    private fun addPeer(store: DeviceStore, identity: Identity): Device {
         val result = store.add(
             identity.contactId,
             "Peer",
@@ -21,8 +21,8 @@ class RotationSyncTest {
             approved = true,
             signingKey = identity.signingPublicKey,
         )
-        assertTrue(result is AddContactResult.Added)
-        return (result as AddContactResult.Added).contact
+        assertTrue(result is AddDeviceResult.Added)
+        return (result as AddDeviceResult.Added).device
     }
 
     @Test
@@ -46,11 +46,11 @@ class RotationSyncTest {
 
     @Test
     fun failedAttemptsPersistAndDeliveredClearsMetadata() {
-        val source = ContactStore(dir())
+        val source = DeviceStore(dir())
         val peer = Identity.generate()
         val backup = addPeer(source, peer).toBackupJson()
         val directory = dir()
-        val store = ContactStore(directory)
+        val store = DeviceStore(directory)
         store.restoreFromBackup(
             JSONArray().put(backup),
             unpaired = false,
@@ -92,13 +92,13 @@ class RotationSyncTest {
             delays,
         )
 
-        val reloaded = ContactStore(directory).get(peer.contactId)!!
+        val reloaded = DeviceStore(directory).get(peer.contactId)!!
         assertEquals(10, reloaded.myRotationAttempts)
         assertEquals(now, reloaded.myRotationNextAttemptAtEpochMs)
         assertTrue(reloaded.awaitingMyRotation)
 
         store.markMyRotationDelivered(peer.contactId)
-        val delivered = ContactStore(directory).get(peer.contactId)!!
+        val delivered = DeviceStore(directory).get(peer.contactId)!!
         assertFalse(delivered.awaitingMyRotation)
         assertEquals(0, delivered.myRotationAttempts)
         assertEquals(0L, delivered.myRotationNextAttemptAtEpochMs)
@@ -106,7 +106,7 @@ class RotationSyncTest {
 
     @Test
     fun backupDropsRetryScheduleAndRestoreStartsImmediately() {
-        val source = ContactStore(dir())
+        val source = DeviceStore(dir())
         val peer = Identity.generate()
         addPeer(source, peer)
         source.markAllAwaitingMyRotation()
@@ -115,7 +115,7 @@ class RotationSyncTest {
         assertEquals(0, portable.optInt("myRotationAttempts", -1))
         assertEquals(0L, portable.optLong("myRotationNextAttemptAt", -1L))
 
-        val target = ContactStore(dir())
+        val target = DeviceStore(dir())
         target.restoreFromBackup(JSONArray().put(portable), unpaired = false, awaitingMyRotation = true)
         val restored = target.get(peer.contactId)!!
         assertTrue(restored.awaitingMyRotation)
@@ -126,14 +126,14 @@ class RotationSyncTest {
 
     @Test
     fun markAllAwaitingResetsExistingScheduleAndSkipsInactiveContacts() {
-        val store = ContactStore(dir())
+        val store = DeviceStore(dir())
         val active = Identity.generate()
         val blocked = Identity.generate()
         val pending = Identity.generate()
         val activeContact = addPeer(store, active)
         val blockedContact = addPeer(store, blocked)
         store.setBlocked(blockedContact.contactId, true)
-        val source = ContactStore(dir())
+        val source = DeviceStore(dir())
         val pendingBackup = addPeer(source, pending).toBackupJson()
 
         store.markAllAwaitingMyRotation()
@@ -154,10 +154,10 @@ class RotationSyncTest {
 
     @Test
     fun onlyApprovedUnblockedContactsArePending() {
-        val source = ContactStore(dir())
+        val source = DeviceStore(dir())
         val peer = Identity.generate()
         val backup = addPeer(source, peer).toBackupJson()
-        val store = ContactStore(dir())
+        val store = DeviceStore(dir())
         store.restoreFromBackup(
             JSONArray().put(backup),
             unpaired = false,
@@ -178,12 +178,12 @@ class RotationSyncTest {
 
     @Test
     fun deliveryOnlyClearsMatchingContact() {
-        val source = ContactStore(dir())
+        val source = DeviceStore(dir())
         val first = Identity.generate()
         val second = Identity.generate()
         val c1 = addPeer(source, first)
         val c2 = addPeer(source, second)
-        val store = ContactStore(dir())
+        val store = DeviceStore(dir())
         store.restoreFromBackup(
             JSONArray().put(c1.toBackupJson()).put(c2.toBackupJson()),
             unpaired = false,

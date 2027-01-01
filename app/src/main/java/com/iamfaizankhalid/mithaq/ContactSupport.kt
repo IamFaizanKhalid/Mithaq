@@ -61,7 +61,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -142,8 +142,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.iamfaizankhalid.mithaq.core.AppView
 import com.iamfaizankhalid.mithaq.core.ConnectionOptions
 import com.iamfaizankhalid.mithaq.core.PhotoSyncMode
-import com.iamfaizankhalid.mithaq.core.ContactGroupView
 import com.iamfaizankhalid.mithaq.core.ContactView
+import com.iamfaizankhalid.mithaq.core.DeviceView
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.DiagCheck
 import com.iamfaizankhalid.mithaq.core.DiagStatus
@@ -151,7 +151,7 @@ import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.net.NatConfidence
 import com.iamfaizankhalid.mithaq.core.net.StunServer
-import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
@@ -250,10 +250,10 @@ internal fun AddContactDialog(
         scope.launch {
             val result = engine.addByHost(host)
             if (result.added) {
-                onAdded(result.contactId, result.displayName)
+                onAdded(result.deviceId, result.displayName)
             } else {
                 onNotify(result.message)
-                if (result.contactId.isNotEmpty()) onDismiss()
+                if (result.deviceId.isNotEmpty()) onDismiss()
             }
         }
     }
@@ -264,11 +264,11 @@ internal fun AddContactDialog(
             engine.joinWithCode(code)
                 .onSuccess { outcome ->
                     if (outcome.added) {
-                        engine.requestConnection(outcome.contact.contactId)
-                        onAdded(outcome.contact.contactId, outcome.contact.displayName)
+                        engine.requestConnection(outcome.device.contactId)
+                        onAdded(outcome.device.contactId, outcome.device.displayName)
                     } else {
-                        engine.requestConnection(outcome.contact.contactId)
-                        onNotify("${outcome.contact.displayName} is already a contact")
+                        engine.requestConnection(outcome.device.contactId)
+                        onNotify("${outcome.device.displayName} is already a device")
                         onDismiss()
                     }
                 }
@@ -285,11 +285,11 @@ internal fun AddContactDialog(
             scope.launch {
                 engine.joinShareCode(text)
                     .onSuccess { outcome ->
-                        engine.requestConnection(outcome.contact.contactId)
+                        engine.requestConnection(outcome.device.contactId)
                         if (outcome.added) {
-                            onAdded(outcome.contact.contactId, outcome.contact.displayName)
+                            onAdded(outcome.device.contactId, outcome.device.displayName)
                         } else {
-                            onNotify("${outcome.contact.displayName} is already a contact")
+                            onNotify("${outcome.device.displayName} is already a device")
                             onDismiss()
                         }
                     }
@@ -298,17 +298,17 @@ internal fun AddContactDialog(
             }
             return
         }
-        when (val result = engine.addContact(text)) {
-            is AddContactResult.Added -> {
-                engine.requestConnection(result.contact.contactId)
-                onAdded(result.contact.contactId, result.contact.displayName)
+        when (val result = engine.addDevice(text)) {
+            is AddDeviceResult.Added -> {
+                engine.requestConnection(result.device.contactId)
+                onAdded(result.device.contactId, result.device.displayName)
             }
-            is AddContactResult.AlreadyExists -> {
-                engine.requestConnection(result.contact.contactId)
-                onNotify("${result.contact.displayName} is already a contact")
+            is AddDeviceResult.AlreadyExists -> {
+                engine.requestConnection(result.device.contactId)
+                onNotify("${result.device.displayName} is already a device")
                 onDismiss()
             }
-            is AddContactResult.Invalid -> onNotify(result.reason)
+            is AddDeviceResult.Invalid -> onNotify(result.reason)
         }
     }
 
@@ -450,20 +450,20 @@ internal fun isCompleteIpAddress(value: String): Boolean {
 }
 
 /** Describes the live path: "P2P direct via …" or "Via relay: …". */
-internal fun connectionLabel(contact: ContactView): String {
-    if (contact.reachability == Reachability.REACHABLE) {
-        return when (contact.pathKind) {
-            "p2p" -> "P2P direct via ${hostOnly(contact.pathAddress.orEmpty())}"
-            "relay" -> "Via relay: ${relayHost(contact.pathAddress.orEmpty())}"
-            "wifi" -> "Wi-Fi · ${hostOnly(contact.pathAddress.orEmpty())}"
-            "wifi_direct" -> "Wi-Fi Direct · ${hostOnly(contact.pathAddress.orEmpty())}"
-            "bluetooth" -> "Bluetooth · ${contact.pathAddress.orEmpty()}"
-            else -> contact.transport ?: "Connected"
+internal fun connectionLabel(device: DeviceView): String {
+    if (device.reachability == Reachability.REACHABLE) {
+        return when (device.pathKind) {
+            "p2p" -> "P2P direct via ${hostOnly(device.pathAddress.orEmpty())}"
+            "relay" -> "Via relay: ${relayHost(device.pathAddress.orEmpty())}"
+            "wifi" -> "Wi-Fi · ${hostOnly(device.pathAddress.orEmpty())}"
+            "wifi_direct" -> "Wi-Fi Direct · ${hostOnly(device.pathAddress.orEmpty())}"
+            "bluetooth" -> "Bluetooth · ${device.pathAddress.orEmpty()}"
+            else -> device.transport ?: "Connected"
         }
     }
     return when {
-        contact.usesBluetooth() -> "Bluetooth · last used"
-        contact.endpoint != null -> "Last used · ${contact.endpoint}"
+        device.usesBluetooth() -> "Bluetooth · last used"
+        device.endpoint != null -> "Last used · ${device.endpoint}"
         else -> "Not connected yet"
     }
 }
@@ -510,15 +510,15 @@ internal data class NearbyEntry(
     val onAdd: (() -> Unit)?,
 )
 
-internal fun nearbyStatus(contact: ContactView?): String? = when {
-    contact == null -> null
-    contact.pendingIncoming -> "Wants to connect"
-    contact.pendingOutgoing && contact.requestQueued -> "Sending request…"
-    contact.pendingOutgoing -> "Waiting for approval"
-    contact.rejected -> "Request rejected"
-    contact.removedByPeer || contact.keyMismatch -> "Not a contact"
-    contact.blocked -> "Blocked"
-    else -> "Already a contact"
+internal fun nearbyStatus(device: DeviceView?): String? = when {
+    device == null -> null
+    device.pendingIncoming -> "Wants to connect"
+    device.pendingOutgoing && device.requestQueued -> "Sending request…"
+    device.pendingOutgoing -> "Waiting for approval"
+    device.rejected -> "Request rejected"
+    device.removedByPeer || device.keyMismatch -> "Not added"
+    device.blocked -> "Blocked"
+    else -> "Already added"
 }
 
 @Composable
@@ -542,7 +542,7 @@ internal fun NearbySection(
     val seenBluetoothTags = mutableSetOf<String>()
     val entries = buildList {
         nearby.forEach { peer ->
-            val existing = state.contacts.firstOrNull { it.contactId == peer.contactId }
+            val existing = state.devices.firstOrNull { it.contactId == peer.contactId }
                 ?.takeIf { it.isKnownOrRequesting() }
             add(
                 NearbyEntry(
@@ -576,7 +576,7 @@ internal fun NearbySection(
                 return@forEach
             }
             if (!seenBluetoothTags.add(peer.tag)) return@forEach
-            val known = state.contacts.firstOrNull { it.contactId == peer.knownContactId }
+            val known = state.devices.firstOrNull { it.contactId == peer.knownContactId }
                 ?.takeIf { it.isKnownOrRequesting() }
             add(
                 NearbyEntry(
@@ -592,7 +592,7 @@ internal fun NearbySection(
                             scope.launch {
                                 val result = engine.addBluetoothPeer(peer.tag)
                                 if (result.added) {
-                                    onAdded(result.contactId, result.displayName)
+                                    onAdded(result.deviceId, result.displayName)
                                 } else {
                                     onNotify(result.message)
                                 }
@@ -715,90 +715,37 @@ internal fun PeerAddRow(
 
 internal val bluetoothAddress = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 
-internal fun ContactView.usesBluetooth(): Boolean =
+internal fun DeviceView.usesBluetooth(): Boolean =
     endpoint?.substringBeforeLast(":")?.let { bluetoothAddress.matches(it) } == true
 
 /** Identity changes are shown as a pill next to the name, never as connection status. */
-internal val ContactView.showsIdChangedPill: Boolean
+internal val DeviceView.showsIdChangedPill: Boolean
     get() = rotationNotice != null || rotationPill
 
-internal val ContactGroupView.showsIdChangedPill: Boolean
+internal val ContactView.showsIdChangedPill: Boolean
     get() = devices.any { it.showsIdChangedPill }
 
 /** True until the peer confirms it learned our identity after a restore. */
-internal val ContactView.showsNotSyncedPill: Boolean
+internal val DeviceView.showsNotSyncedPill: Boolean
     get() = awaitingMyRotation
 
-internal val ContactGroupView.showsNotSyncedPill: Boolean
+internal val ContactView.showsNotSyncedPill: Boolean
     get() = awaitingMyRotation || devices.any { it.showsNotSyncedPill }
 
-internal fun contactGroupStatus(group: ContactGroupView): String {
-    val deviceCount = group.devices.size
+internal fun contactStatus(contact: ContactView): String {
+    val deviceCount = contact.devices.size
     val prefix = if (deviceCount > 1) "$deviceCount devices · " else ""
     return prefix + when {
-        group.unpaired -> "Not connected — pair to connect"
-        group.pendingIncoming -> "Wants to connect"
-        group.pendingOutgoing && group.requestQueued -> "Sending request…"
-        group.pendingOutgoing -> "Waiting for approval"
-        group.rejected -> "Request rejected"
-        group.removedByPeer || group.keyMismatch -> "Not a contact"
-        group.blocked -> "Blocked"
-        group.nearby && group.reachability == Reachability.UNKNOWN -> "Nearby"
-        else -> statusLabel(group.reachability)
+        contact.unpaired -> "Not connected — pair to connect"
+        contact.pendingIncoming -> "Wants to connect"
+        contact.pendingOutgoing && contact.requestQueued -> "Sending request…"
+        contact.pendingOutgoing -> "Waiting for approval"
+        contact.rejected -> "Request rejected"
+        contact.removedByPeer || contact.keyMismatch -> "Not added"
+        contact.blocked -> "Blocked"
+        contact.nearby && contact.reachability == Reachability.UNKNOWN -> "Nearby"
+        else -> statusLabel(contact.reachability)
     }
-}
-
-@Composable
-internal fun contactGroupStatusColor(group: ContactGroupView): Color = when {
-    group.unpaired -> MaterialTheme.colorScheme.outline
-    group.pendingIncoming -> MaterialTheme.colorScheme.error
-    group.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
-    group.rejected -> MaterialTheme.colorScheme.error
-    group.removedByPeer || group.keyMismatch -> MaterialTheme.colorScheme.outline
-    group.blocked -> MaterialTheme.colorScheme.outline
-    else -> statusColor(group.reachability)
-}
-
-internal fun contactStatus(contact: ContactView): String = when {
-    contact.unpaired -> "Not connected — pair to connect"
-    contact.pendingIncoming -> "Wants to connect"
-    contact.pendingOutgoing && contact.requestQueued -> "Sending request…"
-    contact.pendingOutgoing -> "Waiting for approval"
-    contact.rejected -> "Request rejected"
-    contact.removedByPeer || contact.keyMismatch -> "Not a contact"
-    contact.blocked -> "Blocked"
-    contact.nearby && contact.reachability == Reachability.UNKNOWN -> "Nearby"
-    else -> statusLabel(contact.reachability)
-}
-
-/**
- * A device only belongs in the contact book once the user has allowed it, or
- * when this device started the request itself. Incoming requests and declined
- * requests stay in the request queue instead of masquerading as contacts.
- */
-internal fun ContactView.isInContactBook(): Boolean =
-    unpaired || approved || pendingOutgoing || rejected || removedByPeer || keyMismatch ||
-        (blocked && !pendingIncoming)
-
-internal fun ContactGroupView.isInContactBook(): Boolean =
-    unpaired || approved || pendingOutgoing || rejected || removedByPeer || keyMismatch ||
-        (blocked && !pendingIncoming) ||
-        devices.any { it.isInContactBook() }
-
-/** Also true while the peer is waiting for our answer, so Nearby can say so. */
-internal fun ContactView.isKnownOrRequesting(): Boolean =
-    isInContactBook() || pendingIncoming
-
-internal fun approvalLabel(contact: ContactView): String = when {
-    contact.unpaired -> "Restored from backup — pair to connect"
-    contact.pendingIncoming -> "Waiting for you"
-    contact.pendingOutgoing -> "Waiting for them"
-    contact.rejected -> "Request rejected"
-    contact.removedByPeer -> "Removed by them"
-    contact.keyMismatch -> "Key mismatch — remove and pair again"
-    contact.blocked -> "Blocked"
-    contact.approved -> "Allowed"
-    else -> "Not approved"
 }
 
 @Composable
@@ -810,6 +757,59 @@ internal fun contactStatusColor(contact: ContactView): Color = when {
     contact.removedByPeer || contact.keyMismatch -> MaterialTheme.colorScheme.outline
     contact.blocked -> MaterialTheme.colorScheme.outline
     else -> statusColor(contact.reachability)
+}
+
+internal fun contactStatus(device: DeviceView): String = when {
+    device.unpaired -> "Not connected — pair to connect"
+    device.pendingIncoming -> "Wants to connect"
+    device.pendingOutgoing && device.requestQueued -> "Sending request…"
+    device.pendingOutgoing -> "Waiting for approval"
+    device.rejected -> "Request rejected"
+    device.removedByPeer || device.keyMismatch -> "Not added"
+    device.blocked -> "Blocked"
+    device.nearby && device.reachability == Reachability.UNKNOWN -> "Nearby"
+    else -> statusLabel(device.reachability)
+}
+
+/**
+ * A device only belongs in the contact book once the user has allowed it, or
+ * when this device started the request itself. Incoming requests and declined
+ * requests stay in the request queue instead of masquerading as contacts.
+ */
+internal fun DeviceView.isInContactBook(): Boolean =
+    unpaired || approved || pendingOutgoing || rejected || removedByPeer || keyMismatch ||
+        (blocked && !pendingIncoming)
+
+internal fun ContactView.isInContactBook(): Boolean =
+    unpaired || approved || pendingOutgoing || rejected || removedByPeer || keyMismatch ||
+        (blocked && !pendingIncoming) ||
+        devices.any { it.isInContactBook() }
+
+/** Also true while the peer is waiting for our answer, so Nearby can say so. */
+internal fun DeviceView.isKnownOrRequesting(): Boolean =
+    isInContactBook() || pendingIncoming
+
+internal fun approvalLabel(device: DeviceView): String = when {
+    device.unpaired -> "Restored from backup — pair to connect"
+    device.pendingIncoming -> "Waiting for you"
+    device.pendingOutgoing -> "Waiting for them"
+    device.rejected -> "Request rejected"
+    device.removedByPeer -> "Removed by them"
+    device.keyMismatch -> "Key mismatch — remove and pair again"
+    device.blocked -> "Blocked"
+    device.approved -> "Allowed"
+    else -> "Not approved"
+}
+
+@Composable
+internal fun contactStatusColor(device: DeviceView): Color = when {
+    device.unpaired -> MaterialTheme.colorScheme.outline
+    device.pendingIncoming -> MaterialTheme.colorScheme.error
+    device.pendingOutgoing -> MaterialTheme.colorScheme.tertiary
+    device.rejected -> MaterialTheme.colorScheme.error
+    device.removedByPeer || device.keyMismatch -> MaterialTheme.colorScheme.outline
+    device.blocked -> MaterialTheme.colorScheme.outline
+    else -> statusColor(device.reachability)
 }
 
 internal fun statusLabel(code: Int): String = when (code) {

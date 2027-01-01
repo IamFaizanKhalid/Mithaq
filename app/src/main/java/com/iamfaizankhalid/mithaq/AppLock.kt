@@ -120,7 +120,7 @@ object AppLock {
             .putInt(KEY_ITERATIONS, ITERATIONS)
             .apply()
         pinSetState.value = true
-        // The person setting the PIN is already inside the app.
+        // The user setting the PIN is already inside the app.
         unlockedState.value = true
         return true
     }

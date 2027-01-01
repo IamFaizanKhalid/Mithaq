@@ -14,7 +14,7 @@ import javax.crypto.spec.SecretKeySpec
  * Portable Mithaq backup. A bundle holds any combination of:
  *
  *  - identity key pairs (the current X25519/Ed25519 pair plus any earlier
- *    pair still needed by an unsynced contact) and display name,
+ *    pair still needed by an unsynced device) and display name,
  *  - contacts (portable address-book entries with their public keys and, for
  *    contacts not synced yet, the local identity key they last connected with),
  *  - settings (Mithaq-owned settings plus the per-app access policy: approved

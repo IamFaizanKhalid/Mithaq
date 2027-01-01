@@ -41,7 +41,7 @@ import kotlin.coroutines.resume
  * NAN needs no shared access point and no Wi-Fi Direct group, and it does not
  * show a system invitation. Peers publish their ContactID and TCP port, then
  * create a NAN data path with a passphrase both sides derive from the two
- * contact ids. Once the path exists it is an ordinary IPv6 TCP connection, so
+ * device ids. Once the path exists it is an ordinary IPv6 TCP connection, so
  * the Noise handshake and stream layer stay unchanged.
  *
  * NAN is optional: if the chip, permission or Wi-Fi radio is missing the

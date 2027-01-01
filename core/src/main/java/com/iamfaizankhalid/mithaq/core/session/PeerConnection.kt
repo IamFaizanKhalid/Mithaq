@@ -52,23 +52,23 @@ interface PeerConnectionHost {
     fun onLog(message: String)
 
     /**
-     * A contact proved this identity was moved to a newer device. The old
+     * A device proved this identity was moved to a newer device. The old
      * installation must stop using the superseded identity.
      */
     fun onIdentitySuperseded() = Unit
 
-    /** An authenticated peer asked to become a contact. */
+    /** An authenticated peer asked to become a device. */
     fun onContactRequest(connection: PeerConnection, payload: ByteArray) = Unit
 
-    /** The peer answered a contact request. */
+    /** The peer answered a device request. */
     fun onContactResponse(connection: PeerConnection, payload: ByteArray) = Unit
 
-    /** The peer removed this device from its own contact book. */
+    /** The peer removed this device from its own device book. */
     fun onContactRemoved(contactId: String) = Unit
 
     /**
      * The peer explicitly refused our handshake with a key mismatch or
-     * "not a contact" reason, so the contact must stop being dialled.
+     * "not a device" wire reason, so the device must stop being dialled.
      */
     fun onContactNotAContact(contactId: String, reason: String) = Unit
 
@@ -83,7 +83,7 @@ interface PeerConnectionHost {
     ) = Unit
 
     /**
-     * A MithaqDrop offer arrived. Called before the pending contact is stored,
+     * A MithaqDrop offer arrived. Called before the pending device is stored,
      * so the very first snapshot already knows the request came from a phone
      * held close.
      */
@@ -100,7 +100,7 @@ interface PeerConnectionHost {
 }
 
 /**
- * One authenticated Noise connection to one contact, carrying multiplexed
+ * One authenticated Noise connection to one device, carrying multiplexed
  * virtual streams. It never inspects application payloads.
  */
 enum class PeerTransport(val rank: Int, val label: String, val internet: Boolean = false) {

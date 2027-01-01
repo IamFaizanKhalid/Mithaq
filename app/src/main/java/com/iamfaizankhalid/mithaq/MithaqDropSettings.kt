@@ -100,7 +100,7 @@ internal fun MithaqDropSettingsScreen(
         ) {
             item {
                 Text(
-                    "Hold two phones close to share a contact. Both people confirm before " +
+                    "Hold two phones close to share a contact. Both devices confirm before " +
                         "anything is shared.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

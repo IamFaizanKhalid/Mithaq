@@ -5,8 +5,8 @@ package com.iamfaizankhalid.mithaq.core.identity
  *
  * When [publicKey] differs from the Noise static key that authenticated this
  * handshake, the sender restored from a backup and connected with the old key
- * the contact already trusted. That authenticated connection is what lets the
- * contact accept the new key; no key-rotation chain or extra signature is
+ * the device already trusted. That authenticated connection is what lets the
+ * device accept the new key; no key-rotation chain or extra signature is
  * needed. [signingKey] is the sender's current Ed25519 public key.
  */
 data class IdentityHandshake(

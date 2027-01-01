@@ -1,16 +1,16 @@
 package com.iamfaizankhalid.mithaq.core.session
 
-import com.iamfaizankhalid.mithaq.core.contacts.Contact
-import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.contacts.Device
+import com.iamfaizankhalid.mithaq.core.contacts.DeviceStore
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.identity.IdentityHandshake
 
-/** Outcome of checking an inbound handshake against a known contact. */
+/** Outcome of checking an inbound handshake against a known device. */
 internal data class InboundIdentityDecision(
     val accepted: Boolean,
     val contactId: String,
     val signingKey: ByteArray?,
-    /** The offered key is an old key this contact has already replaced. */
+    /** The offered key is an old key this device has already replaced. */
     val retiredKey: Boolean = false,
 )
 
@@ -20,9 +20,9 @@ internal data class InboundIdentityDecision(
  * by one transport while rejected by another.
  */
 internal object InboundIdentity {
-    fun acceptKnownContact(
-        contacts: ContactStore,
-        contact: Contact,
+    fun acceptKnownDevice(
+        devices: DeviceStore,
+        device: Device,
         initiatorId: String,
         remoteKey: ByteArray,
         handshake: IdentityHandshake?,
@@ -30,38 +30,38 @@ internal object InboundIdentity {
     ): InboundIdentityDecision {
         val offeredPublicKey = handshake?.publicKey
         val offeredSigningKey = handshake?.signingKey
-        val currentId = contact.contactId
-        val currentSigning = contact.signingKey
+        val currentId = device.contactId
+        val currentSigning = device.signingKey
 
-        if (remoteKey.contentEquals(contact.publicKey)) {
+        if (remoteKey.contentEquals(device.publicKey)) {
             // A restored device dials once with the key we already saved and
             // announces its new key in the handshake payload. The connection
             // authenticated with the trusted old key is what lets us accept it.
             if (offeredPublicKey != null &&
-                !offeredPublicKey.contentEquals(contact.publicKey)
+                !offeredPublicKey.contentEquals(device.publicKey)
             ) {
                 if (offeredSigningKey == null || offeredSigningKey.size != 32) {
-                    log("identity: ${contact.displayName} announced a new key without a signing key")
+                    log("identity: ${device.displayName} announced a new key without a signing key")
                     return InboundIdentityDecision(
                         accepted = false,
                         contactId = currentId,
                         signingKey = currentSigning,
                     )
                 }
-                val updated = contacts.applyKeyChange(
-                    knownContactId = contact.contactId,
+                val updated = devices.applyKeyChange(
+                    knownContactId = device.contactId,
                     newPublicKey = offeredPublicKey,
                     newSigningKey = offeredSigningKey,
                 )
                 if (updated == null) {
-                    log("identity: could not apply a new key for ${contact.displayName}")
+                    log("identity: could not apply a new key for ${device.displayName}")
                     return InboundIdentityDecision(
                         accepted = false,
                         contactId = currentId,
                         signingKey = currentSigning,
                     )
                 }
-                log("identity: ${contact.displayName} announced a new key over the old key")
+                log("identity: ${device.displayName} announced a new key over the old key")
                 return InboundIdentityDecision(
                     accepted = true,
                     contactId = updated.contactId,
@@ -75,7 +75,7 @@ internal object InboundIdentity {
                     signingKey = currentSigning,
                 )
                 currentSigning == null -> {
-                    contacts.setSigningKey(contact.contactId, offeredSigningKey)
+                    devices.setSigningKey(device.contactId, offeredSigningKey)
                     InboundIdentityDecision(
                         accepted = true,
                         contactId = currentId,
@@ -95,8 +95,8 @@ internal object InboundIdentity {
             }
         }
 
-        if (contact.previousKeys.any { it.publicKey.contentEquals(remoteKey) }) {
-            log("identity: rejected old key for ${contact.displayName}")
+        if (device.previousKeys.any { it.publicKey.contentEquals(remoteKey) }) {
+            log("identity: rejected old key for ${device.displayName}")
             return InboundIdentityDecision(
                 accepted = false,
                 contactId = currentId,

@@ -48,7 +48,7 @@ internal val DIAGNOSTIC_PLAN: List<Pair<String, String>> = listOf(
     "Reachability" to "UDP reachability",
     "Reachability" to "Router behaviour",
     "This device" to "Identity",
-    "This device" to "Contacts",
+    "This device" to "Devices",
 )
 
 /** Round-trip time to the rendezvous endpoint, or null when it failed. */

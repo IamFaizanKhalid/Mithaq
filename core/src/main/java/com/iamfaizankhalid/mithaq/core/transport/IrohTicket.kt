@@ -54,7 +54,7 @@ internal object IrohTicket {
     /**
      * Keeps only relays in [selected] on a stored ticket. A peer's ticket or
      * an older saved ticket may name relays this device has since unchecked;
-     * those must not stay in the contact book where a fallback could pick
+     * those must not stay in the device book where a fallback could pick
      * them up.
      */
     fun retainRelays(ticket: String, selected: List<String>): String {

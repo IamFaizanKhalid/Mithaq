@@ -14,9 +14,9 @@ import java.io.OutputStream
  * Noise IK over an ordered byte channel.
  *
  * Suite: Noise_IK_25519_ChaChaPoly_BLAKE2s. The static key is the Mithaq
- * identity key; the remote static is pinned from the contact book. The handshake
+ * identity key; the remote static is pinned from the device book. The handshake
  * payload carries the sender's current public keys so a restored device can
- * announce its new key over a connection authenticated with the key the contact
+ * announce its new key over a connection authenticated with the key the device
  * already knew. No custom handshake, key derivation or cipher is introduced here.
  */
 object Noise {
@@ -105,7 +105,7 @@ object Noise {
     /**
      * Reads msg1, derives the initiator static key from it, then writes msg2.
      * [acceptRemote] receives the revealed static key and the msg1 payload;
-     * it must verify that the key belongs to the claimed contact before the
+     * it must verify that the key belongs to the claimed device before the
      * caller trusts or routes the connection. It returns null to accept or a
      * [HandshakeRejection] to refuse; the reason is written inside msg2,
      * authenticated by this responder's static key, before the handshake ends.

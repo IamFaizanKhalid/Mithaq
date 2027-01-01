@@ -32,9 +32,9 @@ object ContactPhotos {
         val changed: Boolean,
     )
 
-    /** Person-level photo state. Device contact-photo fields are legacy only. */
+    /** Contact-level photo state. Device contact-photo fields are legacy only. */
     data class Target(
-        val personId: String,
+        val localContactId: String,
         val phoneContactId: Long,
         val avatarPath: String,
         val avatarOrigin: String,
@@ -73,7 +73,7 @@ object ContactPhotos {
                     val removedHere = origin == "removed" && phoneHash == phonePrev
                     val phoneChanged = phoneHash != phonePrev
                     if (!removedHere && (mithaqBytes == null || phoneChanged)) {
-                        path = saveImported(context, target.personId, target.avatarPath, phoneBytes)
+                        path = saveImported(context, target.localContactId, target.avatarPath, phoneBytes)
                         origin = "phone"
                         synced = phoneHash!!
                         phonePrev = phoneHash
@@ -110,7 +110,7 @@ object ContactPhotos {
 
                     mithaqBytes == null && phoneBytes != null -> {
                         if (!removedHere) {
-                            path = saveImported(context, target.personId, target.avatarPath, phoneBytes)
+                            path = saveImported(context, target.localContactId, target.avatarPath, phoneBytes)
                             origin = "phone"
                             synced = phoneHash!!
                             phonePrev = phoneHash
@@ -138,7 +138,7 @@ object ContactPhotos {
                     }
 
                     phoneChanged && !mithaqChanged -> {
-                        path = saveImported(context, target.personId, target.avatarPath, phoneBytes!!)
+                        path = saveImported(context, target.localContactId, target.avatarPath, phoneBytes!!)
                         origin = "phone"
                         synced = phoneHash!!
                         phonePrev = phoneHash
@@ -158,7 +158,7 @@ object ContactPhotos {
 
                     phoneChanged && mithaqChanged -> {
                         // Both changed independently; the phonebook wins.
-                        path = saveImported(context, target.personId, target.avatarPath, phoneBytes!!)
+                        path = saveImported(context, target.localContactId, target.avatarPath, phoneBytes!!)
                         origin = "phone"
                         synced = phoneHash!!
                         phonePrev = phoneHash
@@ -181,14 +181,14 @@ object ContactPhotos {
      */
     fun importFromPhone(
         context: Context,
-        personId: String,
+        localContactId: String,
         previousPath: String,
         phoneContactId: Long,
     ): Sync? = runCatching {
         if (phoneContactId == 0L) return null
         val bytes = readPhonePhoto(context, phoneContactId) ?: return null
         val hash = bytes.sha256()
-        val path = saveImported(context, personId, previousPath, bytes)
+        val path = saveImported(context, localContactId, previousPath, bytes)
         Sync(
             path = path,
             origin = "phone",

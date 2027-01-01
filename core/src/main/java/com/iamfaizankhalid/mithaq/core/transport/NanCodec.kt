@@ -8,7 +8,7 @@ data class NanPeerInfo(val contactId: String, val port: Int, val name: String)
 /**
  * Wi-Fi Aware service payloads. A NAN service-specific information field is
  * at most 255 bytes, so the record stays deliberately small and text-based.
- * The contact id is the identity proof; the port only says where to dial after
+ * The device id is the identity proof; the port only says where to dial after
  * the data path exists.
  */
 object NanCodec {
@@ -67,7 +67,7 @@ object NanCodec {
 }
 
 /**
- * A pre-shared key both sides derive from the two contact ids. Wi-Fi Aware
+ * A pre-shared key both sides derive from the two device ids. Wi-Fi Aware
  * needs a passphrase of 8 to 63 characters; the sorted pair makes the value
  * stable no matter who dials, and the Noise handshake still authenticates the
  * peer afterwards.
@@ -75,7 +75,7 @@ object NanCodec {
 object NanPsk {
     fun derive(localContactId: String, remoteContactId: String): String {
         if (localContactId.isBlank() || remoteContactId.isBlank() || localContactId == remoteContactId) {
-            throw IllegalArgumentException("Two different contact ids are required")
+            throw IllegalArgumentException("Two different device ids are required")
         }
         val material = listOf(localContactId, remoteContactId).sorted().joinToString("|")
         val digest = MessageDigest.getInstance("SHA-256").digest(material.toByteArray(Charsets.UTF_8))

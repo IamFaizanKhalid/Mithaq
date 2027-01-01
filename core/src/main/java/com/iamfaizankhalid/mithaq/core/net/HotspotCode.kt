@@ -7,7 +7,7 @@ import org.json.JSONObject
 /**
  * A QR-sized invitation to join this device's local hotspot. It carries the
  * hotspot credentials and the usual identity fields, so scanning it both joins
- * the network and starts the normal contact request.
+ * the network and starts the normal device request.
  */
 data class HotspotInvite(
     val ssid: String,

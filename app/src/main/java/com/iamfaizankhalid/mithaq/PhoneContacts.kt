@@ -346,7 +346,7 @@ object PhoneContacts {
     fun displayName(context: Context, contactId: Long): String? = nameOf(context, contactId)
 
     /**
-     * Writes a person's name onto a linked phone contact. Only the structured
+     * Writes a contact's name onto a linked phone contact. Only the structured
      * name row is touched, so numbers, photos and notes stay intact.
      */
     fun rename(context: Context, contactId: Long, newName: String): Boolean = runCatching {

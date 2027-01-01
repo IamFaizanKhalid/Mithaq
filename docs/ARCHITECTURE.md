@@ -44,7 +44,7 @@ process-wide singleton shared by the UI and the bound service.
 
 ### Identity and restore
 
-Mithaq follows a "phone number" model: a person has one stable identity that
+Mithaq follows a "phone number" model: a device has one stable identity that
 is active on only one device at a time. There is no Mithaq-hosted server and
 no root/device split.
 
@@ -185,7 +185,7 @@ no root/device split.
   dependent-app blobs; app access policy is part of Settings, while the v1
   backup/restore UI does not expose dependent-app settings until real blobs
   exist.
-- "My devices" is deferred; if added later it will be a local grouping of
+- "My devices" is deferred; if added later it will be a local set of
   separate identities, not one identity shared across devices.
 
 ### Discovery
@@ -635,11 +635,11 @@ responder one DH. Mithaq therefore rejects it cheaply:
 - **Add contact** lists Nearby first, then other ways to add: a local IP
   address (subnet prefix prefilled), a 6-character pairing code, or an invite
   code. The QR scanner accepts invite codes, local-hotspot codes and identity
-  QR codes. After a device is added on either phone, an optional grouping step
+  QR codes. After a device is added on either phone, an optional contact step
   can keep it as its own contact, file it under an existing contact, give it a
   new contact name, or **Link phone contact** to attach a phonebook contact.
-  Linking renames the person to the phone contact name, stores the public key
-  of every device in that person on the phone contact as one custom data row
+  Linking renames the contact to the phone contact name, stores the public key
+  of every device in that contact on the phone contact as one custom data row
   per device (like several numbers on one contact), and imports its photo
   immediately. The device rows use a stable MIME type shared by debug and
   release builds, so they do not depend on the local app ID or identity.

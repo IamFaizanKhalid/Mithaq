@@ -1,7 +1,7 @@
 package com.iamfaizankhalid.mithaq.core.security
 
 /**
- * Admission control for new contact requests.
+ * Admission control for new device requests.
  *
  * The Noise handshake already proves that a requester owns the key behind its
  * ContactID. This guard bounds the remaining damage from a script that creates

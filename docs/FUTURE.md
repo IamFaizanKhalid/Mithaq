@@ -501,12 +501,12 @@ identity and must be reconciled before implementation.
 
 ### Goal
 
-Let one person group their own devices (phone, tablet, second phone) as a
+Let one user keep their own devices (phone, tablet, second phone) as a
 trusted set, visible to each other and optionally to apps. Contacts stay as
-they are; a device in **My devices** is your hardware, not a person you talk
+they are; a device in **My devices** is your hardware, not a contact you talk
 to.
 
-Distinct from a **person**: a person is a local grouping of devices you talk
+Distinct from a **contact**: a contact is a local set of devices you talk
 to and is never shared. My devices is a shared membership that every member
 sees. Devices in My devices are hidden from the Contacts list and shown in
 Settings → Identity → My devices, with the current device pinned and not
@@ -551,7 +551,7 @@ device. Whichever side proposes, the other accepts:
 
 ### Roster
 
-One random `groupId` per identity, created at the first My-devices pairing. A
+One random `rosterId` per identity, created at the first My-devices pairing. A
 signed roster is the member list plus what a member needs to reach the others:
 
 ```
@@ -571,7 +571,7 @@ they change.
 
 Removing a device from My devices **revokes membership and reverts it to a
 normal contact**; it is not deleted. The contact record keeps tickets and
-reachability, and its person/photo/phone link is preserved if other devices
+reachability, and its contact/photo/phone link is preserved if other devices
 remain.
 
 Deletion does not propagate on its own, so a removal is recorded as a signed
@@ -615,13 +615,13 @@ for three; step 4 opens it to apps.
 Later task, not part of the first version. Members would replicate their
 contact book over the same authenticated roster channel:
 
-- sync: contact id and public key (verified hash), display name/alias, person
-  grouping, blocked state, added time, app list;
+- sync: device id and public key (verified hash), display name/alias, contact
+  assignment, blocked state, added time, app list;
 - do not sync: tickets/endpoints (per-device network facts), pending or
   rejected requests, `removedByPeer`, phone-contact ids, avatars;
 - per-field last-write-wins with a monotonic counter, signed tombstones for
   deletions;
-- person grouping travels as name + member set; local person ids are
+- contact assignment travels as name + member set; local contact ids are
   regenerated and never shared.
 
 Keep the roster entries carrying public key + ticket so contact sync can be
@@ -680,54 +680,54 @@ Permissions:
 - App requesting a new permission is prompted again.
 - Removed permission returns empty instead of throwing.
 
-## Contact groups (Close friends and custom groups)
+## Contact labels (Close friends and custom labels)
 
 **Status:** design note only, post-v1. Not implemented and not approved.
-Related: My devices is a separate owner-device trust group, not a contact
+Related: My devices is a separate owner-device trust set, not a contact
 label.
 
 ### Goal
 
 Let the user organize approved contacts into local labels such as Family,
-Friends, Work or Study. The only pre-created group is **Close friends**;
-every other group is created by the user and can be renamed or deleted.
-Groups are local-only by default and are not advertised to contacts.
+Friends, Work or Study. The only pre-created label is **Close friends**;
+every other label is created by the user and can be renamed or deleted.
+Labels are local-only by default and are not advertised to contacts.
 
 ### Model
 
-- A contact/person can belong to any number of groups.
-- **Close friends** starts as the single built-in group; membership is local.
-- Custom groups can be added, renamed, reordered and removed. Removing a
-  custom group removes only the label, never the contacts themselves.
-- Group membership sits above the existing local person/device grouping:
-  `Person -> groups`.
-- Group labels are local organization. Sharing a label with the other person
+- A contact can belong to any number of labels.
+- **Close friends** starts as the single built-in label; membership is local.
+- Custom labels can be added, renamed, reordered and removed. Removing a
+  custom label removes only the label, never the contacts themselves.
+- Label membership sits above the existing contact/device model:
+  `Contact -> labels`.
+- Label names are local organization. Sharing a label with another contact
   requires a separate explicit action and is not part of the first slice.
-- Existing app grants and future P2P server grants may later target a group,
-  but group membership changes must show any permission consequence before
-  applying. Removing someone from a group revokes group-based access
+- Existing app grants and future P2P server grants may later target a label,
+  but label membership changes must show any permission consequence before
+  applying. Removing a contact from a label revokes label-based access
   immediately.
 
 ### Open questions
 
-- Should any group be synced between the user's own devices through My
+- Should any label be synced between the user's own devices through My
   devices? If so, which device wins on conflicting memberships?
-- Should group-based app/service permissions be allowed in the first slice,
-  or should groups remain organization-only until permissions are redesigned?
-- Should a contact removal automatically clear every group membership, and
-  should group counts include pending requests?
-- What should happen when a person has multiple devices and only one device is
-  in a group (recommended: groups target the whole person, not one device)?
+- Should label-based app/service permissions be allowed in the first slice,
+  or should labels remain organization-only until permissions are redesigned?
+- Should a contact removal automatically clear every label membership, and
+  should label counts include pending requests?
+- What should happen when a contact has multiple devices and only one device is
+  in a label (recommended: labels target the whole contact, not one device)?
 
 ### Testing plan (when implemented)
 
 - Close friends exists by default and cannot be deleted.
-- Creating, renaming and deleting custom groups leaves contacts intact.
-- A person can be in multiple groups; removing from one group keeps other
+- Creating, renaming and deleting custom labels leaves contacts intact.
+- A contact can have multiple labels; removing one label keeps other
   memberships.
-- Removing a contact clears its memberships; re-adding starts with no groups.
-- If group permissions are enabled, removing a member revokes access
-  immediately and shows the affected access before saving the change.
+- Removing a contact clears its memberships; re-adding starts with no labels.
+- If label permissions are enabled, removing a contact from a label revokes
+  access immediately and shows the affected access before saving the change.
 
 ## MithaqDrop (nearby sharing)
 

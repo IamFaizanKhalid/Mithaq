@@ -10,7 +10,7 @@ import com.iamfaizankhalid.mithaq.core.util.sha256
  *  - a replay cache of raw msg1 hashes that keeps the full ten-minute window
  *    (no early eviction) and refuses new entries instead of dropping unexpired
  *    ones ([Decision.CACHE_FULL]);
- *  - token buckets per contact (5/min) and globally (30/min).
+ *  - token buckets per device (5/min) and globally (30/min).
  *
  * A Noise handshake cannot be *completed* from replayed bytes because the
  * initiator's ephemeral private key is never on the wire, but replaying msg1

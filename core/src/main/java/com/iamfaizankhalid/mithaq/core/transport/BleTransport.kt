@@ -99,7 +99,7 @@ class BleTransport(private val context: Context, private val log: (String) -> Un
 
     /**
      * Discovery only needs to be fast while somebody is actually looking at
-     * Mithaq (adding a contact) or while a dial is in progress. A screen that
+     * Mithaq (adding a device) or while a dial is in progress. A screen that
      * is merely on, with another app in front, is background.
      */
     @Volatile private var uiVisible = false

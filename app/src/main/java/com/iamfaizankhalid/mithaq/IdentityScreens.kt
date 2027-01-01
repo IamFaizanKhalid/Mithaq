@@ -62,7 +62,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -145,8 +145,8 @@ import com.iamfaizankhalid.mithaq.core.AppConnectionView
 import com.iamfaizankhalid.mithaq.core.AppView
 import com.iamfaizankhalid.mithaq.core.ConnectionOptions
 import com.iamfaizankhalid.mithaq.core.PhotoSyncMode
-import com.iamfaizankhalid.mithaq.core.ContactGroupView
 import com.iamfaizankhalid.mithaq.core.ContactView
+import com.iamfaizankhalid.mithaq.core.DeviceView
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.DiagCheck
 import com.iamfaizankhalid.mithaq.core.DiagStatus
@@ -157,7 +157,7 @@ import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.RestoreSummary
 import com.iamfaizankhalid.mithaq.core.net.NatConfidence
 import com.iamfaizankhalid.mithaq.core.net.StunServer
-import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
@@ -308,7 +308,7 @@ internal fun BackupIdentityScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     BackupIncludedRow(
                         title = "Contacts",
-                        subtitle = "Contacts, people, labels and aliases.",
+                        subtitle = "Contacts, devices, labels and aliases.",
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     BackupIncludedRow(

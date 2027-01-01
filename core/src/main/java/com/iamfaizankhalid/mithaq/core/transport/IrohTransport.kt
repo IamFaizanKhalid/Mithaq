@@ -877,12 +877,12 @@ class IrohTransport(
         val target = when {
             relayOnly -> {
                 val relay = relayOverride ?: address.relayUrl()
-                    ?: throw IOException("contact has no selected relay address")
+                    ?: throw IOException("device has no selected relay address")
                 EndpointAddr(address.id(), relay, emptyList())
             }
             directOnly -> {
                 val addrs = address.directAddresses()
-                if (addrs.isEmpty()) throw IOException("contact has no direct address")
+                if (addrs.isEmpty()) throw IOException("device has no direct address")
                 EndpointAddr(address.id(), null, addrs)
             }
             relayOverride != null -> {

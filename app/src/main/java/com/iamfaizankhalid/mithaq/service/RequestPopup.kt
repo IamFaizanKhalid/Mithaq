@@ -35,7 +35,7 @@ object RequestPopup {
     private const val KEY_ENABLED = "enabled"
 
     private data class Request(
-        val personId: String,
+        val localContactId: String,
         val name: String,
         val dropOffer: Boolean,
     )
@@ -71,23 +71,23 @@ object RequestPopup {
 
     fun show(
         context: Context,
-        personId: String,
+        localContactId: String,
         name: String,
         dropOffer: Boolean = false,
         callbacks: Callbacks,
     ) {
         if (!isEnabled(context) || !Settings.canDrawOverlays(context)) return
         this.callbacks = callbacks
-        if (current?.personId == personId || queue.any { it.personId == personId }) return
-        queue.addLast(Request(personId, name, dropOffer))
+        if (current?.localContactId == localContactId || queue.any { it.localContactId == localContactId }) return
+        queue.addLast(Request(localContactId, name, dropOffer))
         if (current == null) showNext(context.applicationContext)
     }
 
     /** Drops cards for requests that are no longer pending. */
     fun sync(context: Context, pending: Set<String>) {
-        queue.removeAll { it.personId !in pending }
+        queue.removeAll { it.localContactId !in pending }
         val shown = current ?: return
-        if (shown.personId !in pending) dismiss(context.applicationContext)
+        if (shown.localContactId !in pending) dismiss(context.applicationContext)
     }
 
     fun dismissAll(context: Context) {
@@ -256,7 +256,7 @@ object RequestPopup {
             gravity = Gravity.CENTER
         }
         val decline = actionButton(context, "Decline", error, density) {
-            val id = next.personId
+            val id = next.localContactId
             dismiss(context)
             callbacks?.onReject?.invoke(id)
         }
@@ -276,7 +276,7 @@ object RequestPopup {
                 setColor(primary)
             },
         ) {
-            val id = next.personId
+            val id = next.localContactId
             dismiss(context)
             callbacks?.onAllow?.invoke(id)
         }
@@ -367,7 +367,7 @@ object RequestPopup {
         )
         actions.addView(
             actionButton(context, "Reject", error, density) {
-                val id = next.personId
+                val id = next.localContactId
                 dismiss(context)
                 callbacks?.onReject?.invoke(id)
             },
@@ -383,7 +383,7 @@ object RequestPopup {
                     setColor(primary)
                 },
             ) {
-                val id = next.personId
+                val id = next.localContactId
                 dismiss(context)
                 callbacks?.onAllow?.invoke(id)
             },

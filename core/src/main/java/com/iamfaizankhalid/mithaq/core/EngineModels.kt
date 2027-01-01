@@ -5,13 +5,13 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
-import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
-import com.iamfaizankhalid.mithaq.core.contacts.Contact
-import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
+import com.iamfaizankhalid.mithaq.core.contacts.Device
+import com.iamfaizankhalid.mithaq.core.contacts.DeviceStore
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
-import com.iamfaizankhalid.mithaq.core.contacts.Person
-import com.iamfaizankhalid.mithaq.core.contacts.PersonStore
+import com.iamfaizankhalid.mithaq.core.contacts.Contact
+import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
 import com.iamfaizankhalid.mithaq.core.contacts.ProfileStore
 import com.iamfaizankhalid.mithaq.core.contacts.RequestNotifier
 import com.iamfaizankhalid.mithaq.core.contacts.RotationNotice
@@ -105,7 +105,7 @@ class MithaqConnectException(
 
 data class MithaqReadResult(val status: Int, val data: ByteArray? = null)
 
-data class ContactView(
+data class DeviceView(
     val contactId: String,
     val displayName: String,
     val peerDisplayName: String,
@@ -126,26 +126,26 @@ data class ContactView(
     val requestQueued: Boolean = false,
     /** The peer declined our request; a fresh request is allowed. */
     val rejected: Boolean = false,
-    /** The peer removed this device; it stays visible but is not a contact. */
+    /** The peer removed this device; it stays visible but is no longer added. */
     val removedByPeer: Boolean = false,
-    /** The peer refused the handshake with a key mismatch; not a contact. */
+    /** The peer refused the handshake with a key mismatch; no longer added. */
     val keyMismatch: Boolean = false,
     /** Restored from a contacts-only backup; must be paired fresh. */
     val unpaired: Boolean = false,
-    /** The contact announced a new identity key; dismissible notice. */
+    /** The device announced a new identity key; dismissible notice. */
     val rotationNotice: RotationNotice? = null,
     /** The Android device-change notification was already posted. */
     val rotationAlerted: Boolean = false,
     /** The notification was dismissed or skipped; show a "Device changed" pill. */
     val rotationPill: Boolean = false,
     /**
-     * This contact still knows our pre-restore identity. The engine keeps
+     * This device still knows our pre-restore identity. The engine keeps
      * retrying until a handshake confirms the new key; show "Not synced".
      */
     val awaitingMyRotation: Boolean = false,
     val requestedAtEpochMs: Long = 0L,
     val paths: List<PathView> = emptyList(),
-    /** The most recent path that carried this contact, shown after it closes. */
+    /** The most recent path that carried this device, shown after it closes. */
     val lastPath: PathView? = null,
     val phoneContactId: Long = 0L,
     val phoneContactName: String = "",
@@ -155,8 +155,8 @@ data class ContactView(
     val avatarPhoneHash: String = "",
     val phonePhotoSetByUs: Boolean = false,
     val deviceKind: DeviceKind = DeviceKind.UNKNOWN,
-    val personId: String = "",
-    val personName: String = "",
+    val localContactId: String = "",
+    val localContactName: String = "",
     /** This pending request arrived as a MithaqDrop offer. */
     val dropOffer: Boolean = false,
     /** Stream bytes uploaded to this device and downloaded from it. */
@@ -165,12 +165,12 @@ data class ContactView(
 )
 
 /**
- * A local contact: one person, with one or more Mithaq devices underneath.
- * Grouping is local to this device. It is derived from the phonebook link when
+ * A local contact: one contact entry with one or more Mithaq devices underneath.
+ * The link is local to this device. It is derived from the phonebook link when
  * one exists, and otherwise a device is its own contact.
  */
-data class ContactGroupView(
-    val groupId: String,
+data class ContactView(
+    val localContactId: String,
     val displayName: String,
     val phoneContactId: Long,
     val phoneContactName: String,
@@ -179,7 +179,7 @@ data class ContactGroupView(
     val avatarSyncedHash: String = "",
     val avatarPhoneHash: String = "",
     val phonePhotoSetByUs: Boolean = false,
-    val devices: List<ContactView>,
+    val devices: List<DeviceView>,
     val reachability: Int,
     val approved: Boolean,
     val blocked: Boolean,
@@ -190,7 +190,7 @@ data class ContactGroupView(
     val removedByPeer: Boolean = false,
     val keyMismatch: Boolean = false,
     val unpaired: Boolean = false,
-    /** At least one device in this group still needs our new identity. */
+    /** At least one device in this contact still needs our new identity. */
     val awaitingMyRotation: Boolean = false,
     val nearby: Boolean,
     val addedAtEpochMs: Long = 0L,
@@ -269,7 +269,7 @@ data class ConnectionOptions(
     /**
      * Relay signaling: when Relay traffic is off, a relay may still introduce
      * the two devices so they can try a direct path. Turning this off removes
-     * relay contact entirely and leaves direct addresses only. This is
+     * relay device entirely and leaves direct addresses only. This is
      * separate from Iroh's n0 address discovery (`irohDiscovery`).
      */
     val signaling: Boolean = true,
@@ -287,7 +287,7 @@ data class ConnectionOptions(
     /**
      * Signed endpoint records on the public BitTorrent DHT. On by default:
      * this device publishes its current addresses for approved contacts and
-     * fetches a contact's fresh signed record only when a connection is being
+     * fetches a device's fresh signed record only when a connection is being
      * requested and its saved ticket did not answer.
      */
     val endpointRefresh: Boolean = true,
@@ -302,7 +302,7 @@ data class ConnectionOptions(
     val stun: Boolean = true,
 )
 
-/** One physical route to a contact, for the contact details list. */
+/** One physical route to a device, for the device details list. */
 data class PathView(
     val transport: String,
     val address: String,
@@ -368,8 +368,8 @@ data class EngineSnapshot(
     val displayName: String,
     val inviteCode: String,
     val tcpPort: Int,
-    val contacts: List<ContactView>,
-    val contactGroups: List<ContactGroupView> = emptyList(),
+    val devices: List<DeviceView>,
+    val contacts: List<ContactView> = emptyList(),
     val discovered: List<DiscoveredPeer>,
     val nearbyVisible: Boolean,
     val registeredApps: List<String>,
@@ -393,8 +393,8 @@ data class EngineSnapshot(
      * A device that was just added or approved and can still be filed under an
      * existing contact. Dismissing leaves it as its own contact.
      */
-    val pendingGrouping: String? = null,
-    /** A contact proved this identity moved to a newer device; stop using it. */
+    val pendingContactOffer: String? = null,
+    /** A device proved this identity moved to a newer device; stop using it. */
     val identityLocked: Boolean = false,
     /** The universal shutdown switch stopped all connection operations. */
     val connectionsSuspended: Boolean = false,

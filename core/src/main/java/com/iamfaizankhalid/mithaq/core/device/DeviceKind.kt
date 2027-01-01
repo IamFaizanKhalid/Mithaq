@@ -8,7 +8,7 @@ import android.os.Build
  * Coarse device class used for the icon shown next to a Mithaq identity.
  *
  * This is informational only. It is never used to authenticate a peer or to
- * decide what a contact may do; the identity is always the public key.
+ * decide what a device may do; the identity is always the public key.
  */
 enum class DeviceKind(val id: String, val label: String) {
     PHONE("phone", "Phone"),
@@ -24,7 +24,7 @@ enum class DeviceKind(val id: String, val label: String) {
             entries.firstOrNull { it.id.equals(value?.trim(), ignoreCase = true) }
 
         /**
-         * Best available kind for a contact: the kind the peer advertised, its
+         * Best available kind for a device: the kind the peer advertised, its
          * old saved value, or a guess from a human-readable device name.
          */
         fun from(value: String?, name: String? = null): DeviceKind =

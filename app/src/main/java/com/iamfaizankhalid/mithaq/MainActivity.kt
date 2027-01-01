@@ -61,7 +61,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -144,8 +144,8 @@ import com.iamfaizankhalid.mithaq.core.AppConnectionView
 import com.iamfaizankhalid.mithaq.core.AppView
 import com.iamfaizankhalid.mithaq.core.ConnectionOptions
 import com.iamfaizankhalid.mithaq.core.PhotoSyncMode
-import com.iamfaizankhalid.mithaq.core.ContactGroupView
 import com.iamfaizankhalid.mithaq.core.ContactView
+import com.iamfaizankhalid.mithaq.core.DeviceView
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.DiagCheck
 import com.iamfaizankhalid.mithaq.core.DiagStatus
@@ -154,7 +154,7 @@ import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.net.NatConfidence
 import com.iamfaizankhalid.mithaq.core.net.StunServer
-import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
@@ -341,7 +341,7 @@ internal enum class Tab(val label: String) {
 /** A contact or one of its devices. Back pops one step, so a contact and its
  * devices can be walked back and forth indefinitely. */
 internal sealed interface ContactDestination {
-    data class Person(val personId: String) : ContactDestination
+    data class Contact(val localContactId: String) : ContactDestination
     data class Device(val contactId: String) : ContactDestination
 }
 
@@ -363,7 +363,7 @@ internal fun MithaqApp(
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     BackHandler(enabled = tab != Tab.CONTACTS) { tab = Tab.CONTACTS }
     var showAdd by remember { mutableStateOf(false) }
-    var nameGroupingId by remember { mutableStateOf<String?>(null) }
+    var nameContactOfferDeviceId by remember { mutableStateOf<String?>(null) }
     var showName by remember { mutableStateOf(false) }
     var showQr by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
@@ -377,16 +377,16 @@ internal fun MithaqApp(
     var showBackup by remember { mutableStateOf(false) }
     var showRestore by remember { mutableStateOf(false) }
     var showSuspendConfirm by remember { mutableStateOf(false) }
-    var syncPersonId by remember { mutableStateOf<String?>(null) }
-    var phoneLinkGroupingId by remember { mutableStateOf<String?>(null) }
+    var syncContactId by remember { mutableStateOf<String?>(null) }
+    var phoneLinkContactOfferDeviceId by remember { mutableStateOf<String?>(null) }
     var pendingImport by remember { mutableStateOf(false) }
     fun notify(text: String) {
         scope.launch { snackbar.showSnackbar(text) }
     }
 
-    LaunchedEffect(openContactId, state.contacts) {
+    LaunchedEffect(openContactId, state.devices) {
         val contactId = openContactId ?: return@LaunchedEffect
-        if (state.contacts.any { it.contactId == contactId }) {
+        if (state.devices.any { it.contactId == contactId }) {
             tab = Tab.CONTACTS
             contactNav = listOf(ContactDestination.Device(contactId))
             onOpenContactHandled()
@@ -485,7 +485,7 @@ internal fun MithaqApp(
     fun removeMithaqContact(
         contactId: String,
         phoneContactId: Long,
-        lastDeviceInPerson: Boolean,
+        lastDeviceInContact: Boolean,
         message: String,
         rejectedRotation: Boolean = false,
     ) {
@@ -494,7 +494,7 @@ internal fun MithaqApp(
         scope.launch {
             withContext(Dispatchers.IO) {
                 if (phoneContactId != 0L) {
-                    if (lastDeviceInPerson) {
+                    if (lastDeviceInContact) {
                         // The whole Mithaq contact is gone. Clear every saved
                         // device row from its phone contact, but keep the phone
                         // contact itself and all of its other fields.
@@ -507,25 +507,25 @@ internal fun MithaqApp(
             if (rejectedRotation) {
                 engine.rejectRotation(contactId)
             } else {
-                engine.removeContact(contactId)
+                engine.removeDevice(contactId)
             }
         }
     }
 
     /**
-     * Ends the add flow. The device is already a contact and its request is
-     * already sent, so backing out of the optional grouping step leaves it as
-     * its own contact exactly as before.
+     * Ends the add flow. The device is already added and its request is
+     * already sent, so backing out of the optional contact-offer step leaves
+     * it in its own contact exactly as before.
      */
     fun finishAdd(contactId: String, displayName: String) {
         showAdd = false
         notify("Added $displayName, asking them to allow the connection…")
-        engine.offerGrouping(contactId)
+        engine.offerContact(contactId)
     }
 
     /** Opens a contact, optionally stacked above whatever is already open. */
-    fun openPerson(personId: String, stack: Boolean = false) {
-        val destination = ContactDestination.Person(personId)
+    fun openContact(localContactId: String, stack: Boolean = false) {
+        val destination = ContactDestination.Contact(localContactId)
         contactNav = if (stack) contactNav + destination else listOf(destination)
     }
 
@@ -538,14 +538,14 @@ internal fun MithaqApp(
         contactNav = contactNav + ContactDestination.Device(contactId)
     }
 
-    // Merge each linked Mithaq person's devices into its phone contact as one
+    // Merge each linked contact's devices into its phone contact as one
     // row per device public key. This is additive: other identities already
     // on the contact stay, and contacts not linked in Mithaq are never touched.
     // Moves and restores therefore keep old rows instead of deleting them.
-    val phoneLinkVersions = state.contactGroups
+    val phoneLinkVersions = state.contacts
         .filter { it.phoneContactId != 0L }
-        .map { person ->
-            person.phoneContactId to person.devices
+        .map { contact ->
+            contact.phoneContactId to contact.devices
                 .map { it.contactId to it.displayName }
                 .sortedBy { it.first }
         }
@@ -555,7 +555,7 @@ internal fun MithaqApp(
         withContext(Dispatchers.IO) {
             phoneLinkVersions.forEach { (phoneContactId, entries) ->
                 val devices = entries.mapNotNull { (contactId, displayName) ->
-                    engine.contactPublicKeyBase64(contactId)?.let { key ->
+                    engine.devicePublicKeyBase64(contactId)?.let { key ->
                         PhoneContacts.Device(contactId, key, displayName)
                     }
                 }
@@ -567,58 +567,58 @@ internal fun MithaqApp(
     }
 
     // Apply the global contact-info preference. Off by default; when enabled
-    // the chosen side is authoritative for the person, never for a device.
-    LaunchedEffect(state.contactGroups, state.photoSync) {
+    // the chosen side is authoritative for the contact, never for a device.
+    LaunchedEffect(state.contacts, state.photoSync) {
         if (state.photoSync == PhotoSyncMode.OFF) return@LaunchedEffect
-        val linked = state.contactGroups
+        val linked = state.contacts
             .filter { it.phoneContactId != 0L }
             .distinctBy { it.phoneContactId }
         if (linked.isEmpty()) return@LaunchedEffect
         // Names follow the same direction as photos. Bi-directional lets the
         // phonebook win only when it actually changed; otherwise the local
-        // person name is written back.
-        val renamedPeople = withContext(Dispatchers.IO) {
-            linked.mapNotNull { person ->
-                val phoneName = PhoneContacts.displayName(context, person.phoneContactId)
-                val localName = person.displayName
+        // contact name is written back.
+        val renamedContacts = withContext(Dispatchers.IO) {
+            linked.mapNotNull { contact ->
+                val phoneName = PhoneContacts.displayName(context, contact.phoneContactId)
+                val localName = contact.displayName
                 when {
                     phoneName.isNullOrBlank() -> {
                         if (state.photoSync != PhotoSyncMode.PHONE_TO_MITHAQ &&
                             localName.isNotBlank()
                         ) {
-                            PhoneContacts.rename(context, person.phoneContactId, localName)
+                            PhoneContacts.rename(context, contact.phoneContactId, localName)
                         }
                         null
                     }
                     phoneName == localName -> null
                     state.photoSync == PhotoSyncMode.MITHAQ_TO_PHONE -> {
-                        PhoneContacts.rename(context, person.phoneContactId, localName)
+                        PhoneContacts.rename(context, contact.phoneContactId, localName)
                         null
                     }
-                    else -> person.groupId to phoneName
+                    else -> contact.localContactId to phoneName
                 }
             }
         }
-        renamedPeople.forEach { (personId, name) -> engine.renamePerson(personId, name) }
+        renamedContacts.forEach { (localContactId, name) -> engine.renameContact(localContactId, name) }
         val results = withContext(Dispatchers.IO) {
-            linked.mapNotNull { person ->
+            linked.mapNotNull { contact ->
                 val target = ContactPhotos.Target(
-                    personId = person.groupId,
-                    phoneContactId = person.phoneContactId,
-                    avatarPath = person.avatarPath,
-                    avatarOrigin = person.avatarOrigin,
-                    avatarSyncedHash = person.avatarSyncedHash,
-                    avatarPhoneHash = person.avatarPhoneHash,
-                    phonePhotoSetByUs = person.phonePhotoSetByUs,
+                    localContactId = contact.localContactId,
+                    phoneContactId = contact.phoneContactId,
+                    avatarPath = contact.avatarPath,
+                    avatarOrigin = contact.avatarOrigin,
+                    avatarSyncedHash = contact.avatarSyncedHash,
+                    avatarPhoneHash = contact.avatarPhoneHash,
+                    phonePhotoSetByUs = contact.phonePhotoSetByUs,
                 )
                 ContactPhotos.sync(context, target, state.photoSync)?.let {
-                    person.groupId to it
+                    contact.localContactId to it
                 }
             }
         }
         results.forEach { (id, sync) ->
             if (sync.changed) {
-                engine.applyPersonPhotoSync(
+                engine.applyContactPhotoSync(
                     id,
                     sync.path,
                     sync.origin,
@@ -676,7 +676,7 @@ internal fun MithaqApp(
                         if (path == null) {
                             notify("Could not save that image")
                         } else {
-                            engine.setPersonAvatar(target, path)
+                            engine.setContactAvatar(target, path)
                             notify("Photo updated")
                         }
                     }
@@ -755,7 +755,7 @@ internal fun MithaqApp(
     LaunchedEffect(showQr, state.sessions) {
         if (!showQr) return@LaunchedEffect
         val newId = state.sessions.firstOrNull { it !in qrBaseline } ?: return@LaunchedEffect
-        val name = state.contacts.firstOrNull { it.contactId == newId }?.displayName ?: "the new device"
+        val name = state.devices.firstOrNull { it.contactId == newId }?.displayName ?: "the new device"
         showQr = false
         notify("Connected to $name")
     }
@@ -774,11 +774,11 @@ internal fun MithaqApp(
                 engine.joinHotspot(trimmed)
                     .onSuccess { outcome ->
                         if (outcome.added) {
-                            engine.requestConnection(outcome.contact.contactId)
-                            finishAdd(outcome.contact.contactId, outcome.contact.displayName)
+                            engine.requestConnection(outcome.device.contactId)
+                            finishAdd(outcome.device.contactId, outcome.device.displayName)
                         } else {
-                            engine.requestConnection(outcome.contact.contactId)
-                            notify("${outcome.contact.displayName} is already a contact")
+                            engine.requestConnection(outcome.device.contactId)
+                            notify("${outcome.device.displayName} is already added")
                         }
                     }
                     .onFailure { notify(it.message ?: "Could not use that hotspot code") }
@@ -789,27 +789,27 @@ internal fun MithaqApp(
             scope.launch {
                 engine.joinShareCode(trimmed)
                     .onSuccess { outcome ->
-                        engine.requestConnection(outcome.contact.contactId)
+                        engine.requestConnection(outcome.device.contactId)
                         if (outcome.added) {
-                            finishAdd(outcome.contact.contactId, outcome.contact.displayName)
+                            finishAdd(outcome.device.contactId, outcome.device.displayName)
                         } else {
-                            notify("${outcome.contact.displayName} is already a contact")
+                            notify("${outcome.device.displayName} is already added")
                         }
                     }
                     .onFailure { notify(it.message ?: "Could not use that code") }
             }
             return
         }
-        when (val result = engine.addContact(trimmed)) {
-            is AddContactResult.Added -> {
-                engine.requestConnection(result.contact.contactId)
-                finishAdd(result.contact.contactId, result.contact.displayName)
+        when (val result = engine.addDevice(trimmed)) {
+            is AddDeviceResult.Added -> {
+                engine.requestConnection(result.device.contactId)
+                finishAdd(result.device.contactId, result.device.displayName)
             }
-            is AddContactResult.AlreadyExists -> {
-                engine.requestConnection(result.contact.contactId)
-                notify("${result.contact.displayName} is already a contact")
+            is AddDeviceResult.AlreadyExists -> {
+                engine.requestConnection(result.device.contactId)
+                notify("${result.device.displayName} is already added")
             }
-            is AddContactResult.Invalid -> notify(result.reason)
+            is AddDeviceResult.Invalid -> notify(result.reason)
         }
     }
 
@@ -831,39 +831,39 @@ internal fun MithaqApp(
                     invalid++
                     return@forEach
                 }
-                if (!engine.canImportPhonebookContact(entry.deviceId)) {
+                if (!engine.canImportPhonebookDevice(entry.deviceId)) {
                     skipped++
                     return@forEach
                 }
                 when (
-                    val result = engine.importContact(
+                    val result = engine.importDevice(
                         entry.deviceId,
                         entry.displayName,
                         key,
                     )
                 ) {
-                    is AddContactResult.Added -> {
+                    is AddDeviceResult.Added -> {
                         added++
-                        importedIds += result.contact.contactId
+                        importedIds += result.device.contactId
                     }
-                    is AddContactResult.AlreadyExists -> {
+                    is AddDeviceResult.AlreadyExists -> {
                         known++
-                        importedIds += result.contact.contactId
+                        importedIds += result.device.contactId
                     }
-                    is AddContactResult.Invalid -> invalid++
+                    is AddDeviceResult.Invalid -> invalid++
                 }
             }
             if (importedIds.isNotEmpty()) {
                 // Every device saved on the same phone contact belongs to one
                 // Mithaq contact, just like several numbers on one phonebook row.
-                val targetPersonId = engine.personIdOf(importedIds.first())
+                val targetContactId = engine.localContactIdOf(importedIds.first())
                     ?: importedIds.first()
                 importedIds.drop(1).forEach { deviceId ->
-                    if (engine.personIdOf(deviceId) != targetPersonId) {
-                        engine.moveDeviceToPerson(deviceId, targetPersonId)
+                    if (engine.localContactIdOf(deviceId) != targetContactId) {
+                        engine.moveDeviceToContact(deviceId, targetContactId)
                     }
                 }
-                engine.linkPersonPhoneContact(targetPersonId, phoneContactId, phoneName)
+                engine.linkContactPhoneContact(targetContactId, phoneContactId, phoneName)
             }
         }
         notify(
@@ -894,19 +894,19 @@ internal fun MithaqApp(
     val pickPhoneContact = rememberLauncherForActivityResult(
         ActivityResultContracts.PickContact(),
     ) { uri ->
-        val personId = syncPersonId
-        val groupingId = phoneLinkGroupingId
-        syncPersonId = null
-        phoneLinkGroupingId = null
+        val localContactId = syncContactId
+        val offerDeviceId = phoneLinkContactOfferDeviceId
+        syncContactId = null
+        phoneLinkContactOfferDeviceId = null
         if (uri == null) return@rememberLauncherForActivityResult
-        if (groupingId != null) {
-            val device = state.contacts.firstOrNull { it.contactId == groupingId }
-            val groupDevices = state.contactGroups
-                .firstOrNull { it.groupId == groupingId }
+        if (offerDeviceId != null) {
+            val device = state.devices.firstOrNull { it.contactId == offerDeviceId }
+            val contactDevices = state.contacts
+                .firstOrNull { it.localContactId == offerDeviceId }
                 ?.devices
                 ?: listOfNotNull(device)
-            val devices = groupDevices.mapNotNull { item ->
-                engine.contactPublicKeyBase64(item.contactId)?.let { key ->
+            val devices = contactDevices.mapNotNull { item ->
+                engine.devicePublicKeyBase64(item.contactId)?.let { key ->
                     PhoneContacts.Device(item.contactId, key, item.displayName)
                 }
             }
@@ -920,8 +920,8 @@ internal fun MithaqApp(
                 return@rememberLauncherForActivityResult
             }
             val targetName = link.displayName.trim().ifBlank { device.displayName }
-            val owner = state.contactGroups.firstOrNull {
-                it.phoneContactId == link.contactId && it.groupId != groupingId
+            val owner = state.contacts.firstOrNull {
+                it.phoneContactId == link.contactId && it.localContactId != offerDeviceId
             }
             if (owner != null) {
                 notify("$targetName is already linked to ${owner.displayName}")
@@ -932,27 +932,27 @@ internal fun MithaqApp(
                 notify("Could not update that phone contact")
                 return@rememberLauncherForActivityResult
             }
-            engine.renamePerson(groupingId, targetName)
-            engine.linkPersonPhoneContact(groupingId, link.contactId, targetName)
+            engine.renameContact(offerDeviceId, targetName)
+            engine.linkContactPhoneContact(offerDeviceId, link.contactId, targetName)
             PhoneLinkMerge.merge(
                 engine,
                 PhoneContacts.devices(context, link.contactId),
-                groupingId,
+                offerDeviceId,
             )
-            engine.dismissGrouping()
+            engine.dismissContactOffer()
             notify("Linked to $targetName")
             scope.launch {
                 val imported = withContext(Dispatchers.IO) {
                     ContactPhotos.importFromPhone(
                         context,
-                        groupingId,
+                        offerDeviceId,
                         "",
                         link.contactId,
                     )
                 }
                 if (imported != null) {
-                    engine.applyPersonPhotoSync(
-                        groupingId,
+                    engine.applyContactPhotoSync(
+                        offerDeviceId,
                         imported.path,
                         imported.origin,
                         imported.syncedHash,
@@ -963,14 +963,14 @@ internal fun MithaqApp(
             }
             return@rememberLauncherForActivityResult
         }
-        if (personId == null) return@rememberLauncherForActivityResult
-        val person = state.contactGroups.firstOrNull { it.groupId == personId }
-        val devices = person?.devices?.mapNotNull { device ->
-            engine.contactPublicKeyBase64(device.contactId)?.let { key ->
+        if (localContactId == null) return@rememberLauncherForActivityResult
+        val contact = state.contacts.firstOrNull { it.localContactId == localContactId }
+        val devices = contact?.devices?.mapNotNull { device ->
+            engine.devicePublicKeyBase64(device.contactId)?.let { key ->
                 PhoneContacts.Device(device.contactId, key, device.displayName)
             }
         }.orEmpty()
-        if (person == null || devices.isEmpty()) {
+        if (contact == null || devices.isEmpty()) {
             notify("That contact is no longer available")
             return@rememberLauncherForActivityResult
         }
@@ -979,8 +979,8 @@ internal fun MithaqApp(
             notify("Could not read that phone contact")
             return@rememberLauncherForActivityResult
         }
-        val owner = state.contactGroups.firstOrNull {
-            it.phoneContactId == link.contactId && it.groupId != personId
+        val owner = state.contacts.firstOrNull {
+            it.phoneContactId == link.contactId && it.localContactId != localContactId
         }
         if (owner != null) {
             notify("${link.displayName} is already linked to ${owner.displayName}")
@@ -988,11 +988,11 @@ internal fun MithaqApp(
         }
         val saved = PhoneContacts.save(context, link, devices)
         if (saved) {
-            engine.linkPersonPhoneContact(personId, link.contactId, link.displayName)
+            engine.linkContactPhoneContact(localContactId, link.contactId, link.displayName)
             PhoneLinkMerge.merge(
                 engine,
                 PhoneContacts.devices(context, link.contactId),
-                personId,
+                localContactId,
             )
             notify("Saved to ${link.displayName}")
         } else {
@@ -1005,22 +1005,22 @@ internal fun MithaqApp(
     ) { grants ->
         if (grants.values.any { !it }) {
             pendingImport = false
-            syncPersonId = null
-            phoneLinkGroupingId = null
+            syncContactId = null
+            phoneLinkContactOfferDeviceId = null
             notify("Contacts permission is needed to link or import phone contacts")
             return@rememberLauncherForActivityResult
         }
         if (pendingImport) {
             pendingImport = false
             importPhoneContacts()
-        } else if (syncPersonId != null || phoneLinkGroupingId != null) {
+        } else if (syncContactId != null || phoneLinkContactOfferDeviceId != null) {
             pickPhoneContact.launch(null)
         }
     }
 
-    fun startPhoneSync(personId: String) {
-        syncPersonId = personId
-        phoneLinkGroupingId = null
+    fun startPhoneSync(localContactId: String) {
+        syncContactId = localContactId
+        phoneLinkContactOfferDeviceId = null
         pendingImport = false
         val missing = listOf(
             Manifest.permission.READ_CONTACTS,
@@ -1035,9 +1035,9 @@ internal fun MithaqApp(
         }
     }
 
-    fun startPhoneLinkForNewContact(groupingId: String) {
-        phoneLinkGroupingId = groupingId
-        syncPersonId = null
+    fun startPhoneLinkForNewContact(deviceId: String) {
+        phoneLinkContactOfferDeviceId = deviceId
+        syncContactId = null
         pendingImport = false
         val missing = listOf(
             Manifest.permission.READ_CONTACTS,
@@ -1054,8 +1054,8 @@ internal fun MithaqApp(
 
     fun startPhoneImport() {
         pendingImport = true
-        syncPersonId = null
-        phoneLinkGroupingId = null
+        syncContactId = null
+        phoneLinkContactOfferDeviceId = null
         val missing = listOf(Manifest.permission.READ_CONTACTS).filter {
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
         }
@@ -1142,7 +1142,7 @@ internal fun MithaqApp(
                     NavigationBarItem(
                         selected = tab == Tab.CONTACTS,
                         onClick = { tab = Tab.CONTACTS },
-                        icon = { Icon(Icons.Filled.Person, contentDescription = null) },
+                        icon = { Icon(Icons.Filled.AccountCircle, contentDescription = null) },
                         label = { Text("Contacts") },
                         colors = navColors(),
                     )
@@ -1228,13 +1228,13 @@ internal fun MithaqApp(
                     modifier = Modifier.fillMaxSize(),
                     onAdd = { showAdd = true },
                     onOpen = { deviceId -> openDevice(deviceId) },
-                    onOpenPerson = { personId -> openPerson(personId) },
+                    onOpenContact = { localContactId -> openContact(localContactId) },
                     onApprove = {
-                        engine.approvePerson(it)
+                        engine.approveContact(it)
                         notify("Connection allowed")
                     },
                     onDeny = {
-                        engine.rejectPerson(it)
+                        engine.rejectContact(it)
                         notify("Request rejected")
                     },
                     onDismissRotation = { contactId ->
@@ -1342,50 +1342,50 @@ internal fun MithaqApp(
     // file it under an existing contact so its name and photo are shared. The
     // engine raises this after an add and after an incoming request is
     // allowed, so the step appears on both phones without extra wiring.
-    state.pendingGrouping?.let { groupingId ->
-        val device = state.contacts.firstOrNull { it.contactId == groupingId }
+    state.pendingContactOffer?.let { offerDeviceId ->
+        val device = state.devices.firstOrNull { it.contactId == offerDeviceId }
         if (device != null) {
-            val people = state.contactGroups
-                .filter { it.groupId != groupingId && !it.blocked }
+            val contacts = state.contacts
+                .filter { it.localContactId != offerDeviceId && !it.blocked }
                 .sortedBy { it.displayName.lowercase() }
             ContactPickerDialog(
                 title = "Select contact",
                 explanation = "Choose an existing contact for ${device.displayName}, or " +
                     "give it a new contact name. Skip leaves it as its own contact.",
-                people = people,
+                contacts = contacts,
                 actionLabel = "New contact",
-                onAction = { nameGroupingId = groupingId },
+                onAction = { nameContactOfferDeviceId = offerDeviceId },
                 secondaryActionLabel = "Link phone contact",
-                onSecondaryAction = { startPhoneLinkForNewContact(groupingId) },
+                onSecondaryAction = { startPhoneLinkForNewContact(offerDeviceId) },
                 onSkip = {
-                    nameGroupingId = null
-                    engine.dismissGrouping()
+                    nameContactOfferDeviceId = null
+                    engine.dismissContactOffer()
                 },
                 onDismiss = {
-                    nameGroupingId = null
-                    engine.dismissGrouping()
+                    nameContactOfferDeviceId = null
+                    engine.dismissContactOffer()
                 },
-                onPick = { person ->
-                    engine.moveDeviceToPerson(groupingId, person.groupId)
-                    engine.dismissGrouping()
-                    notify("${device.displayName} added to ${person.displayName}")
+                onPick = { contact ->
+                    engine.moveDeviceToContact(offerDeviceId, contact.localContactId)
+                    engine.dismissContactOffer()
+                    notify("${device.displayName} added to ${contact.displayName}")
                 },
             )
         }
     }
 
-    // "New contact" from the grouping step asks for the name this device should
-    // be stored under. The device is already its own contact, so this renames
-    // that contact instead of creating a second one.
-    nameGroupingId?.let { groupingId ->
-        val device = state.contacts.firstOrNull { it.contactId == groupingId }
-        PersonNameDialog(
+    // "New contact" from the contact-offer step asks for the name this device
+    // should be stored under. The device is already its own contact, so this
+    // renames that contact instead of creating a second one.
+    nameContactOfferDeviceId?.let { offerDeviceId ->
+        val device = state.devices.firstOrNull { it.contactId == offerDeviceId }
+        ContactNameDialog(
             current = device?.displayName.orEmpty(),
-            onDismiss = { nameGroupingId = null },
+            onDismiss = { nameContactOfferDeviceId = null },
             onSave = { name ->
-                engine.renamePerson(groupingId, name)
-                nameGroupingId = null
-                engine.dismissGrouping()
+                engine.renameContact(offerDeviceId, name)
+                nameContactOfferDeviceId = null
+                engine.dismissContactOffer()
                 notify("Saved as $name")
             },
         )
@@ -1424,120 +1424,120 @@ internal fun MithaqApp(
     // Contact -> devices -> back -> contact -> devices ... Each destination is
     // one step in the stack, so Back always returns to the previous screen.
     when (val destination = contactNav.lastOrNull()) {
-        is ContactDestination.Person -> {
-            val person = state.contactGroups.firstOrNull { it.groupId == destination.personId }
-            if (person != null) {
-                PersonDialog(
-                    person = person,
-                    allDevices = state.contacts,
-                    bytesSent = person.devices.sumOf { it.bytesSent },
-                    bytesReceived = person.devices.sumOf { it.bytesReceived },
+        is ContactDestination.Contact -> {
+            val contact = state.contacts.firstOrNull { it.localContactId == destination.localContactId }
+            if (contact != null) {
+                ContactDialog(
+                    contact = contact,
+                    allDevices = state.devices,
+                    bytesSent = contact.devices.sumOf { it.bytesSent },
+                    bytesReceived = contact.devices.sumOf { it.bytesReceived },
                     phoneToMithaqSync = state.photoSync == PhotoSyncMode.PHONE_TO_MITHAQ,
                     onDismiss = ::popContactNav,
                     onOpenDevice = { deviceId ->
                         contactNav = contactNav + ContactDestination.Device(deviceId)
                     },
                     onRename = {
-                        engine.renamePerson(person.groupId, it)
+                        engine.renameContact(contact.localContactId, it)
                         notify("Contact renamed")
                     },
                     onMoveDevice = { deviceId ->
-                        engine.moveDeviceToPerson(deviceId, person.groupId)
-                        notify("Device moved to ${person.displayName}")
+                        engine.moveDeviceToContact(deviceId, contact.localContactId)
+                        notify("Device moved to ${contact.displayName}")
                     },
-                    onPhotoOptions = { photoMenu = person.groupId },
-                    onLinkPhoneContact = { startPhoneSync(person.groupId) },
+                    onPhotoOptions = { photoMenu = contact.localContactId },
+                    onLinkPhoneContact = { startPhoneSync(contact.localContactId) },
                     onUnlinkPhoneContact = {
-                        val phoneContactId = person.phoneContactId
+                        val phoneContactId = contact.phoneContactId
                         scope.launch {
                             withContext(Dispatchers.IO) {
                                 if (phoneContactId != 0L) {
                                     PhoneContacts.removeAll(context, phoneContactId)
                                 }
                             }
-                            engine.unlinkPersonPhoneContact(person.groupId)
+                            engine.unlinkContactPhoneContact(contact.localContactId)
                             notify("Phone contact unlinked")
                         }
                     },
                     onBlockChange = { blocked ->
-                        engine.setPersonBlocked(person.groupId, blocked)
+                        engine.setContactBlocked(contact.localContactId, blocked)
                         notify(if (blocked) "Contact blocked" else "Contact unblocked")
                     },
                     onApprove = {
-                        engine.approvePerson(person.groupId)
+                        engine.approveContact(contact.localContactId)
                         notify("Connection allowed")
                     },
                     onDeny = {
-                        engine.rejectPerson(person.groupId)
+                        engine.rejectContact(contact.localContactId)
                         notify("Request rejected")
                     },
                     onRequest = {
-                        engine.requestPerson(person.groupId)
+                        engine.requestContact(contact.localContactId)
                         notify("Connection request sent")
                     },
                 )
             }
         }
         is ContactDestination.Device -> {
-            val contact = state.contacts.firstOrNull { it.contactId == destination.contactId }
-            if (contact != null) {
-                val person = state.contactGroups.firstOrNull { it.groupId == contact.personId }
-                ContactDialog(
-                    contact = contact,
-                    personName = person?.displayName ?: contact.personName,
-                    personAvatarPath = person?.avatarPath ?: contact.avatarPath,
-                    personDeviceCount = person?.devices?.size ?: 1,
-                    commonApps = person?.commonApps ?: contact.remoteApps,
-                    otherPeople = state.contactGroups.filter {
-                        it.groupId != contact.personId && it.isInContactBook()
+            val device = state.devices.firstOrNull { it.contactId == destination.contactId }
+            if (device != null) {
+                val localContact = state.contacts.firstOrNull { it.localContactId == device.localContactId }
+                DeviceDialog(
+                    device = device,
+                    localContactName = localContact?.displayName ?: device.localContactName,
+                    contactAvatarPath = localContact?.avatarPath ?: device.avatarPath,
+                    contactDeviceCount = localContact?.devices?.size ?: 1,
+                    commonApps = localContact?.commonApps ?: device.remoteApps,
+                    otherContacts = state.contacts.filter {
+                        it.localContactId != device.localContactId && it.isInContactBook()
                     },
                     engine = engine,
                     onDismiss = ::popContactNav,
                     onRemoveDevice = {
                         removeMithaqContact(
-                            contactId = contact.contactId,
-                            phoneContactId = contact.phoneContactId,
-                            lastDeviceInPerson = (person?.devices?.size ?: 1) <= 1,
+                            contactId = device.contactId,
+                            phoneContactId = device.phoneContactId,
+                            lastDeviceInContact = (localContact?.devices?.size ?: 1) <= 1,
                             message = "Device removed",
                         )
                     },
                     onRejectRotation = {
                         removeMithaqContact(
-                            contactId = contact.contactId,
-                            phoneContactId = contact.phoneContactId,
-                            lastDeviceInPerson = (person?.devices?.size ?: 1) <= 1,
-                            message = "Contact removed",
+                            contactId = device.contactId,
+                            phoneContactId = device.phoneContactId,
+                            lastDeviceInContact = (localContact?.devices?.size ?: 1) <= 1,
+                            message = "Device removed",
                             rejectedRotation = true,
                         )
                     },
-                    onMoveToPerson = { targetId ->
-                        engine.moveDeviceToPerson(contact.contactId, targetId)
+                    onMoveToContact = { targetId ->
+                        engine.moveDeviceToContact(device.contactId, targetId)
                         notify("Device moved")
-                        openPerson(targetId)
+                        openContact(targetId)
                     },
                     onMoveToNewContact = {
-                        engine.detachDevice(contact.contactId)
+                        engine.detachDevice(device.contactId)
                         notify("New contact created")
-                        openPerson(contact.contactId)
+                        openContact(device.contactId)
                     },
                     onApprove = {
-                        person?.let {
-                            engine.approvePerson(it.groupId)
+                        localContact?.let {
+                            engine.approveContact(it.localContactId)
                             notify("Connection allowed")
                         }
                     },
                     onDeny = {
-                        person?.let {
-                            engine.rejectPerson(it.groupId)
+                        localContact?.let {
+                            engine.rejectContact(it.localContactId)
                             notify("Request rejected")
                         }
                     },
                     onRequest = {
-                        engine.requestConnection(contact.contactId)
+                        engine.requestConnection(device.contactId)
                         notify("Connection request sent")
                     },
-                    bytesSent = contact.bytesSent,
-                    bytesReceived = contact.bytesReceived,
+                    bytesSent = device.bytesSent,
+                    bytesReceived = device.bytesReceived,
                 )
             }
         }
@@ -1545,11 +1545,11 @@ internal fun MithaqApp(
     }
 
     photoMenu?.let { target ->
-        val person = state.contactGroups.firstOrNull { it.groupId == target }
-        if (person != null) {
-            val menuPath = person.avatarPath
+        val contact = state.contacts.firstOrNull { it.localContactId == target }
+        if (contact != null) {
+            val menuPath = contact.avatarPath
             AvatarOptionsDialog(
-                name = person.displayName,
+                name = contact.displayName,
                 subtitle = "Contact photo",
                 imagePath = menuPath,
                 onDismiss = { photoMenu = null },
@@ -1563,7 +1563,7 @@ internal fun MithaqApp(
                 },
                 onRemove = {
                     photoMenu = null
-                    val phoneId = person.phoneContactId
+                    val phoneId = contact.phoneContactId
                     scope.launch {
                         val phoneHash = withContext(Dispatchers.IO) {
                             if (phoneId != 0L) {
@@ -1572,7 +1572,7 @@ internal fun MithaqApp(
                                 ""
                             }
                         }
-                        engine.clearPersonAvatar(target, phoneHash)
+                        engine.clearContactAvatar(target, phoneHash)
                         notify("Photo removed")
                     }
                 },

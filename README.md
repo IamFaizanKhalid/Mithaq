@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Private, direct connections between Android devices.</strong><br>
-  An app for approved people and approved apps—and an SDK for developers who want to build on the same private connection layer.<br>
+  An app for approved contacts and approved apps—and an SDK for developers who want to build on the same private connection layer.<br>
   No account. No Mithaq cloud. No ads.
 </p>
 
@@ -24,21 +24,21 @@ Mithaq is the secure connection layer for compatible Android apps. It finds anot
 
 Think of it as the road, not the cargo: Mithaq does not read, store or acknowledge the data an app sends through a connection.
 
-- **If you are using the app:** approve people and apps, then connect through compatible apps such as Najwa.
+- **If you are using the app:** approve devices and apps, then connect through compatible apps such as Najwa.
 - **If you are building an app:** add the Mithaq SDK to your Android project and get approved, encrypted, socket-like connections without building your own discovery, pairing or transport layer. See the [SDK guide](docs/SDK.md).
 
 Mithaq is designed for everyday privacy:
 
-- **Your contacts approve you first.** Nobody can connect until both sides accept.
+- **Every device approves you first.** No device can connect until both sides accept.
 - **You choose which apps may connect.** Every app starts locked and waits for your permission.
 - **No account and no Mithaq cloud.** Your identity lives on your device. Optional pairing codes use a small rendezvous server only to swap connection tickets; relays, STUN and DHT help establish paths when needed.
 - **Connections adapt automatically.** Shared Wi-Fi, Bluetooth, Wi-Fi Direct, a local hotspot or the internet — Mithaq keeps the link working and upgrades it when a faster path appears.
 
 ## How it works
 
-1. **Add someone.** Find a nearby device, scan a QR code, use a 6-character pairing code or invite code, or import a Mithaq identity from your phonebook. The other person confirms the request.
+1. **Add a device.** Find a nearby device, scan a QR code, use a 6-character pairing code or invite code, or import a Mithaq identity from your phonebook. The other device confirms the request.
 2. **Allow your apps.** Open **Apps**, review what is asking for access, and allow only the apps you trust.
-3. **Connect.** Compatible apps—such as Najwa, or your own app built with the SDK—use Mithaq to reach your approved contacts. Mithaq picks the route, encrypts the connection end to end with Noise, and keeps it alive when the network changes.
+3. **Connect.** Compatible apps—such as Najwa, or your own app built with the SDK—use Mithaq to reach your approved devices. Mithaq picks the route, encrypts the connection end to end with Noise, and keeps it alive when the network changes.
 
 ## Ways Mithaq connects
 
@@ -49,16 +49,16 @@ Mithaq is designed for everyday privacy:
 | **Wi-Fi Direct** | Direct phone-to-phone Wi-Fi | Wi-Fi on; no router required |
 | **Wi-Fi Aware** | Compatible phones, no router | Hardware support on both phones |
 | **Local-only hotspot** | No shared network and no internet | Share your hotspot QR and let the other phone scan it |
-| **Internet (Iroh)** | Contacts in different places | Internet; direct when possible, selected relays as fallback |
+| **Internet (Iroh)** | Devices in different places | Internet; direct when possible, selected relays as fallback |
 
 Mithaq tries the available paths in parallel and keeps the strongest one, switching transparently if your network changes.
 
 ## 🔒 Private by design
 
-- **End-to-end authentication and encryption.** Every contact has a unique identity key, and sessions are protected with Noise IK.
+- **End-to-end authentication and encryption.** Every device has a unique identity key, and sessions are protected with Noise IK.
 - **Explicit approval.** Unknown devices must solve a small proof of work, requests are rate-limited, and nothing is shared before you tap **Allow**.
 - **No message storage.** Mithaq forwards opaque streams and does not keep app data.
-- **Universal suspend switch.** One tap closes every connection and pauses discovery. Your identity, contacts, settings and phone radios stay untouched. Updates still work while connections are suspended.
+- **Universal suspend switch.** One tap closes every connection and pauses discovery. Your identity, contacts, devices, settings and phone radios stay untouched. Updates still work while connections are suspended.
 - **Visibility control.** Turn off **Visible to nearby devices** when you do not want to be found on the local network.
 - **App lock.** Protect Mithaq with a PIN and fingerprint.
 - **Private backup.** Back up identity, contacts and settings to a password-protected file that can only be restored once.
@@ -66,9 +66,9 @@ Mithaq tries the available paths in parallel and keeps the strongest one, switch
 ## 📱 Handy features
 
 - **Nearby discovery** for phones on the same Wi-Fi or Bluetooth, without listing your own device.
-- **MithaqDrop**: hold two phones close to share a contact; both people confirm before anything is shared.
-- **Contact grouping:** keep a newly added device on its own, file it under an existing person, give it a name, or link it to a phone contact.
-- **Phonebook import and contact photo sync:** linked phone contacts store every device public key of the contact; photo sync supports Off, Phone to Mithaq, Mithaq to phone and Bi-directional options.
+- **MithaqDrop**: hold two phones close to share a contact; both devices confirm before anything is shared.
+- **Add-device step:** keep a newly added device on its own, file it under an existing contact, give it a name, or link it to a phone contact.
+- **Phonebook import and contact photo sync:** linked phone contacts store every device public key of that contact; photo sync supports Off, Phone to Mithaq, Mithaq to phone and Bi-directional options.
 - **Connection test** with plain-language checks for network, routes, radios, pairing, listeners, direct transports, relay paths, STUN/NAT and recent activity.
 - **Share app logs** for support, with seven days of local history and no automatic upload.
 - **Optional update checks** — Hourly, Daily, Weekly or Off. **Auto-download updates** is on by default while checks are enabled: Mithaq fetches the release APK in the background, then asks before opening Android's installer. **Later** asks again in four hours, and **Skip this version** hides that release and removes its download. Without a downloaded APK, **Install** opens the release page in your browser.
@@ -109,7 +109,7 @@ Download the signed APK from the [Releases page](https://github.com/IamFaizanKha
 - [`docs/DEVELOPERS.md`](docs/DEVELOPERS.md) — repository layout, build and publishing details
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — how identity, discovery, transports and connections work
 - [`docs/V1.md`](docs/V1.md) — locked v1 scope, API contract and release gates
-- [`docs/FUTURE.md`](docs/FUTURE.md) — post-v1 plans, including My devices, contact groups and P2P servers
+- [`docs/FUTURE.md`](docs/FUTURE.md) — post-v1 plans, including My devices, contact labels and P2P servers
 - [`docs/IDEAS.md`](docs/IDEAS.md) — uncommitted ideas
 
 ## License

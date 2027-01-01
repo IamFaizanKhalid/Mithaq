@@ -61,7 +61,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -143,8 +143,8 @@ import com.iamfaizankhalid.mithaq.core.AppConnectionView
 import com.iamfaizankhalid.mithaq.core.AppView
 import com.iamfaizankhalid.mithaq.core.ConnectionOptions
 import com.iamfaizankhalid.mithaq.core.PhotoSyncMode
-import com.iamfaizankhalid.mithaq.core.ContactGroupView
 import com.iamfaizankhalid.mithaq.core.ContactView
+import com.iamfaizankhalid.mithaq.core.DeviceView
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.DiagCheck
 import com.iamfaizankhalid.mithaq.core.DiagStatus
@@ -153,7 +153,7 @@ import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.net.NatConfidence
 import com.iamfaizankhalid.mithaq.core.net.StunServer
-import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
@@ -195,13 +195,13 @@ internal fun ContactsScreen(
     modifier: Modifier,
     onAdd: () -> Unit,
     onOpen: (String) -> Unit,
-    onOpenPerson: (String) -> Unit,
+    onOpenContact: (String) -> Unit,
     onApprove: (String) -> Unit,
     onDeny: (String) -> Unit,
     onDismissRotation: (String) -> Unit,
 ) {
-    val listed = state.contactGroups.filter { it.isInContactBook() }
-    val pending = state.contactGroups.filter { it.pendingIncoming }
+    val listed = state.contacts.filter { it.isInContactBook() }
+    val pending = state.contacts.filter { it.pendingIncoming }
     if (listed.isEmpty() && pending.isEmpty()) {
         Column(
             modifier = modifier.padding(32.dp),
@@ -213,7 +213,7 @@ internal fun ContactsScreen(
             Text("No contacts yet", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(8.dp))
             Text(
-                "Add someone nearby, scan their QR code, or enter their local IP.",
+                "Add a contact nearby, scan their QR code, or enter their local IP.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -224,22 +224,22 @@ internal fun ContactsScreen(
     } else {
         var query by rememberSaveable { mutableStateOf("") }
         val needle = query.trim()
-        fun matches(group: ContactGroupView): Boolean =
-            needle.isEmpty() || group.displayName.contains(needle, ignoreCase = true)
-        val groups = listed.filter(::matches)
+        fun matches(contact: ContactView): Boolean =
+            needle.isEmpty() || contact.displayName.contains(needle, ignoreCase = true)
+        val contacts = listed.filter(::matches)
         val requests = pending.filter(::matches)
-        val deviceResets = listed.mapNotNull { group ->
-            group.devices.firstOrNull { it.rotationNotice != null }?.let { group to it }
+        val deviceResets = listed.mapNotNull { contact ->
+            contact.devices.firstOrNull { it.rotationNotice != null }?.let { contact to it }
         }
-        var expandedGroupId by remember { mutableStateOf<String?>(null) }
+        var expandedContactId by remember { mutableStateOf<String?>(null) }
         LazyColumn(
             modifier = modifier,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(deviceResets, key = { "reset-${it.first.groupId}" }) { (group, device) ->
+            items(deviceResets, key = { "reset-${it.first.localContactId}" }) { (contact, device) ->
                 DeviceResetBanner(
-                    name = group.displayName,
+                    name = contact.displayName,
                     onDismiss = { onDismissRotation(device.contactId) },
                 )
             }
@@ -259,18 +259,18 @@ internal fun ContactsScreen(
                         modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 2.dp),
                     )
                 }
-                items(requests, key = { "request-${it.groupId}" }) { person ->
+                items(requests, key = { "request-${it.localContactId}" }) { contact ->
                     RequestRow(
-                        person = person,
-                        onApprove = { onApprove(person.groupId) },
-                        onDeny = { onDeny(person.groupId) },
+                        contact = contact,
+                        onApprove = { onApprove(contact.localContactId) },
+                        onDeny = { onDeny(contact.localContactId) },
                     )
                 }
                 item { Spacer(Modifier.height(8.dp)) }
             }
-            if (groups.isNotEmpty() || needle.isNotEmpty()) {
+            if (contacts.isNotEmpty() || needle.isNotEmpty()) {
                 item {
-                    val count = groups.size
+                    val count = contacts.size
                     Text(
                         when {
                             needle.isNotEmpty() -> "$count ${if (count == 1) "match" else "matches"}"
@@ -283,7 +283,7 @@ internal fun ContactsScreen(
                     )
                 }
             }
-            if (groups.isEmpty() && needle.isNotEmpty()) {
+            if (contacts.isEmpty() && needle.isNotEmpty()) {
                 item {
                     Text(
                         "No contacts match \"$needle\".",
@@ -293,17 +293,17 @@ internal fun ContactsScreen(
                     )
                 }
             }
-            items(groups, key = { it.groupId }) { group ->
-                ContactGroupRow(
-                    group = group,
-                    expanded = expandedGroupId == group.groupId,
-                    onOpenPerson = onOpenPerson,
+            items(contacts, key = { it.localContactId }) { contact ->
+                ContactRow(
+                    contact = contact,
+                    expanded = expandedContactId == contact.localContactId,
+                    onOpenContact = onOpenContact,
                     onOpenDevice = onOpen,
                     onToggle = {
-                        expandedGroupId = if (expandedGroupId == group.groupId) {
+                        expandedContactId = if (expandedContactId == contact.localContactId) {
                             null
                         } else {
-                            group.groupId
+                            contact.localContactId
                         }
                     },
                 )
@@ -355,7 +355,7 @@ private fun DeviceResetBanner(name: String, onDismiss: () -> Unit) {
 
 @Composable
 internal fun RequestRow(
-    person: ContactGroupView,
+    contact: ContactView,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
 ) {
@@ -373,21 +373,21 @@ internal fun RequestRow(
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Avatar(
-                    person.displayName,
-                    imagePath = person.avatarPath,
+                    contact.displayName,
+                    imagePath = contact.avatarPath,
                 )
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        person.displayName,
+                        contact.displayName,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Medium,
                     )
                     Text(
-                        if (person.devices.size == 1) {
+                        if (contact.devices.size == 1) {
                             "Wants to connect. Nothing is shared until you allow it."
                         } else {
-                            "${person.devices.size} devices want to connect. Nothing is shared " +
+                            "${contact.devices.size} devices want to connect. Nothing is shared " +
                                 "until you allow it."
                         },
                         style = MaterialTheme.typography.bodySmall,
@@ -405,10 +405,10 @@ internal fun RequestRow(
 }
 
 @Composable
-internal fun ContactGroupRow(
-    group: ContactGroupView,
+internal fun ContactRow(
+    contact: ContactView,
     expanded: Boolean,
-    onOpenPerson: (String) -> Unit,
+    onOpenContact: (String) -> Unit,
     onOpenDevice: (String) -> Unit,
     onToggle: () -> Unit,
 ) {
@@ -435,16 +435,16 @@ internal fun ContactGroupRow(
                     .padding(start = 16.dp, end = 10.dp, top = 13.dp, bottom = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.noRippleClickable { onOpenPerson(group.groupId) }) {
+                Box(Modifier.noRippleClickable { onOpenContact(contact.localContactId) }) {
                     Avatar(
-                        group.displayName,
-                        imagePath = group.avatarPath,
+                        contact.displayName,
+                        imagePath = contact.avatarPath,
                     )
                 }
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        group.displayName,
+                        contact.displayName,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -455,24 +455,24 @@ internal fun ContactGroupRow(
                         Box(
                             Modifier
                                 .size(7.dp)
-                                .background(contactGroupStatusColor(group), CircleShape),
+                                .background(contactStatusColor(contact), CircleShape),
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            contactGroupStatus(group),
+                            contactStatus(contact),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
-                if (group.showsIdChangedPill || group.showsNotSyncedPill) {
+                if (contact.showsIdChangedPill || contact.showsNotSyncedPill) {
                     Spacer(Modifier.width(8.dp))
                     Column(
                         horizontalAlignment = Alignment.End,
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        if (group.showsIdChangedPill) IdChangedPill()
-                        if (group.showsNotSyncedPill) NotSyncedPill()
+                        if (contact.showsIdChangedPill) IdChangedPill()
+                        if (contact.showsNotSyncedPill) NotSyncedPill()
                     }
                 }
                 Box(
@@ -503,7 +503,7 @@ internal fun ContactGroupRow(
             ) {
                 Column {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    group.devices.forEachIndexed { index, device ->
+                    contact.devices.forEachIndexed { index, device ->
                         if (index > 0) {
                             HorizontalDivider(
                                 modifier = Modifier.padding(start = 74.dp, end = 16.dp),
@@ -523,7 +523,7 @@ internal fun ContactGroupRow(
 }
 
 @Composable
-internal fun DeviceRow(device: ContactView, onClick: () -> Unit) {
+internal fun DeviceRow(device: DeviceView, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()

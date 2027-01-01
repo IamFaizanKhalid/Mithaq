@@ -11,16 +11,16 @@ import org.junit.Test
 import java.nio.file.Files
 
 class ContactStoreRotationTest {
-    private fun store(): ContactStore {
+    private fun store(): DeviceStore {
         val dir = Files.createTempDirectory("mithaq-contacts-test").toFile()
-        return ContactStore(dir)
+        return DeviceStore(dir)
     }
 
     private fun addPeer(
-        store: ContactStore,
+        store: DeviceStore,
         identity: Identity,
         name: String = "Peer",
-    ): Contact {
+    ): Device {
         val result = store.add(
             identity.contactId,
             name,
@@ -29,8 +29,8 @@ class ContactStoreRotationTest {
             approved = true,
             signingKey = identity.signingPublicKey,
         )
-        assertTrue(result is AddContactResult.Added)
-        return (result as AddContactResult.Added).contact
+        assertTrue(result is AddDeviceResult.Added)
+        return (result as AddDeviceResult.Added).device
     }
 
     @Test
@@ -306,7 +306,7 @@ class ContactStoreRotationTest {
     @Test
     fun alertAndPillLifecyclePersistsUntilAcknowledged() {
         val dir = Files.createTempDirectory("mithaq-contacts-test").toFile()
-        val store = ContactStore(dir)
+        val store = DeviceStore(dir)
         val a0 = Identity.generate()
         val a1 = Identity.successorOf(a0)
         addPeer(store, a0)
@@ -315,16 +315,16 @@ class ContactStoreRotationTest {
         assertFalse(changed.rotationPill)
 
         store.markRotationAlerted(a1.contactId)
-        assertTrue(ContactStore(dir).get(a1.contactId)!!.rotationAlerted)
+        assertTrue(DeviceStore(dir).get(a1.contactId)!!.rotationAlerted)
         store.showRotationPill(a1.contactId)
-        val reopened = ContactStore(dir).get(a1.contactId)!!
+        val reopened = DeviceStore(dir).get(a1.contactId)!!
         assertTrue(reopened.rotationAlerted)
         assertTrue(reopened.rotationPill)
         assertNotNull(reopened.rotationNotice)
         assertEquals(1, reopened.previousKeys.size)
 
         store.dismissRotationNotice(a1.contactId)
-        val acknowledged = ContactStore(dir).get(a1.contactId)!!
+        val acknowledged = DeviceStore(dir).get(a1.contactId)!!
         assertNull(acknowledged.rotationNotice)
         assertFalse(acknowledged.rotationAlerted)
         assertFalse(acknowledged.rotationPill)
@@ -364,7 +364,7 @@ class ContactStoreRotationTest {
         val dir = Files.createTempDirectory("mithaq-contacts-mismatch").toFile()
         val peer = Identity.generate()
         val localOld = Identity.generate()
-        val store = ContactStore(dir)
+        val store = DeviceStore(dir)
         val result = store.add(
             peer.contactId,
             "Peer",
@@ -373,7 +373,7 @@ class ContactStoreRotationTest {
             approved = true,
             signingKey = peer.signingPublicKey,
         )
-        assertTrue(result is AddContactResult.Added)
+        assertTrue(result is AddDeviceResult.Added)
         store.markAllAwaitingMyRotation(defaultKnownLocalKeyId = localOld.contactId)
         assertTrue(localOld.contactId in store.neededLocalKeyIds())
 
@@ -386,7 +386,7 @@ class ContactStoreRotationTest {
         assertTrue(store.neededLocalKeyIds().isEmpty())
 
         // Reload from disk to verify the state is persisted.
-        val reloaded = ContactStore(dir)
+        val reloaded = DeviceStore(dir)
         assertTrue(reloaded.get(peer.contactId)!!.keyMismatch)
         assertFalse(reloaded.get(peer.contactId)!!.approved)
 
@@ -400,7 +400,7 @@ class ContactStoreRotationTest {
             approved = false,
             pendingOutgoing = true,
         )
-        assertTrue(readded is AddContactResult.AlreadyExists)
+        assertTrue(readded is AddDeviceResult.AlreadyExists)
         assertFalse(reloaded.get(peer.contactId)!!.keyMismatch)
         assertTrue(reloaded.get(peer.contactId)!!.requestQueued)
     }

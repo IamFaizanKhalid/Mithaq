@@ -1,7 +1,7 @@
 package com.iamfaizankhalid.mithaq.core.endpoint
 
-import com.iamfaizankhalid.mithaq.core.contacts.Contact
-import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.contacts.Device
+import com.iamfaizankhalid.mithaq.core.contacts.DeviceStore
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.transport.IrohTicket
 import kotlinx.coroutines.CancellationException
@@ -13,14 +13,14 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 data class EndpointPublishResult(
-    val contacts: Int,
+    val devices: Int,
     val stored: Int,
     val skipped: Int = 0,
     val failed: Int = 0,
 ) {
     /**
-     * True when every eligible contact is either confirmed by at least one
-     * DHT node or already current. One unconfirmed contact leaves the run
+     * True when every eligible device is either confirmed by at least one
+     * DHT node or already current. One unconfirmed device leaves the run
      * unconfirmed so the caller can retry only what failed.
      */
     val confirmed: Boolean get() = failed == 0
@@ -36,43 +36,43 @@ data class EndpointPublishResult(
  */
 class EndpointDirectory(
     private val identity: Identity,
-    private val contacts: ContactStore,
+    private val devices: DeviceStore,
     private val dht: DhtClient,
     private val clock: () -> Long = System::currentTimeMillis,
     private val log: (String) -> Unit = {},
     private val recordTtlMs: Long = EndpointRecord.DEFAULT_TTL_MS,
     private val selectedRelays: (() -> List<String>)? = null,
 ) {
-    private fun saltFor(ownIdentity: Identity, contact: Contact): ByteArray? = runCatching {
+    private fun saltFor(ownIdentity: Identity, device: Device): ByteArray? = runCatching {
         EndpointLookup.pairwiseSalt(
             ownContactId = ownIdentity.contactId,
-            peerContactId = contact.contactId,
+            peerContactId = device.contactId,
             ownPrivateKey = ownIdentity.privateKey,
-            peerPublicKey = contact.publicKey,
+            peerPublicKey = device.publicKey,
         )
     }.onFailure {
         log("endpoint refresh: could not derive lookup token: ${it.message}")
     }.getOrNull()
 
-    /** The local key pair a contact currently knows for us. */
-    private fun ownIdentityFor(contact: Contact): Identity =
-        identity.handshakeIdentity(contact.knownLocalKeyId, contact.awaitingMyRotation)
+    /** The local key pair a device currently knows for us. */
+    private fun ownIdentityFor(device: Device): Identity =
+        identity.handshakeIdentity(device.knownLocalKeyId, device.awaitingMyRotation)
 
     /**
-     * Pairwise lookup salts a contact might still have published under.
-     * Normally the contact knows our current key. While it has not learned
+     * Pairwise lookup salts a device might still have published under.
+     * Normally the device knows our current key. While it has not learned
      * our restored key yet, use the exact old key pair recorded for it; a
-     * legacy contact without a recorded key tries every retired pair.
+     * legacy device without a recorded key tries every retired pair.
      */
-    private fun lookupSaltsFor(contact: Contact): List<ByteArray> {
-        val ownIdentities = if (contact.awaitingMyRotation && contact.knownLocalKeyId == null) {
+    private fun lookupSaltsFor(device: Device): List<ByteArray> {
+        val ownIdentities = if (device.awaitingMyRotation && device.knownLocalKeyId == null) {
             identity.handshakeIdentities()
         } else {
-            listOf(ownIdentityFor(contact))
+            listOf(ownIdentityFor(device))
         }
         val salts = ArrayList<ByteArray>(ownIdentities.size)
         for (ownIdentity in ownIdentities) {
-            val salt = saltFor(ownIdentity, contact) ?: continue
+            val salt = saltFor(ownIdentity, device) ?: continue
             if (salts.none { it.contentEquals(salt) }) salts += salt
         }
         return salts
@@ -100,7 +100,7 @@ class EndpointDirectory(
 
     suspend fun publishAll(local: LocalEndpoint): EndpointPublishResult {
         val issuedAt = clock()
-        // One signed record per local key pair in use: restored contacts may
+        // One signed record per local key pair in use: restored devices may
         // still know an older pair and verify a record under that identity.
         val records = HashMap<String, EndpointRecord?>()
         fun recordFor(ownIdentity: Identity): EndpointRecord? {
@@ -134,15 +134,15 @@ class EndpointDirectory(
         var failed = 0
         val generation = dht.configurationGeneration()
         val renewBefore = renewMarginMs()
-        for (contact in contacts.all()) {
+        for (device in devices.all()) {
             currentCoroutineContext().ensureActive()
-            if (!contact.approved || contact.blocked || contact.unpaired) continue
-            if (contact.signingKey == null) continue
-            val ownIdentity = ownIdentityFor(contact)
-            val salt = saltFor(ownIdentity, contact) ?: continue
+            if (!device.approved || device.blocked || device.unpaired) continue
+            if (device.signingKey == null) continue
+            val ownIdentity = ownIdentityFor(device)
+            val salt = saltFor(ownIdentity, device) ?: continue
             val record = recordFor(ownIdentity) ?: continue
             val target = EndpointLookup.dhtTarget(ownIdentity.signingPublicKey, salt)
-            val cached = synchronized(publishedCacheLock) { publishedCache[contact.contactId] }
+            val cached = synchronized(publishedCacheLock) { publishedCache[device.contactId] }
             if (cached != null &&
                 cached.dhtGeneration == generation &&
                 cached.ownContactId == ownIdentity.contactId &&
@@ -172,14 +172,14 @@ class EndpointDirectory(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
-                log("endpoint refresh: publish for ${contact.displayName} failed: ${error.message}")
+                log("endpoint refresh: publish for ${device.displayName} failed: ${error.message}")
                 0
             }
             if (accepted > 0) {
                 published++
                 stored += accepted
                 synchronized(publishedCacheLock) {
-                    publishedCache[contact.contactId] = PublishedRecord(
+                    publishedCache[device.contactId] = PublishedRecord(
                         ownContactId = ownIdentity.contactId,
                         target = target.copyOf(),
                         record = record,
@@ -192,30 +192,30 @@ class EndpointDirectory(
         }
         if (published > 0 || skipped > 0) {
             log(
-                "endpoint refresh: published current address for $published contact(s) " +
+                "endpoint refresh: published current address for $published device(s) " +
                     "to $stored DHT node(s)" +
                     if (skipped > 0) ", skipped $skipped unchanged" else "",
             )
         }
         if (failed > 0) {
-            log("endpoint refresh: $failed contact(s) unconfirmed by any DHT node")
+            log("endpoint refresh: $failed device(s) unconfirmed by any DHT node")
         }
         return EndpointPublishResult(published, stored, skipped, failed)
     }
 
     /**
-     * Fetches and verifies [contact]'s current signed record, saves the ticket
+     * Fetches and verifies [device]'s current signed record, saves the ticket
      * for later dials and returns the record. Returns null on any lookup,
      * signature, identity, age or expiry failure so the caller keeps using
      * the saved ticket.
      */
-    suspend fun lookup(contact: Contact): EndpointRecord? {
-        val signingKey = contact.signingKey
+    suspend fun lookup(device: Device): EndpointRecord? {
+        val signingKey = device.signingKey
         if (signingKey == null || signingKey.size != 32) {
-            log("endpoint refresh: ${contact.displayName} has no signing key")
+            log("endpoint refresh: ${device.displayName} has no signing key")
             return null
         }
-        val salts = lookupSaltsFor(contact)
+        val salts = lookupSaltsFor(device)
         if (salts.isEmpty()) return null
         val started = System.currentTimeMillis()
         val outcomes = coroutineScope {
@@ -231,28 +231,28 @@ class EndpointDirectory(
         val nodes = outcomes.maxOfOrNull { it.nodes } ?: 0
         if (value == null) {
             log(
-                "endpoint refresh: no record for ${contact.displayName} " +
+                "endpoint refresh: no record for ${device.displayName} " +
                     "($nodes node(s), ${elapsed}ms)",
             )
             return null
         }
         val record = EndpointRecord.fromBytes(value.value)
         if (record == null) {
-            log("endpoint refresh: rejected malformed record for ${contact.displayName}")
+            log("endpoint refresh: rejected malformed record for ${device.displayName}")
             return null
         }
-        val latest = contacts.get(contact.contactId) ?: return null
+        val latest = devices.get(device.contactId) ?: return null
         if (!latest.approved || latest.blocked || latest.unpaired) {
-            log("endpoint refresh: ignored record for ${contact.displayName}: contact changed")
+            log("endpoint refresh: ignored record for ${device.displayName}: device changed")
             return null
         }
         val now = clock()
         val reason = record.rejectionReason(latest, now)
         if (reason != null) {
-            log("endpoint refresh: rejected record for ${contact.displayName}: $reason")
+            log("endpoint refresh: rejected record for ${device.displayName}: $reason")
             return null
         }
-        // The Noise handshake still authenticates the contact, so a changed
+        // The Noise handshake still authenticates the device, so a changed
         // Iroh endpoint id is safe and can be the very thing a reinstall or a
         // restored endpoint key needs to fix.
         val recordTicket = record.toTicket()
@@ -264,18 +264,18 @@ class EndpointDirectory(
             val hadRecordRelay = IrohTicket.relays(recordTicket).isNotEmpty()
             log(
                 if (!hadRecordRelay && IrohTicket.relays(ticket).isNotEmpty()) {
-                    "endpoint refresh: ${contact.displayName} record has no relay; " +
+                    "endpoint refresh: ${device.displayName} record has no relay; " +
                         "keeping the previously saved selected relay"
                 } else {
-                    "endpoint refresh: ${contact.displayName} record relays filtered to selected relays"
+                    "endpoint refresh: ${device.displayName} record relays filtered to selected relays"
                 },
             )
         }
-        contacts.setIroh(contact.contactId, ticket)
+        devices.setIroh(device.contactId, ticket)
         val ageSeconds = ((now - record.issuedAt) / 1_000L).coerceAtLeast(0L)
         val expiresInSeconds = ((record.expiresAt - now) / 1_000L).coerceAtLeast(0L)
         log(
-            "endpoint refresh: ${contact.displayName} record age=${ageSeconds}s " +
+            "endpoint refresh: ${device.displayName} record age=${ageSeconds}s " +
                 "expiresIn=${expiresInSeconds}s relay=${record.relay ?: "none"} " +
                 "relays=${record.relays.size} addrs=${record.directAddresses.size} " +
                 "tcp=${record.tcpAddresses.size} nodes=$nodes ${elapsed}ms",

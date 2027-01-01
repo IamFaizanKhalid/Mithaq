@@ -2,7 +2,7 @@ package com.iamfaizankhalid.mithaq.core.discovery
 
 import android.content.Context
 import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
-import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.contacts.DeviceStore
 import com.iamfaizankhalid.mithaq.core.contacts.Endpoint
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Identity
@@ -38,11 +38,11 @@ data class DiscoveredPeer(
  * The listener is passive: it answers probes but never scans on its own. While
  * the user has a nearby-devices screen open, the UI sends a periodic announce
  * probe; peers that are visible answer with an unsigned identity card (id,
- * name, key, TCP port). The key is pinned into the contact book only when the
+ * name, key, TCP port). The key is pinned into the device book only when the
  * user adds the peer, and the Noise handshake authenticates it afterwards.
  *
  * A device answers unknown peers only while it is discoverable; otherwise only
- * known contacts are answered.
+ * known devices are answered.
  */
 class LanDiscovery(
     private val context: Context,
@@ -50,7 +50,7 @@ class LanDiscovery(
     private val localDisplayName: () -> String,
     private val localDeviceKind: () -> String = { "" },
     private val tcpPort: () -> Int,
-    private val contacts: ContactStore,
+    private val devices: DeviceStore,
     private val discoverable: () -> Boolean = { true },
     private val onDiscovered: () -> Unit = {},
     private val externalPort: () -> Int = { 0 },
@@ -102,7 +102,7 @@ class LanDiscovery(
         return entry.endpoints
     }
 
-    /** Contact IDs that probed us recently, with a small hard cap. */
+    /** Device IDs that probed us recently, with a small hard cap. */
     private val probers = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
             size > 256
@@ -221,14 +221,14 @@ class LanDiscovery(
 
     /**
      * Sends a bounded probe round. Returns every peer that answered, including
-     * peers that are not in the contact book (useful for explicit scans).
+     * peers that are not in the device book (useful for explicit scans).
      */
     suspend fun probe(
         timeoutMs: Long = 3_000,
         targetContactId: String? = null,
     ): List<DiscoveredPeer> = withContext(Dispatchers.IO) {
         val datagram = socket ?: return@withContext emptyList()
-        val target = targetContactId?.let { contacts.get(it) }
+        val target = targetContactId?.let { devices.get(it) }
         val packet = probePacket()
         val started = System.currentTimeMillis()
         var nextProbe = 0L
@@ -307,9 +307,9 @@ class LanDiscovery(
         val (contactId, mappedPort) = parseProbe(body)
         if (contactId.isEmpty() || contactId == identity.contactId) return
         if (isLocalHost(packet.address)) return
-        // Known contacts always get an answer. Unknown peers only learn about a
+        // Known devices always get an answer. Unknown peers only learn about a
         // device that has explicitly opted into nearby visibility.
-        val known = contacts.get(contactId) != null
+        val known = devices.get(contactId) != null
         if (!known && !discoverable()) return
         if (mappedPort in 1..65535) {
             rememberReturn(contactId, packet.address, mappedPort)
@@ -418,16 +418,16 @@ class LanDiscovery(
             previous == null || previous.endpoint != stablePeer.endpoint
         }
         val peer = stablePeer
-        if (contacts.get(peer.contactId) != null) {
-            contacts.updateEndpoint(peer.contactId, peer.endpoint)
-            contacts.setDeviceKind(peer.contactId, peer.deviceKind)
+        if (devices.get(peer.contactId) != null) {
+            devices.updateEndpoint(peer.contactId, peer.endpoint)
+            devices.setDeviceKind(peer.contactId, peer.deviceKind)
             val signing = runCatching { Base64.decode(peer.signingKeyBase64, Base64.NO_WRAP) }
                 .getOrNull()
                 ?.takeIf { it.size == 32 }
-            contacts.setSigningKey(peer.contactId, signing)
+            devices.setSigningKey(peer.contactId, signing)
         }
         if (isNew) {
-            if (contacts.get(peer.contactId) != null) {
+            if (devices.get(peer.contactId) != null) {
                 log("discovery: found ${peer.displayName} at ${peer.endpoint.label()}")
             } else {
                 log("discovery: nearby ${peer.displayName} (${peer.contactId})")
@@ -599,7 +599,7 @@ class LanDiscovery(
 
     private fun sendMdnsAnswer(datagram: MulticastSocket) {
         // A hidden device still answers the identity-aware UDP probe for
-        // known contacts; mDNS cannot carry the querier's identity, so it is
+        // known devices; mDNS cannot carry the querier's identity, so it is
         // only answered while nearby visibility is on.
         if (!discoverable()) return
         val txt = mapOf(

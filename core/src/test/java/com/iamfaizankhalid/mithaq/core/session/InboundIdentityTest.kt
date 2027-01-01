@@ -1,7 +1,7 @@
 package com.iamfaizankhalid.mithaq.core.session
 
-import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
-import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
+import com.iamfaizankhalid.mithaq.core.contacts.DeviceStore
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.identity.IdentityHandshake
 import org.junit.Assert.assertEquals
@@ -14,9 +14,9 @@ import org.junit.Test
 import java.nio.file.Files
 
 class InboundIdentityTest {
-    private fun storeWith(identity: Identity): ContactStore {
+    private fun storeWith(identity: Identity): DeviceStore {
         val dir = Files.createTempDirectory("mithaq-inbound-identity-test").toFile()
-        val store = ContactStore(dir)
+        val store = DeviceStore(dir)
         val result = store.add(
             identity.contactId,
             "Peer",
@@ -25,7 +25,7 @@ class InboundIdentityTest {
             approved = true,
             signingKey = identity.signingPublicKey,
         )
-        assertTrue(result is AddContactResult.Added)
+        assertTrue(result is AddDeviceResult.Added)
         return store
     }
 
@@ -39,10 +39,10 @@ class InboundIdentityTest {
         val old = Identity.generate()
         val restored = Identity.successorOf(old)
         val fresh = storeWith(old)
-        val contact = fresh.get(old.contactId)!!
-        val decision = InboundIdentity.acceptKnownContact(
-            contacts = fresh,
-            contact = contact,
+        val device = fresh.get(old.contactId)!!
+        val decision = InboundIdentity.acceptKnownDevice(
+            devices = fresh,
+            device = device,
             initiatorId = old.contactId,
             remoteKey = old.publicKey,
             handshake = handshake(restored),
@@ -72,11 +72,11 @@ class InboundIdentityTest {
                 successor.signingPublicKey,
             ),
         )
-        val contact = store.get(successor.contactId)!!
+        val device = store.get(successor.contactId)!!
         val logs = mutableListOf<String>()
-        val decision = InboundIdentity.acceptKnownContact(
-            contacts = store,
-            contact = contact,
+        val decision = InboundIdentity.acceptKnownDevice(
+            devices = store,
+            device = device,
             initiatorId = original.contactId,
             remoteKey = original.publicKey,
             handshake = handshake(original),
@@ -102,13 +102,13 @@ class InboundIdentityTest {
         val peer = Identity.generate()
         val stranger = Identity.generate()
         val store = storeWith(peer)
-        val contact = store.get(peer.contactId)!!
+        val device = store.get(peer.contactId)!!
         val offered = IdentityHandshake.decode(
             IdentityHandshake.encode(peer.publicKey, stranger.signingPublicKey),
         )
-        val decision = InboundIdentity.acceptKnownContact(
-            contacts = store,
-            contact = contact,
+        val decision = InboundIdentity.acceptKnownDevice(
+            devices = store,
+            device = device,
             initiatorId = peer.contactId,
             remoteKey = peer.publicKey,
             handshake = offered,

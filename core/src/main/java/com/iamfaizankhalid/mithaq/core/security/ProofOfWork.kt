@@ -5,7 +5,7 @@ import java.security.SecureRandom
 
 /**
  * Small proof-of-work challenge used before an unknown peer may create a
- * contact request.
+ * device request.
  *
  * A single genuine request costs a fraction of a second on a phone. A script
  * that cycles fresh identities must pay that cost for every request, while the

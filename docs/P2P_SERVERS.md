@@ -177,8 +177,8 @@ Because Mithaq does not terminate TLS:
   per-service tokens/cookies and reject unexpected `Origin` values. Consider
   confirmation on first access from an untrusted origin. Localhost requests
   are not automatically safe from CSRF or DNS rebinding.
-- Keep contact grants per service (or per person/group where explicitly
-  chosen); never expose every service to every contact.
+- Keep contact grants per service (or per contact or contact label where
+  explicitly chosen); never expose every service to every contact.
 - Revocation and suspension must take effect immediately. While connections
   are suspended, the local listener should return a clear error (for HTTP, a
   503) or close opaque streams rather than hanging.
@@ -195,8 +195,8 @@ Because Mithaq does not terminate TLS:
   port is taken? A changing port breaks saved bookmarks.
 - What is the stable user-facing label for `<contact-device>` and
   `<service>`? How does it survive identity rotation, renames and multiple
-  devices per person?
-- Should grants be per contact device, per person, or per service with a
+  devices per contact?
+- Should grants be per device, per contact, or per service with a
   contact picker?
 - How are locally trusted certificates provisioned without making the user
   install a CA manually? Is HTTP-only acceptable for the first slice?

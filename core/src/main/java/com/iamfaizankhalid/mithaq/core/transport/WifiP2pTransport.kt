@@ -44,7 +44,7 @@ import kotlin.coroutines.resume
  * identical to a shared-network connection. Only group setup lives here.
  *
  * The Mithaq ContactID is published as a DNS-SD TXT record, so a discovered
- * P2P device can be matched to a contact without trusting its device name.
+ * P2P device can be matched to a known device without trusting its device name.
  */
 class WifiP2pTransport(
     private val context: Context,
@@ -158,7 +158,7 @@ class WifiP2pTransport(
 
     /**
      * Peer P2P addresses learned from earlier groups. The P2P device name is
-     * the phone's own name, which need not match the contact alias at all, so
+     * the phone's own name, which need not match the device alias at all, so
      * remembering the address once a group has formed is the only reliable
      * way to find the same phone again.
      */
@@ -185,7 +185,7 @@ class WifiP2pTransport(
     /** MAC of the peer in the current group, when one is formed. */
     fun peerMac(): String? = groupPeerMac
 
-    /** Remembers which P2P device belongs to a contact after a group forms. */
+    /** Remembers which P2P device belongs to a known device after a group forms. */
     fun rememberPeer(contactId: String, address: String) {
         if (contactId.isNotBlank() && address.isNotBlank()) {
             knownAddresses[contactId] = address
@@ -619,7 +619,7 @@ class WifiP2pTransport(
         }
 
     /**
-     * The P2P device name is the phone's own name, while a contact alias can
+     * The P2P device name is the phone's own name, while a device alias can
      * be the model ("Galaxy A07" versus "Faizan's A07"). Prefer an exact or
      * substring match, then fall back to the model word shared by both.
      */

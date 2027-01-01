@@ -341,21 +341,21 @@ class MithaqService : Service() {
                 val pending = if (snapshot.connectionsSuspended) {
                     emptyList()
                 } else {
-                    snapshot.contactGroups.filter { it.pendingIncoming }
+                    snapshot.contacts.filter { it.pendingIncoming }
                 }
-                val ids = pending.mapTo(HashSet()) { it.groupId }
+                val ids = pending.mapTo(HashSet()) { it.localContactId }
                 RequestPopup.sync(this@MithaqService, ids)
-                val fresh = pending.filter { it.groupId !in knownRequests }
+                val fresh = pending.filter { it.localContactId !in knownRequests }
                 knownRequests = ids
-                fresh.forEach { person ->
+                fresh.forEach { contact ->
                     RequestPopup.show(
                         context = this@MithaqService,
-                        personId = person.groupId,
-                        name = person.displayName,
-                        dropOffer = person.dropOffer,
+                        localContactId = contact.localContactId,
+                        name = contact.displayName,
+                        dropOffer = contact.dropOffer,
                         callbacks = RequestPopup.Callbacks(
-                            onAllow = { engine.approvePerson(it) },
-                            onReject = { engine.rejectPerson(it) },
+                            onAllow = { engine.approveContact(it) },
+                            onReject = { engine.rejectContact(it) },
                         ),
                     )
                 }
@@ -371,7 +371,7 @@ class MithaqService : Service() {
     private fun watchDeviceChanges() {
         requestScope.launch {
             engine.state.collect { snapshot ->
-                val changed = snapshot.contacts.filter { it.rotationNotice != null }
+                val changed = snapshot.devices.filter { it.rotationNotice != null }
                 val activeIds = changed.mapTo(HashSet()) { it.contactId }
                 val stale = knownDeviceAlerts.filter { it !in activeIds }
                 stale.forEach { contactId ->

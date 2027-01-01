@@ -25,7 +25,7 @@ import com.iamfaizankhalid.mithaq.ui.BrandLink
  * The full-screen approval for a phone held close, kept minimal on purpose:
  * the device name and two actions, the way NameDrop works. The offer only
  * exists because the user turned MithaqDrop on, and nothing is shared until
- * both people confirm.
+ * both devices confirm.
  */
 @Composable
 internal fun MithaqDropDialog(
@@ -61,7 +61,7 @@ internal fun MithaqDropDialog(
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    "Nothing is shared until the other person allows it.",
+                    "Nothing is shared until the other device allows it.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,

@@ -1,6 +1,6 @@
 package com.iamfaizankhalid.mithaq.core.endpoint
 
-import com.iamfaizankhalid.mithaq.core.contacts.Contact
+import com.iamfaizankhalid.mithaq.core.contacts.Device
 import com.iamfaizankhalid.mithaq.core.identity.ContactId
 import com.iamfaizankhalid.mithaq.core.identity.Ed25519
 import com.iamfaizankhalid.mithaq.core.identity.Identity
@@ -16,7 +16,7 @@ import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-/** The local address set published for each contact. Reachability data only. */
+/** The local address set published for each device. Reachability data only. */
 data class LocalEndpoint(
     val endpointId: String,
     val relay: String?,
@@ -74,13 +74,13 @@ data class EndpointRecord(
         .toString()
 
     /**
-     * Returns null when the record is acceptable for [contact] at [now], or a
+     * Returns null when the record is acceptable for [device] at [now], or a
      * short diagnostic reason when it must be rejected.
      */
-    fun rejectionReason(contact: Contact, now: Long): String? {
-        val signingKey = contact.signingKey
-        if (signingKey == null || signingKey.size != 32) return "contact has no signing key"
-        if (contactId != contact.contactId) return "record contact does not match"
+    fun rejectionReason(device: Device, now: Long): String? {
+        val signingKey = device.signingKey
+        if (signingKey == null || signingKey.size != 32) return "device has no signing key"
+        if (contactId != device.contactId) return "record device does not match"
         if (!ENDPOINT_ID.matches(endpointId)) return "invalid endpoint id"
         relay?.let { if (!validRelay(it)) return "invalid relay" }
         if (relays.size > MAX_RELAYS || relays.any { !validRelay(it) }) return "invalid relay list"
@@ -101,7 +101,7 @@ data class EndpointRecord(
         return if (valid) null else "signature does not match"
     }
 
-    fun verify(contact: Contact, now: Long): Boolean = rejectionReason(contact, now) == null
+    fun verify(device: Device, now: Long): Boolean = rejectionReason(device, now) == null
 
     private fun signingInput(): ByteArray {
         val out = ByteArrayOutputStream()
@@ -270,7 +270,7 @@ data class EndpointRecord(
  *
  * Both sides compute the same target from the shared X25519 secret and the two
  * ContactIDs. A DHT node only sees the resulting SHA-1 target and a salt; it
- * cannot link it to an identity or derive the contact graph.
+ * cannot link it to an identity or derive the device graph.
  */
 object EndpointLookup {
     const val PROTOCOL = "mithaq-endpoint-v1"
@@ -281,8 +281,8 @@ object EndpointLookup {
         ownPrivateKey: ByteArray,
         peerPublicKey: ByteArray,
     ): ByteArray {
-        require(ContactId.isWellFormed(ownContactId)) { "invalid own contact id" }
-        require(ContactId.isWellFormed(peerContactId)) { "invalid peer contact id" }
+        require(ContactId.isWellFormed(ownContactId)) { "invalid own device id" }
+        require(ContactId.isWellFormed(peerContactId)) { "invalid peer device id" }
         require(ownPrivateKey.size == 32) { "own X25519 key must be 32 bytes" }
         require(peerPublicKey.size == 32) { "peer X25519 key must be 32 bytes" }
         val shared = ByteArray(32)

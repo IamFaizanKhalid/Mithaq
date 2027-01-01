@@ -76,8 +76,8 @@ data class IdentityKeyPair(
  * Stable Mithaq identity: one X25519 key pair for Noise and one Ed25519 key
  * pair for signing. Only one device is active per identity at a time;
  * restoring a backup creates a fresh key pair and keeps only the backed-up
- * key pairs that an unsynced contact still needs to reconnect, deleting each
- * old pair as soon as no contact needs it.
+ * key pairs that an unsynced device still needs to reconnect, deleting each
+ * old pair as soon as no device needs it.
  */
 class Identity private constructor(
     val privateKey: ByteArray,
@@ -86,8 +86,8 @@ class Identity private constructor(
     val signingPublicKey: ByteArray,
     /**
      * Full identity key pairs this identity retired through restores, oldest
-     * first. Each entry is kept only while at least one unsynced contact last
-     * knew it, so that contact can be reached once with the old key pair and
+     * first. Each entry is kept only while at least one unsynced device last
+     * knew it, so that device can be reached once with the old key pair and
      * told about the current key. It is deleted afterwards.
      */
     previousKeys: List<IdentityKeyPair> = emptyList(),
@@ -123,8 +123,8 @@ class Identity private constructor(
     }
 
     /**
-     * Picks the key pair a contact knows. New backups record the exact old
-     * key per contact; a legacy contact waiting for sync without a recorded
+     * Picks the key pair a device knows. New backups record the exact old
+     * key per device; a legacy device waiting for sync without a recorded
      * key falls back to the immediate predecessor, then the current key.
      */
     fun handshakeIdentity(keyId: String?, awaitingMyRotation: Boolean = false): Identity {
@@ -231,7 +231,7 @@ class Identity private constructor(
          * The new key pair is fresh; backed-up key pairs are carried over
          * provisionally so contacts that last connected with any of them can
          * be reached once and told the new public key. The caller prunes the
-         * ones no unsynced contact needs after contacts are restored.
+         * ones no unsynced device needs after devices are restored.
          */
         fun successorOf(old: Identity, alsoRetired: List<Identity> = emptyList()): Identity {
             val fresh = generate()
@@ -245,7 +245,7 @@ class Identity private constructor(
             }
             old.previousKeys.forEach(::addPair)
             addPair(old.toKeyPair())
-            // Contacts kept on the device (not replaced by the backup) may
+            // Devices kept on the device (not replaced by the backup) may
             // know the live local key or one of its predecessors. Keep those
             // pairs too so they can still be reached once with their key.
             alsoRetired.forEach { other ->

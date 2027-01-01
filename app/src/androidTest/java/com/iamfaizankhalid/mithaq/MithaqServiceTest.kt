@@ -8,7 +8,7 @@ import android.os.IBinder
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
-import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.session.ConnectionManager
@@ -119,7 +119,7 @@ class MithaqServiceTest {
         links.clear()
         for (contactId in contacts.toList()) {
             runCatching {
-                if (engine.contacts.get(contactId) != null) engine.removeContact(contactId)
+                if (engine.devices.get(contactId) != null) engine.removeDevice(contactId)
             }
         }
         cleanEngineTraces()
@@ -152,18 +152,18 @@ class MithaqServiceTest {
         val peerA = Identity.generate()
         val peerB = Identity.generate()
         val peerBlocked = Identity.generate()
-        val idA = addContact(peerA)
-        val idB = addContact(peerB)
-        val idBlocked = addContact(peerBlocked)
-        engine.approveContact(idA)
-        engine.approveContact(idB)
-        val personId = "test-person-${System.nanoTime()}"
-        engine.contacts.assignPerson(idA, personId, "Alice")
-        engine.contacts.assignPerson(idB, personId, "Alice")
-        engine.contacts.setAlias(idA, "Phone A")
-        engine.contacts.setAlias(idB, "Phone B")
-        engine.contacts.setDeviceKind(idA, "phone")
-        engine.contacts.setBlocked(idBlocked, true)
+        val idA = addDevice(peerA)
+        val idB = addDevice(peerB)
+        val idBlocked = addDevice(peerBlocked)
+        engine.approveDevice(idA)
+        engine.approveDevice(idB)
+        val localContactId = "test-contact-${System.nanoTime()}"
+        engine.devices.assignContact(idA, localContactId, "Alice")
+        engine.devices.assignContact(idB, localContactId, "Alice")
+        engine.devices.setAlias(idA, "Phone A")
+        engine.devices.setAlias(idB, "Phone B")
+        engine.devices.setDeviceKind(idA, "phone")
+        engine.devices.setBlocked(idBlocked, true)
 
         engine.allowApplication(packageNameValue)
         events.awaitState(MithaqSdk.APP_STATE_REGISTERED)
@@ -172,8 +172,8 @@ class MithaqServiceTest {
         assertEquals(engine.displayName(), client.displayName())
 
         val book = client.contacts()
-        // The device may hold other real contacts; only this test's group is asserted.
-        val alice = checkNotNull(book.firstOrNull { it.id == personId }) { "approved group missing" }
+        // The device may hold other real contacts; only this test's contact is asserted.
+        val alice = checkNotNull(book.firstOrNull { it.id == localContactId }) { "approved contact missing" }
         assertEquals("Alice", alice.name)
         assertEquals(setOf(idA, idB), alice.devices.map { it.id }.toSet())
         val phoneA = alice.devices.first { it.id == idA }
@@ -181,7 +181,7 @@ class MithaqServiceTest {
         assertEquals("phone", phoneA.kind)
         assertFalse(phoneA.available)
         assertEquals(null, alice.devices.first { it.id == idB }.kind)
-        assertNotNull(client.contact(personId))
+        assertNotNull(client.contact(localContactId))
         assertFalse(book.any { contact -> contact.devices.any { it.id == idBlocked } })
 
         // Revoking ends the public surface and sticky until allowed again.
@@ -207,8 +207,8 @@ class MithaqServiceTest {
         events.awaitState(MithaqSdk.APP_STATE_PENDING)
 
         val peer = Identity.generate()
-        val contactId = addContact(peer)
-        engine.approveContact(contactId)
+        val contactId = addDevice(peer)
+        engine.approveDevice(contactId)
         engine.allowApplication(packageNameValue)
         events.awaitState(MithaqSdk.APP_STATE_REGISTERED)
         assertEquals(MithaqSdk.APP_STATE_REGISTERED, client.applicationState())
@@ -247,10 +247,10 @@ class MithaqServiceTest {
     @Test
     fun connectBlockingIoTimeoutsHalfCloseAndOwnership() {
         val peer = Identity.generate()
-        val contactId = addContact(peer)
+        val contactId = addDevice(peer)
         val link = openLink(peer, PeerTransport.WI_FI, "io")
         sessions()[contactId] = link.local
-        engine.approveContact(contactId)
+        engine.approveDevice(contactId)
         val events = RecordingEvents()
         val client = approvedClient(events)
 
@@ -330,10 +330,10 @@ class MithaqServiceTest {
     @Test
     fun concurrentReaderAndWriterRunWithoutDeadlock() {
         val peer = Identity.generate()
-        val contactId = addContact(peer)
+        val contactId = addDevice(peer)
         val link = openLink(peer, PeerTransport.WI_FI, "concurrent")
         sessions()[contactId] = link.local
-        engine.approveContact(contactId)
+        engine.approveDevice(contactId)
         val client = approvedClient(RecordingEvents())
         val conn = client.connect(contactId, TEST_PORT, 5_000)
         val remote = link.host.awaitIncoming(packageNameValue)
@@ -379,10 +379,10 @@ class MithaqServiceTest {
     @Test
     fun closeDeliversWritesAndFinWithoutResetForUnreadData() {
         val peer = Identity.generate()
-        val contactId = addContact(peer)
+        val contactId = addDevice(peer)
         val link = openLink(peer, PeerTransport.WI_FI, "graceful")
         sessions()[contactId] = link.local
-        engine.approveContact(contactId)
+        engine.approveDevice(contactId)
         val client = approvedClient(RecordingEvents())
         val conn = client.connect(contactId, TEST_PORT, 5_000)
         val remote = link.host.awaitIncoming(packageNameValue)
@@ -404,10 +404,10 @@ class MithaqServiceTest {
     @Test
     fun receiveWindowBackpressuresWriterUntilPeerAcknowledges() {
         val peer = Identity.generate()
-        val contactId = addContact(peer)
+        val contactId = addDevice(peer)
         val link = openLink(peer, PeerTransport.WI_FI, "window")
         sessions()[contactId] = link.local
-        engine.approveContact(contactId)
+        engine.approveDevice(contactId)
         val client = approvedClient(RecordingEvents())
         val conn = client.connect(contactId, TEST_PORT, 5_000)
         val remote = link.host.awaitIncoming(packageNameValue)
@@ -440,10 +440,10 @@ class MithaqServiceTest {
     @Test
     fun resetOnPeerRstContactRemovalUnregisterAndShutdown() {
         val peer = Identity.generate()
-        val contactId = addContact(peer)
+        val contactId = addDevice(peer)
         val link = openLink(peer, PeerTransport.WI_FI, "reset")
         sessions()[contactId] = link.local
-        engine.approveContact(contactId)
+        engine.approveDevice(contactId)
         val client = approvedClient(RecordingEvents())
 
         // Peer RST wakes a blocked reader and discards data.
@@ -478,7 +478,7 @@ class MithaqServiceTest {
             }
         }
         Thread.sleep(150)
-        engine.removeContact(contactId)
+        engine.removeDevice(contactId)
         contacts.remove(contactId)
         removalReader.join(5_000)
         assertFalse(removalReader.isAlive)
@@ -488,10 +488,10 @@ class MithaqServiceTest {
 
         // The shutdown switch resets live connections too.
         val peer2 = Identity.generate()
-        val contactId2 = addContact(peer2)
+        val contactId2 = addDevice(peer2)
         val link2 = openLink(peer2, PeerTransport.WI_FI, "reset2")
         sessions()[contactId2] = link2.local
-        engine.approveContact(contactId2)
+        engine.approveDevice(contactId2)
         val third = client.connect(contactId2, TEST_PORT, 5_000)
         val thirdRemote = link2.host.awaitIncoming(packageNameValue)
         engine.setConnectionsSuspended(true)
@@ -514,10 +514,10 @@ class MithaqServiceTest {
     @Test
     fun failoverPreservesHalfClosesAndReplaysUnacknowledgedBytes() {
         val peer = Identity.generate()
-        val contactId = addContact(peer)
+        val contactId = addDevice(peer)
         val primary = openLink(peer, PeerTransport.BLUETOOTH, "primary")
         sessions()[contactId] = primary.local
-        engine.approveContact(contactId)
+        engine.approveDevice(contactId)
         val client = approvedClient(RecordingEvents())
 
         val conn = client.connect(contactId, TEST_PORT, 5_000)
@@ -565,10 +565,10 @@ class MithaqServiceTest {
     @Test
     fun listenerStartStopAndIncomingHalfCloseAcrossFailover() {
         val peer = Identity.generate()
-        val contactId = addContact(peer)
+        val contactId = addDevice(peer)
         val primary = openLink(peer, PeerTransport.WI_FI, "incoming")
         sessions()[contactId] = primary.local
-        engine.approveContact(contactId)
+        engine.approveDevice(contactId)
         val events = RecordingEvents()
         val client = approvedClient(events)
 
@@ -628,10 +628,10 @@ class MithaqServiceTest {
     @Test
     fun connectErrorsUseStandardSocketExceptions() {
         val peer = Identity.generate()
-        val contactId = addContact(peer)
+        val contactId = addDevice(peer)
         val link = openLink(peer, PeerTransport.WI_FI, "errors")
         sessions()[contactId] = link.local
-        engine.approveContact(contactId)
+        engine.approveDevice(contactId)
         val client = approvedClient(RecordingEvents())
 
         assertTrue(runCatching { client.connect("not-a-device", TEST_PORT) }.exceptionOrNull() is UnknownHostException)
@@ -640,9 +640,9 @@ class MithaqServiceTest {
         assertTrue(runCatching { client.connect(other.contactId, TEST_PORT) }.exceptionOrNull() is UnknownHostException)
 
         val blockedPeer = Identity.generate()
-        val blockedId = addContact(blockedPeer)
-        engine.approveContact(blockedId)
-        engine.contacts.setBlocked(blockedId, true)
+        val blockedId = addDevice(blockedPeer)
+        engine.approveDevice(blockedId)
+        engine.devices.setBlocked(blockedId, true)
         assertTrue(runCatching { client.connect(blockedId, TEST_PORT) }.exceptionOrNull() is UnknownHostException)
 
         // Peer application not listening -> ConnectException.
@@ -664,10 +664,10 @@ class MithaqServiceTest {
     @Test
     fun httpClientSendsGetPostChunkedResponseAndReportsRefusedPort() {
         val peer = Identity.generate()
-        val contactId = addContact(peer)
+        val contactId = addDevice(peer)
         val link = openLink(peer, PeerTransport.WI_FI, "http-client")
         sessions()[contactId] = link.local
-        engine.approveContact(contactId)
+        engine.approveDevice(contactId)
         val client = approvedClient(RecordingEvents())
         val http = MithaqHttpClient(client, connectTimeoutMs = 5_000, readTimeoutMs = 5_000)
 
@@ -753,10 +753,10 @@ class MithaqServiceTest {
     @Test
     fun httpServerServesPortsAndEnforcesLimits() {
         val peer = Identity.generate()
-        val contactId = addContact(peer)
+        val contactId = addDevice(peer)
         val link = openLink(peer, PeerTransport.WI_FI, "http-server")
         sessions()[contactId] = link.local
-        engine.approveContact(contactId)
+        engine.approveDevice(contactId)
         val client = approvedClient(RecordingEvents())
         val server = MithaqHttpServer(
             client = client,
@@ -893,15 +893,15 @@ class MithaqServiceTest {
         rawBound = true
     }
 
-    private fun addContact(peer: Identity): String {
+    private fun addDevice(peer: Identity): String {
         val code = InviteCode.create(
             contactId = peer.contactId,
             displayName = "Loopback test",
             publicKey = peer.publicKey,
             signingKey = peer.signingPublicKey,
         )
-        val added = engine.addContact(code)
-        assertTrue("addContact failed: $added", added is AddContactResult.Added)
+        val added = engine.addDevice(code)
+        assertTrue("addDevice failed: $added", added is AddDeviceResult.Added)
         contacts += peer.contactId
         return peer.contactId
     }

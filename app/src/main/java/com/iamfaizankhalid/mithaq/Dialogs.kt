@@ -61,7 +61,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -143,8 +143,8 @@ import com.iamfaizankhalid.mithaq.core.AppConnectionView
 import com.iamfaizankhalid.mithaq.core.AppView
 import com.iamfaizankhalid.mithaq.core.ConnectionOptions
 import com.iamfaizankhalid.mithaq.core.PhotoSyncMode
-import com.iamfaizankhalid.mithaq.core.ContactGroupView
 import com.iamfaizankhalid.mithaq.core.ContactView
+import com.iamfaizankhalid.mithaq.core.DeviceView
 import com.iamfaizankhalid.mithaq.core.device.DeviceKind
 import com.iamfaizankhalid.mithaq.core.DiagCheck
 import com.iamfaizankhalid.mithaq.core.DiagStatus
@@ -153,7 +153,7 @@ import com.iamfaizankhalid.mithaq.core.EngineSnapshot
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
 import com.iamfaizankhalid.mithaq.core.net.NatConfidence
 import com.iamfaizankhalid.mithaq.core.net.StunServer
-import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
 import com.iamfaizankhalid.mithaq.core.contacts.InviteCode
 import com.iamfaizankhalid.mithaq.core.identity.IdentityBackup
 import com.iamfaizankhalid.mithaq.sdk.MithaqSdk
@@ -182,7 +182,7 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
-// Identity, person and contact dialogs.
+// Identity, device and contact dialogs.
 
 @Composable
 internal fun NameDialog(current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
@@ -218,7 +218,7 @@ internal fun NameDialog(current: String, onDismiss: () -> Unit, onSave: (String)
 }
 
 @Composable
-internal fun ContactNameDialog(
+internal fun DeviceAliasDialog(
     current: String,
     peerName: String,
     onDismiss: () -> Unit,
@@ -227,7 +227,7 @@ internal fun ContactNameDialog(
     var name by remember { mutableStateOf(current) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Contact name") },
+        title = { Text("Device name") },
         text = {
             Column {
                 if (peerName.isNotBlank()) {
@@ -258,9 +258,9 @@ internal fun ContactNameDialog(
 }
 
 @Composable
-internal fun PersonDialog(
-    person: ContactGroupView,
-    allDevices: List<ContactView>,
+internal fun ContactDialog(
+    contact: ContactView,
+    allDevices: List<DeviceView>,
     bytesSent: Long,
     bytesReceived: Long,
     phoneToMithaqSync: Boolean,
@@ -280,7 +280,7 @@ internal fun PersonDialog(
     var addingDevice by remember { mutableStateOf(false) }
     var confirmUnlink by remember { mutableStateOf(false) }
     val otherDevices = allDevices.filter {
-        it.personId.ifBlank { it.contactId } != person.groupId
+        it.localContactId.ifBlank { it.contactId } != contact.localContactId
     }
 
     androidx.compose.ui.window.Dialog(
@@ -326,14 +326,14 @@ internal fun PersonDialog(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Avatar(
-                                    person.displayName,
+                                    contact.displayName,
                                     size = 92,
-                                    imagePath = person.avatarPath,
+                                    imagePath = contact.avatarPath,
                                 )
                             }
                             Spacer(Modifier.height(10.dp))
                             Text(
-                                person.displayName,
+                                contact.displayName,
                                 style = MaterialTheme.typography.headlineSmall,
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier
@@ -344,11 +344,11 @@ internal fun PersonDialog(
                                     )
                                     .padding(horizontal = 48.dp),
                             )
-                            if (person.showsIdChangedPill) {
+                            if (contact.showsIdChangedPill) {
                                 Spacer(Modifier.height(6.dp))
                                 IdChangedPill()
                             }
-                            if (person.showsNotSyncedPill) {
+                            if (contact.showsNotSyncedPill) {
                                 Spacer(Modifier.height(6.dp))
                                 NotSyncedPill()
                             }
@@ -357,16 +357,16 @@ internal fun PersonDialog(
                                 Box(
                                     Modifier
                                         .size(8.dp)
-                                        .background(contactGroupStatusColor(person), CircleShape),
+                                        .background(contactStatusColor(contact), CircleShape),
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    contactGroupStatus(person),
+                                    contactStatus(contact),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (person.blocked) {
+                            if (contact.blocked) {
                                 Spacer(Modifier.height(6.dp))
                                 Text(
                                     "Blocked",
@@ -374,22 +374,22 @@ internal fun PersonDialog(
                                     color = MaterialTheme.colorScheme.error,
                                 )
                             }
-                            if (person.keyMismatch) {
+                            if (contact.keyMismatch) {
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    "Key mismatch — remove this contact and pair again.",
+                                    "Key mismatch — remove the affected device and pair again.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (!person.approved && !person.pendingIncoming &&
-                                !person.pendingOutgoing && !person.blocked &&
-                                !person.keyMismatch
+                            if (!contact.approved && !contact.pendingIncoming &&
+                                !contact.pendingOutgoing && !contact.blocked &&
+                                !contact.keyMismatch
                             ) {
                                 Spacer(Modifier.height(14.dp))
                                 Button(onClick = onRequest) {
                                     Text(
-                                        if (person.rejected || person.removedByPeer) {
+                                        if (contact.rejected || contact.removedByPeer) {
                                             "Request again"
                                         } else {
                                             "Send request"
@@ -400,7 +400,7 @@ internal fun PersonDialog(
                         }
                     }
 
-                    if (person.pendingIncoming) {
+                    if (contact.pendingIncoming) {
                         item {
                             Card(
                                 shape = RoundedCornerShape(20.dp),
@@ -419,7 +419,7 @@ internal fun PersonDialog(
                                     )
                                     Spacer(Modifier.height(4.dp))
                                     Text(
-                                        "${person.displayName} added you and wants to connect. " +
+                                        "${contact.displayName} added you and wants to connect. " +
                                             "Nothing is shared until you allow it.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -437,18 +437,18 @@ internal fun PersonDialog(
                     item {
                         SectionLabel("Overview")
                         SettingsCard {
-                            InfoRow("Status", contactGroupStatus(person))
+                            InfoRow("Status", contactStatus(contact))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             TrafficInfoRow(
                                 "Traffic",
                                 bytesSent,
                                 bytesReceived,
-                                person.devices.any { it.reachability == Reachability.REACHABLE },
+                                contact.devices.any { it.reachability == Reachability.REACHABLE },
                             )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Last connected", formatTime(person.lastConnectedAtEpochMs))
+                            InfoRow("Last connected", formatTime(contact.lastConnectedAtEpochMs))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Added", formatTime(person.addedAtEpochMs))
+                            InfoRow("Added", formatTime(contact.addedAtEpochMs))
                         }
                     }
 
@@ -473,7 +473,7 @@ internal fun PersonDialog(
                                     }
                                 }
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                person.devices.forEach { device ->
+                                contact.devices.forEach { device ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth()
                                             .clickable { onOpenDevice(device.contactId) }
@@ -529,17 +529,17 @@ internal fun PersonDialog(
                                             "Linked phone contact",
                                             style = MaterialTheme.typography.bodyLarge,
                                         )
-                                        if (person.phoneContactName.isNotBlank()) {
+                                        if (contact.phoneContactName.isNotBlank()) {
                                             Spacer(Modifier.height(4.dp))
                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                 Avatar(
-                                                    person.displayName,
+                                                    contact.displayName,
                                                     size = 24,
-                                                    imagePath = person.avatarPath,
+                                                    imagePath = contact.avatarPath,
                                                 )
                                                 Spacer(Modifier.width(8.dp))
                                                 Text(
-                                                    person.phoneContactName,
+                                                    contact.phoneContactName,
                                                     style = MaterialTheme.typography.bodyMedium,
                                                 )
                                             }
@@ -554,7 +554,7 @@ internal fun PersonDialog(
                                     }
                                     OutlinedButton(
                                         onClick = {
-                                            if (person.phoneContactName.isNotBlank()) {
+                                            if (contact.phoneContactName.isNotBlank()) {
                                                 confirmUnlink = true
                                             } else {
                                                 onLinkPhoneContact()
@@ -562,7 +562,7 @@ internal fun PersonDialog(
                                         },
                                     ) {
                                         Text(
-                                            if (person.phoneContactName.isNotBlank()) {
+                                            if (contact.phoneContactName.isNotBlank()) {
                                                 "Unlink"
                                             } else {
                                                 "Link"
@@ -588,7 +588,7 @@ internal fun PersonDialog(
                                         )
                                     }
                                     Switch(
-                                        checked = person.blocked,
+                                        checked = contact.blocked,
                                         onCheckedChange = onBlockChange,
                                     )
                                 }
@@ -600,14 +600,14 @@ internal fun PersonDialog(
                         SectionLabel("Apps we both use")
                         SettingsCard {
                             Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                                if (person.commonApps.isEmpty()) {
+                                if (contact.commonApps.isEmpty()) {
                                     Text(
                                         "No shared apps yet. Open an app that uses Mithaq to share it.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 } else {
-                                    person.commonApps.forEach { appId ->
+                                    contact.commonApps.forEach { appId ->
                                         Row(
                                             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                                             verticalAlignment = Alignment.CenterVertically,
@@ -639,8 +639,8 @@ internal fun PersonDialog(
     }
 
     if (editingName) {
-        PersonNameDialog(
-            current = person.displayName,
+        ContactNameDialog(
+            current = contact.displayName,
             onDismiss = { editingName = false },
             onSave = {
                 onRename(it)
@@ -650,8 +650,8 @@ internal fun PersonDialog(
     }
 
     if (addingDevice) {
-        AddDeviceToPersonDialog(
-            personName = person.displayName,
+        AddDeviceToContactDialog(
+            localContactName = contact.displayName,
             devices = otherDevices,
             onDismiss = { addingDevice = false },
             onPick = {
@@ -669,7 +669,7 @@ internal fun PersonDialog(
                 Text(
                     "The contact keeps its current name and photo, but its saved Mithaq " +
                         "device keys are removed and it stops syncing with " +
-                        "${person.phoneContactName}.",
+                        "${contact.phoneContactName}.",
                 )
             },
             confirmButton = {
@@ -739,11 +739,11 @@ internal fun DeviceNameDialog(
 }
 
 @Composable
-internal fun PersonNameDialog(current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+internal fun ContactNameDialog(current: String, onDismiss: () -> Unit, onSave: (String) -> Unit) {
     var name by remember { mutableStateOf(current) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Person name") },
+        title = { Text("Device name") },
         text = {
             Column {
                 Text(
@@ -772,15 +772,15 @@ internal fun PersonNameDialog(current: String, onDismiss: () -> Unit, onSave: (S
 }
 
 @Composable
-internal fun AddDeviceToPersonDialog(
-    personName: String,
-    devices: List<ContactView>,
+internal fun AddDeviceToContactDialog(
+    localContactName: String,
+    devices: List<DeviceView>,
     onDismiss: () -> Unit,
-    onPick: (ContactView) -> Unit,
+    onPick: (DeviceView) -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add device to $personName") },
+        title = { Text("Add device to $localContactName") },
         text = {
             if (devices.isEmpty()) {
                 Text(
@@ -802,7 +802,7 @@ internal fun AddDeviceToPersonDialog(
                         Column(Modifier.weight(1f)) {
                             Text(device.displayName, style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                "${device.deviceKind.label} · currently under ${device.personName}",
+                                "${device.deviceKind.label} · currently under ${device.localContactName}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -818,18 +818,18 @@ internal fun AddDeviceToPersonDialog(
 }
 
 @Composable
-internal fun ContactDialog(
-    contact: ContactView,
-    personName: String,
-    personAvatarPath: String,
-    personDeviceCount: Int,
+internal fun DeviceDialog(
+    device: DeviceView,
+    localContactName: String,
+    contactAvatarPath: String,
+    contactDeviceCount: Int,
     commonApps: List<String>,
-    otherPeople: List<ContactGroupView>,
+    otherContacts: List<ContactView>,
     engine: MithaqEngine,
     onDismiss: () -> Unit,
     onRemoveDevice: () -> Unit,
     onRejectRotation: () -> Unit,
-    onMoveToPerson: (String) -> Unit,
+    onMoveToContact: (String) -> Unit,
     onMoveToNewContact: () -> Unit,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
@@ -876,7 +876,7 @@ internal fun ContactDialog(
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    contact.rotationNotice?.let { notice ->
+                    device.rotationNotice?.let { notice ->
                         item {
                             Card(
                                 border = BorderStroke(1.dp, WarningOutline),
@@ -886,7 +886,7 @@ internal fun ContactDialog(
                             ) {
                                 Column(Modifier.fillMaxWidth().padding(14.dp)) {
                                     Text(
-                                        "${contact.displayName} moved to a new identity",
+                                        "${device.displayName} moved to a new identity",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = WarningContent,
                                     )
@@ -906,11 +906,11 @@ internal fun ContactDialog(
                                         TextButton(
                                             onClick = {
                                                 engine.dismissRotationNotice(
-                                                    contact.contactId,
+                                                    device.contactId,
                                                 )
                                                 MithaqNotifier.cancelDeviceChanged(
                                                     context,
-                                                    contact.contactId,
+                                                    device.contactId,
                                                 )
                                             },
                                         ) { Text("OK", color = WarningContent) }
@@ -918,7 +918,7 @@ internal fun ContactDialog(
                                             onClick = onRejectRotation,
                                         ) {
                                             Text(
-                                                "This wasn't ${contact.displayName}",
+                                                "This wasn't ${device.displayName}",
                                                 color = WarningContent,
                                             )
                                         }
@@ -932,10 +932,10 @@ internal fun ContactDialog(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            DeviceIcon(contact.deviceKind, size = 22)
+                            DeviceIcon(device.deviceKind, size = 22)
                             Spacer(Modifier.height(10.dp))
                             Text(
-                                contact.displayName,
+                                device.displayName,
                                 style = MaterialTheme.typography.headlineSmall,
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier
@@ -943,11 +943,11 @@ internal fun ContactDialog(
                                     .clickable { editingName = true }
                                     .padding(horizontal = 10.dp, vertical = 2.dp),
                             )
-                            if (contact.showsIdChangedPill) {
+                            if (device.showsIdChangedPill) {
                                 Spacer(Modifier.height(6.dp))
                                 IdChangedPill()
                             }
-                            if (contact.showsNotSyncedPill) {
+                            if (device.showsNotSyncedPill) {
                                 Spacer(Modifier.height(6.dp))
                                 NotSyncedPill()
                             }
@@ -955,45 +955,45 @@ internal fun ContactDialog(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(
                                     Modifier.size(8.dp)
-                                        .background(contactStatusColor(contact), CircleShape),
+                                        .background(contactStatusColor(device), CircleShape),
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    contactStatus(contact),
+                                    contactStatus(device),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (contact.keyMismatch) {
+                            if (device.keyMismatch) {
                                 Spacer(Modifier.height(6.dp))
                                 Text(
-                                    "Key mismatch — remove this contact and pair again.",
+                                    "Key mismatch — remove this device and pair again.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (!contact.pendingIncoming && !contact.pendingOutgoing &&
-                                !contact.blocked
+                            if (!device.pendingIncoming && !device.pendingOutgoing &&
+                                !device.blocked
                             ) {
-                                if (!contact.approved && !contact.keyMismatch) {
+                                if (!device.approved && !device.keyMismatch) {
                                     Spacer(Modifier.height(14.dp))
                                     Button(onClick = onRequest) {
                                         Text(
-                                            if (contact.rejected || contact.removedByPeer) {
+                                            if (device.rejected || device.removedByPeer) {
                                                 "Request again"
                                             } else {
                                                 "Send request"
                                             },
                                         )
                                     }
-                                } else if (!contact.approved) {
+                                } else if (!device.approved) {
                                     Unit
-                                } else if (contact.paths.isEmpty()) {
+                                } else if (device.paths.isEmpty()) {
                                     Spacer(Modifier.height(14.dp))
                                     Button(
                                         onClick = {
                                             engine.requestReachability(
-                                                contact.contactId,
+                                                device.contactId,
                                                 force = true,
                                                 announce = true,
                                             )
@@ -1013,20 +1013,20 @@ internal fun ContactDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Avatar(
-                                    personName,
+                                    localContactName,
                                     size = 40,
-                                    imagePath = personAvatarPath,
+                                    imagePath = contactAvatarPath,
                                 )
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(
-                                        personName,
+                                        localContactName,
                                         style = MaterialTheme.typography.bodyLarge,
                                         fontWeight = FontWeight.Medium,
                                     )
                                     Text(
-                                        if (personDeviceCount == 1) "1 device in this contact"
-                                        else "$personDeviceCount devices in this contact",
+                                        if (contactDeviceCount == 1) "1 device in this contact"
+                                        else "$contactDeviceCount devices in this contact",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -1036,7 +1036,7 @@ internal fun ContactDialog(
                         }
                     }
 
-                    if (contact.pendingIncoming) {
+                    if (device.pendingIncoming) {
                         item {
                             Card(
                                 shape = RoundedCornerShape(20.dp),
@@ -1055,7 +1055,7 @@ internal fun ContactDialog(
                                     )
                                     Spacer(Modifier.height(4.dp))
                                     Text(
-                                        "${contact.displayName} wants to connect. Nothing is " +
+                                        "${device.displayName} wants to connect. Nothing is " +
                                             "shared until you allow it.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -1073,18 +1073,18 @@ internal fun ContactDialog(
                     item {
                         SectionLabel("Connection")
                         SettingsCard {
-                            InfoRow("Status", contactStatus(contact))
+                            InfoRow("Status", contactStatus(device))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             TrafficInfoRow(
                                 "Traffic",
                                 bytesSent,
                                 bytesReceived,
-                                contact.reachability == Reachability.REACHABLE,
+                                device.reachability == Reachability.REACHABLE,
                             )
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-                                if (contact.paths.isEmpty()) {
-                                    val lastPath = contact.lastPath
+                                if (device.paths.isEmpty()) {
+                                    val lastPath = device.lastPath
                                     if (lastPath != null) {
                                         Text(
                                             "Last connected path",
@@ -1101,7 +1101,7 @@ internal fun ContactDialog(
                                         )
                                     }
                                 } else {
-                                    contact.paths.forEachIndexed { index, path ->
+                                    device.paths.forEachIndexed { index, path ->
                                         if (index > 0) {
                                             HorizontalDivider(
                                                 color = MaterialTheme.colorScheme.outlineVariant,
@@ -1113,7 +1113,7 @@ internal fun ContactDialog(
                                 }
                             }
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Last connected", formatTime(contact.lastConnectedAtEpochMs))
+                            InfoRow("Last connected", formatTime(device.lastConnectedAtEpochMs))
                         }
                     }
 
@@ -1156,12 +1156,12 @@ internal fun ContactDialog(
                     item {
                         SectionLabel("Details")
                         SettingsCard {
-                            InfoRow("Added", formatTime(contact.addedAtEpochMs))
+                            InfoRow("Added", formatTime(device.addedAtEpochMs))
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            InfoRow("Connection", approvalLabel(contact))
-                            if (contact.pendingIncoming && contact.requestedAtEpochMs > 0) {
+                            InfoRow("Connection", approvalLabel(device))
+                            if (device.pendingIncoming && device.requestedAtEpochMs > 0) {
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                InfoRow("Requested", formatTime(contact.requestedAtEpochMs))
+                                InfoRow("Requested", formatTime(device.requestedAtEpochMs))
                             }
                         }
                     }
@@ -1177,7 +1177,7 @@ internal fun ContactDialog(
             title = { Text("Remove device?") },
             text = {
                 Text(
-                    "This removes ${contact.displayName} from Mithaq and closes its connection. " +
+                    "This removes ${device.displayName} from Mithaq and closes its connection. " +
                         "Other devices in the contact are not affected.",
                 )
             },
@@ -1195,10 +1195,10 @@ internal fun ContactDialog(
 
     if (moving) {
         ContactPickerDialog(
-            title = "Move ${contact.displayName}",
+            title = "Move ${device.displayName}",
             explanation = "Choose a contact to move this device into, or create a new " +
-                "contact for it. It leaves $personName either way.",
-            people = otherPeople,
+                "contact for it. It leaves $localContactName either way.",
+            contacts = otherContacts,
             actionLabel = "Create a new contact",
             onAction = {
                 moving = false
@@ -1207,18 +1207,18 @@ internal fun ContactDialog(
             onDismiss = { moving = false },
             onPick = {
                 moving = false
-                onMoveToPerson(it.groupId)
+                onMoveToContact(it.localContactId)
             },
         )
     }
 
     if (editingName) {
         DeviceNameDialog(
-            current = contact.displayName,
-            advertised = contact.peerDisplayName,
+            current = device.displayName,
+            advertised = device.peerDisplayName,
             onDismiss = { editingName = false },
             onSave = { name ->
-                engine.setContactAlias(contact.contactId, name)
+                engine.setDeviceAlias(device.contactId, name)
                 editingName = false
             },
         )
@@ -1229,18 +1229,18 @@ internal fun ContactDialog(
 internal fun ContactPickerDialog(
     title: String,
     explanation: String,
-    people: List<ContactGroupView>,
+    contacts: List<ContactView>,
     actionLabel: String = "",
     onAction: (() -> Unit)? = null,
     secondaryActionLabel: String = "",
     onSecondaryAction: (() -> Unit)? = null,
     onSkip: (() -> Unit)? = null,
     onDismiss: () -> Unit,
-    onPick: (ContactGroupView) -> Unit,
+    onPick: (ContactView) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
     val needle = query.trim()
-    val filtered = people.filter {
+    val filtered = contacts.filter {
         needle.isEmpty() || it.displayName.contains(needle, ignoreCase = true)
     }
 
@@ -1325,7 +1325,7 @@ internal fun ContactPickerDialog(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
-                                    Icons.Filled.Person,
+                                    Icons.Filled.AccountCircle,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(20.dp),
@@ -1342,29 +1342,29 @@ internal fun ContactPickerDialog(
                             )
                         }
                     }
-                    items(filtered, key = { it.groupId }) { person ->
+                    items(filtered, key = { it.localContactId }) { contact ->
                         Row(
                             modifier = Modifier.fillMaxWidth()
-                                .clickable { onPick(person) }
+                                .clickable { onPick(contact) }
                                 .padding(vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Avatar(
-                                person.displayName,
+                                contact.displayName,
                                 size = 36,
-                                imagePath = person.avatarPath,
+                                imagePath = contact.avatarPath,
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(
-                                    person.displayName,
+                                    contact.displayName,
                                     style = MaterialTheme.typography.bodyLarge,
                                     fontWeight = FontWeight.Medium,
                                 )
                                 Text(
-                                    "${person.devices.size} " +
-                                        (if (person.devices.size == 1) "device" else "devices") +
-                                        " · " + contactGroupStatus(person),
+                                    "${contact.devices.size} " +
+                                        (if (contact.devices.size == 1) "device" else "devices") +
+                                        " · " + contactStatus(contact),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

@@ -1,7 +1,7 @@
 package com.iamfaizankhalid.mithaq.core.noise
 
-import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
-import com.iamfaizankhalid.mithaq.core.contacts.ContactStore
+import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
+import com.iamfaizankhalid.mithaq.core.contacts.DeviceStore
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import com.iamfaizankhalid.mithaq.core.identity.IdentityHandshake
 import org.junit.Assert.assertArrayEquals
@@ -139,7 +139,7 @@ class NoiseHandshakeTest {
         val restored = Identity.successorOf(old)
         val oldIdentity = restored.previousHandshakeIdentity()
         assertNotNull(oldIdentity)
-        val store = ContactStore(Files.createTempDirectory("mithaq-noise-restore-test").toFile())
+        val store = DeviceStore(Files.createTempDirectory("mithaq-noise-restore-test").toFile())
         assertTrue(
             store.add(
                 old.contactId,
@@ -148,7 +148,7 @@ class NoiseHandshakeTest {
                 null,
                 approved = true,
                 signingKey = old.signingPublicKey,
-            ) is AddContactResult.Added,
+            ) is AddDeviceResult.Added,
         )
 
         fun connect(localIdentity: Identity, payloadIdentity: Identity): String {

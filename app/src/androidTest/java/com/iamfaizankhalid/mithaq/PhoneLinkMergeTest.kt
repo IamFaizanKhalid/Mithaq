@@ -9,7 +9,7 @@ import android.util.Base64
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.iamfaizankhalid.mithaq.core.MithaqEngine
-import com.iamfaizankhalid.mithaq.core.contacts.AddContactResult
+import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
 import com.iamfaizankhalid.mithaq.core.identity.Identity
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -70,7 +70,7 @@ class PhoneLinkMergeTest {
     @After
     fun tearDown() {
         added.forEach { id ->
-            if (engine.contacts.get(id) != null) engine.removeContact(id)
+            if (engine.devices.get(id) != null) engine.removeDevice(id)
         }
         val deleteUri = ContactsContract.RawContacts.CONTENT_URI.buildUpon()
             .appendQueryParameter(ContactsContract.CALLER_IS_SYNCADAPTER, "true")
@@ -104,7 +104,7 @@ class PhoneLinkMergeTest {
         val olderRows = listOf(device(olderA, "Older A"), device(olderB, "Older B"))
         assertTrue(PhoneContacts.save(context, contactId, olderRows))
 
-        val result = engine.contacts.add(
+        val result = engine.devices.add(
             contactId = target.contactId,
             displayName = "Target",
             publicKey = target.publicKey,
@@ -112,7 +112,7 @@ class PhoneLinkMergeTest {
             approved = false,
             pendingOutgoing = true,
         )
-        assertTrue(result is AddContactResult.Added)
+        assertTrue(result is AddDeviceResult.Added)
         added += target.contactId
         added += olderA.contactId
         added += olderB.contactId
@@ -130,17 +130,17 @@ class PhoneLinkMergeTest {
             target.contactId,
         )
         assertEquals(3, merged)
-        val group = engine.state.value.contactGroups
-            .firstOrNull { it.groupId == target.contactId }
-        assertTrue(group != null)
+        val contact = engine.state.value.contacts
+            .firstOrNull { it.localContactId == target.contactId }
+        assertTrue(contact != null)
         assertEquals(
             setOf(target.contactId, olderA.contactId, olderB.contactId),
-            group!!.devices.map { it.contactId }.toSet(),
+            contact!!.devices.map { it.contactId }.toSet(),
         )
         assertEquals(
             setOf(target.contactId, olderA.contactId, olderB.contactId),
             PhoneContacts.devices(context, contactId).map { it.deviceId }.toSet(),
         )
-        assertEquals(false, engine.contacts.get(target.contactId)?.approved)
+        assertEquals(false, engine.devices.get(target.contactId)?.approved)
     }
 }

@@ -13,7 +13,7 @@ import android.os.Build
 import android.provider.Settings
 
 /**
- * A local notification for an inbound contact request. No push service or
+ * A local notification for an inbound device request. No push service or
  * third party is involved; the notification is posted by the Mithaq process
  * and opens the app when tapped.
  */
