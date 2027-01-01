@@ -37,9 +37,9 @@ targets that debug app; only the release SDK artifact is published, and it keeps
 the release address (`com.iamfaizankhalid.mithaq`).
 
 The app release version is `1.0.1` (`versionCode` 2). The SDK version is set by
-`mithaqSdkVersion` in the root `gradle.properties` (currently `1.0.2`). The
-existing `1.0.0` SDK artifact is an abandoned pre-release that predates the
-numeric-port and socket-equivalent API.
+`mithaqSdkVersion` in the root `gradle.properties` (currently `1.0.2`), which is
+published to Maven Central. The existing `1.0.0` SDK artifact is an abandoned
+pre-release that predates the numeric-port and socket-equivalent API.
 
 To run the CI-equivalent local verification, including the signed release app
 and a local SDK publication:

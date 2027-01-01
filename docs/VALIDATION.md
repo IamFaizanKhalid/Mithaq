@@ -451,9 +451,10 @@ measurement.
 - [ ] All release gates and field-validation groups above are checked with
       recorded evidence.
 - [x] The app version moves to 1.0.1 and documentation is aligned; SDK 1.0.2
-      is prepared for publication, and API remains version 1.
+      is published on Maven Central, and API remains version 1.
       - App/docs are aligned at `1.0.1` (`versionCode` 2), SDK `1.0.2`, and
-        Najwa `0.6.14` (`versionCode` 2); API version remains `1`.
+        Najwa `0.6.14` (`versionCode` 2); Maven Central metadata lists `1.0.2`
+        as latest/release, and API version remains `1`.
 - [ ] The signed 1.0.1 build is verified over the previous build where
       applicable, including the updater path.
       - Signed `1.0.1` debug and release builds are installed on A07

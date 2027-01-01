@@ -17,7 +17,7 @@ acknowledges application data.
 
 Applications depend only on `:sdk`. `:sdk` has no dependency on `:core`, and no
 copyleft dependency. The SDK version is `1.0.2` (`mithaqSdkVersion` in
-`gradle.properties`), consumed by the app as
+`gradle.properties`), published to Maven Central as
 `io.github.iamfaizankhalid.mithaq:sdk:1.0.2`. The existing `1.0.0` artifact is
 an abandoned pre-release.
 

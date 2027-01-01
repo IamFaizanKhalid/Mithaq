@@ -584,7 +584,7 @@ member. Recoverable and simple; revisit if a stolen device becomes a concern.
 
 ### App permissions
 
-Since SDK `1.0.1` is published, add a V2 API instead of changing the frozen v1
+Since SDK `1.0.2` is published, add a V2 API instead of changing the frozen v1
 contract: fold a permission list into `registerApplication` and bump the
 declared API version.
 
