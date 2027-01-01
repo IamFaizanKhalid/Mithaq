@@ -74,4 +74,68 @@ class UpdatePolicyTest {
             UpdatePolicy.releasePageUrl(null, "0.18.0-beta+1"),
         )
     }
+
+    @Test
+    fun autoDownloadRequiresBothSettings() {
+        assertTrue(UpdatePolicy.shouldAutoDownload(true, true))
+        assertFalse(UpdatePolicy.shouldAutoDownload(false, true))
+        assertFalse(UpdatePolicy.shouldAutoDownload(true, false))
+        assertFalse(UpdatePolicy.shouldAutoDownload(false, false))
+    }
+
+    @Test
+    fun downloadedApkIsKeptOnlyForTheCurrentUnskippedNewerRelease() {
+        assertTrue(
+            UpdatePolicy.shouldKeepDownload(
+                downloadedVersion = "1.0.1",
+                installedVersion = "1.0.0",
+                availableVersion = "1.0.1",
+                skippedVersion = null,
+            ),
+        )
+        // Installed app has caught up with (or passed) the downloaded APK.
+        assertFalse(
+            UpdatePolicy.shouldKeepDownload("1.0.1", "1.0.1", "1.0.1", null),
+        )
+        assertFalse(
+            UpdatePolicy.shouldKeepDownload("1.0.1", "1.0.2", "1.0.2", null),
+        )
+        // A newer available release supersedes the downloaded APK.
+        assertFalse(
+            UpdatePolicy.shouldKeepDownload("1.0.1", "1.0.0", "1.0.2", null),
+        )
+        // Skipping the release removes its APK.
+        assertFalse(
+            UpdatePolicy.shouldKeepDownload("1.0.1", "1.0.0", "1.0.1", "v1.0.1"),
+        )
+        assertFalse(
+            UpdatePolicy.shouldKeepDownload("not-a-version", "1.0.0", "1.0.1", null),
+        )
+    }
+
+    @Test
+    fun apkDownloadPrefersSafeGitHubAssetUrlAndFallsBackToTagDownload() {
+        assertEquals(
+            "https://github.com/IamFaizanKhalid/Mithaq/releases/download/v1.0.0/app-release.apk",
+            UpdatePolicy.apkDownloadUrl(
+                "https://github.com/IamFaizanKhalid/Mithaq/releases/download/v1.0.0/app-release.apk",
+                "v1.0.0",
+            ),
+        )
+        for (bad in listOf(
+            "",
+            "http://github.com/IamFaizanKhalid/Mithaq/releases/download/v1.0.0/app-release.apk",
+            "https://example.test/app-release.apk",
+            "https://github.com/evil page/app-release.apk",
+        )) {
+            assertEquals(
+                "https://github.com/IamFaizanKhalid/Mithaq/releases/download/v1.0.0/app-release.apk",
+                UpdatePolicy.apkDownloadUrl(bad, "v1.0.0"),
+            )
+        }
+        assertEquals(
+            "https://github.com/IamFaizanKhalid/Mithaq/releases/download/0.18.0-beta%2B1/app-release.apk",
+            UpdatePolicy.apkDownloadUrl(null, "0.18.0-beta+1"),
+        )
+    }
 }

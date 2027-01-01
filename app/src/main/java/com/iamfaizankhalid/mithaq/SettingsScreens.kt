@@ -205,6 +205,7 @@ internal fun SettingsScreen(
     val pinSet = AppLock.pinSet
     val updateState by UpdateManager.state.collectAsStateWithLifecycle()
     var autoUpdateFrequency by remember { mutableStateOf(UpdateManager.autoUpdateFrequency(context)) }
+    var autoDownloadUpdates by remember { mutableStateOf(UpdateManager.autoDownloadUpdates(context)) }
     val debugEmulatedVersion = UpdateManager.debugEmulatedVersion(context)
     var showAppLock by remember { mutableStateOf(false) }
     var showMithaqDrop by remember { mutableStateOf(false) }
@@ -483,6 +484,17 @@ internal fun SettingsScreen(
                         null
                     },
                 )
+                if (autoUpdateFrequency != UpdateManager.AutoUpdateFrequency.OFF) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    AutoDownloadRow(
+                        checked = autoDownloadUpdates,
+                        enabled = !BuildConfig.DEBUG || debugEmulatedVersion != null,
+                        onCheckedChange = {
+                            UpdateManager.setAutoDownloadUpdates(context, it)
+                            autoDownloadUpdates = it
+                        },
+                    )
+                }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 UpdateCheckRow(
                     state = updateState,
@@ -590,6 +602,39 @@ private fun AutoUpdateSelector(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AutoDownloadRow(
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painterResource(R.drawable.ic_download),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                alpha = if (enabled) 1f else 0.5f,
+            ),
+            modifier = Modifier.size(22.dp),
+        )
+        Spacer(Modifier.width(14.dp))
+        SettingsRowLabels(
+            "Auto-download updates",
+            "Download new releases in the background and ask to install them",
+            Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(14.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+        )
     }
 }
 

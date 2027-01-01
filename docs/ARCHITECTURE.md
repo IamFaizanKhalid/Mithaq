@@ -659,42 +659,58 @@ responder one DH. Mithaq therefore rejects it cheaply:
 ### Updates
 
 - Settings has an Updates section after Backup and Restore: `Auto update
-  checks` (Hourly, Daily, Weekly or Off; Hourly by default), `Check for
-  updates now`, and `Share app logs` as its last row.
+  checks` (Hourly, Daily, Weekly or Off; Hourly by default), `Auto-download
+  updates` (on by default; shown only while automatic checks are not Off),
+  `Check for updates now`, and `Share app logs` as its last row.
 - Automatic checks are scheduled as a persisted `JobScheduler` job with a
   network constraint from `MithaqApplication`, using the selected interval
   (hourly, daily or weekly); Off cancels the job. It reads GitHub's latest
   release for `IamFaizanKhalid/Mithaq`, compares the release tag with
   `BuildConfig.VERSION_NAME` using numeric version comparison, and stays
   quiet when the repository has no published release (HTTP 404).
-- Mithaq no longer downloads APKs or starts Android package-installer
-  sessions, and it does not request the install-unknown-apps permission.
-  Startup cleanup deletes any legacy `filesDir/updates/` download, its install
-  preferences, the old install-reminder job (9002) and the old "ready to
-  install" notification.
-- A newer release is presented as an in-app **Update available** popup the
-  next time Mithaq is opened. The popup offers **Install** (opens the GitHub
-  release page in the browser), **Later** (hides the prompt and asks again
-  after four hours), and a small **Skip this version** action (never prompts
-  for that release again; a newer release still can). Background checks send
-  one high-priority notification per prompt cycle when Mithaq is not in the
-  foreground; tapping it opens Mithaq and shows the popup. Hourly checks never
-  repeat the notification. Opening Mithaq also triggers a check when the
-  selected interval has elapsed since the last check and no prompt is already
-  showing; Off disables automatic checks (the manual check still works).
+- When a newer release is available and both auto-download and automatic
+  checks are enabled, Mithaq downloads `app-release.apk` in the background
+  from a validated `https://github.com/` asset URL. A redirecting GitHub
+  download may land on GitHub's asset CDN. The archive is written to a
+  temporary file under `cacheDir/update-downloads/`, capped at 200 MiB,
+  checked as an APK with the expected package/version (release builds), then
+  atomically renamed to `app-release.apk`. It is never installed silently.
+  `REQUEST_INSTALL_PACKAGES` is declared only so the user's **Install** tap
+  can open Android's package-installer confirmation; there is no
+  `INSTALL_PACKAGES` permission, package-installer session, or background
+  install.
+- The downloaded APK is deleted when the installed app reaches that version,
+  when the user selects **Skip this version**, or when a newer available
+  release supersedes it. Startup also removes stale downloads, partial
+  downloads and any legacy `filesDir/updates/` download, install preferences,
+  the old install-reminder job (9002) and old "ready to install" state.
+- With auto-download active, the prompt/notification waits until the download
+  completes; if the download fails, the normal **Update available** prompt is
+  shown so the release page remains usable. The prompt offers **Install**
+  (opens Android's package-installer confirmation when the APK is ready, or
+  the GitHub release page in the browser otherwise), **Later** (hides the
+  prompt and asks again after four hours), and a small **Skip this version**
+  action (never prompts for that release again and deletes its APK; a newer
+  release still can). Background checks send one high-priority notification
+  per prompt cycle when Mithaq is not in the foreground; tapping it opens
+  Mithaq and shows the popup. Hourly checks do not repeat an unchanged
+  notification. Opening Mithaq also triggers a check when the selected
+  interval has elapsed since the last check and no prompt is already showing;
+  Off disables automatic checks (the manual check still works).
 - Update checks are independent of Mithaq's connection state: suspending
-  connections does not disable checks, popups or notifications.
-- Debug builds normally disable updates. For field testing, a debug-only
-  intent extra on `MainActivity` (`EXTRA_DEBUG_EMULATE_VERSION`, optionally
-  `EXTRA_DEBUG_EMULATE_URL`; value `clear` removes it) injects an emulated
-  newer release through the real check/prompt/notification pipeline without
-  any GitHub request. Release builds ignore the extras.
-- The update file no longer lives on disk. Available version, release page,
-  skipped version, snooze deadline and last-notified version are persisted in
-  `mithaq_updates`; "Later" clears the notified marker so one fresh
+  connections does not disable checks, downloads, popups or notifications.
+- Debug builds normally disable updates. For field testing, debug-only intent
+  extras on `MainActivity` (`EXTRA_DEBUG_EMULATE_VERSION`, optionally
+  `EXTRA_DEBUG_EMULATE_URL` and `EXTRA_DEBUG_EMULATE_APK_URL`; value `clear`
+  removes emulation) inject an emulated newer release through the real
+  check/download/prompt/notification pipeline without a GitHub API request.
+  Release builds ignore the extras.
+- Available version/release/tag/APK URL, downloaded APK version, skipped
+  version, snooze deadline and notified state are persisted in
+  `mithaq_updates`; "Later" clears the notified markers so one fresh
   notification can be sent after the snooze expires.
-- Update checks, popup actions and skip/snooze choices are appended to the
-  same seven-day app log shared by `Share app logs`.
+- Update checks, downloads, popup actions and skip/snooze choices are appended
+  to the same seven-day app log shared by `Share app logs`.
 
 ### Universal shutdown switch
 

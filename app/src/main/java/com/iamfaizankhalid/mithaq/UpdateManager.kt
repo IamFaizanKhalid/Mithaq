@@ -3,18 +3,23 @@ package com.iamfaizankhalid.mithaq
 import android.app.Activity
 import android.app.job.JobInfo
 import android.app.job.JobScheduler
+import android.content.ClipData
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import androidx.core.content.FileProvider
 import com.iamfaizankhalid.mithaq.core.logging.AppLogStore
 import com.iamfaizankhalid.mithaq.service.MithaqNotifier
 import com.iamfaizankhalid.mithaq.service.UpdateCheckJobService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,19 +29,24 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 
 /**
  * Checks the public GitHub release feed for Mithaq updates.
  *
- * Updates are never downloaded or installed in the background. A newer
- * release shows an in-app popup the next time Mithaq is opened, or a single
- * notification when Mithaq is in the background. "Install" opens the GitHub
- * release page, "Later" hides the prompt for a few hours, and "Skip this
- * version" suppresses that release until a newer one appears.
+ * When auto-download is enabled, a newer release's app-release.apk is saved
+ * in the app cache and the prompt offers Android's package-installer
+ * confirmation. Mithaq never installs an APK silently. Without a usable
+ * download, "Install" opens the GitHub release page, "Later" hides the prompt
+ * for a few hours, and "Skip this version" suppresses that release until a
+ * newer one appears. Downloaded APKs are deleted when installed, skipped, or
+ * superseded by a newer release.
  */
 internal object UpdateManager {
     enum class UpdatePhase {
@@ -53,6 +63,8 @@ internal object UpdateManager {
         val message: String = "",
         val availableVersion: String? = null,
         val releaseUrl: String? = null,
+        val downloadedVersion: String? = null,
+        val downloadInProgress: Boolean = false,
         val showPrompt: Boolean = false,
         val lastCheckedAt: Long? = null,
     )
@@ -97,17 +109,23 @@ internal object UpdateManager {
     private const val PREFS = "mithaq_updates"
     private const val KEY_AUTO_UPDATE_FREQUENCY = "auto_update_frequency"
     private const val KEY_LEGACY_AUTO_UPDATE = "auto_update_enabled"
+    private const val KEY_AUTO_DOWNLOAD_UPDATES = "auto_download_updates"
     private const val KEY_LAST_PHASE = "last_phase"
     private const val KEY_LAST_MESSAGE = "last_message"
     private const val KEY_LAST_CHECKED_AT = "last_checked_at"
     private const val KEY_AVAILABLE_VERSION = "available_version"
+    private const val KEY_AVAILABLE_TAG = "available_tag"
     private const val KEY_RELEASE_URL = "release_url"
+    private const val KEY_APK_URL = "apk_url"
+    private const val KEY_DOWNLOADED_VERSION = "downloaded_apk_version"
     private const val KEY_SKIPPED_VERSION = "skipped_version"
     private const val KEY_SNOOZED_VERSION = "snoozed_version"
     private const val KEY_SNOOZE_UNTIL = "snooze_until"
     private const val KEY_NOTIFIED_VERSION = "notified_version"
+    private const val KEY_NOTIFIED_DOWNLOADED = "notified_downloaded"
     private const val DEBUG_KEY_VERSION = "debug_emulated_version"
     private const val DEBUG_KEY_URL = "debug_emulated_url"
+    private const val DEBUG_KEY_APK_URL = "debug_emulated_apk_url"
 
     // Keys/files from the old forced-install updater; cleaned up on startup.
     private const val LEGACY_KEY_DOWNLOADED_VERSION = "downloaded_version"
@@ -121,19 +139,37 @@ internal object UpdateManager {
         "com.iamfaizankhalid.mithaq.debug.EMULATE_UPDATE_VERSION"
     const val EXTRA_DEBUG_EMULATE_URL =
         "com.iamfaizankhalid.mithaq.debug.EMULATE_UPDATE_URL"
+    const val EXTRA_DEBUG_EMULATE_APK_URL =
+        "com.iamfaizankhalid.mithaq.debug.EMULATE_UPDATE_APK_URL"
     // Old install-reminder job; kept so upgrades can cancel it.
     private const val LEGACY_REMINDER_JOB_ID = 9002
     private const val SNOOZE_INTERVAL_MS = 4 * 60 * 60 * 1000L
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
+    private const val UPDATE_DOWNLOAD_DIR = "update-downloads"
+    private const val UPDATE_APK_NAME = "app-release.apk"
+    private const val UPDATE_TEMP_SUFFIX = ".part"
+    private const val MAX_APK_BYTES = 200L * 1024 * 1024
+    private const val MIME_APK = "application/vnd.android.package-archive"
+
+    private enum class DownloadResult {
+        SUCCESS,
+        FAILED,
+        CANCELLED,
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val checkMutex = Mutex()
     private val _state = MutableStateFlow(UpdateUiState())
     val state: StateFlow<UpdateUiState> = _state.asStateFlow()
+    private val downloadLock = Any()
+    private val downloadGeneration = AtomicLong(0L)
 
     @Volatile
     private var initialized = false
+
+    @Volatile
+    private var failedDownloadVersion: String? = null
 
     @Volatile
     private var foregroundActivity: WeakReference<Activity>? = null
@@ -156,7 +192,9 @@ internal object UpdateManager {
         if (initialized) return
         val app = context.applicationContext
         initialized = true
+        cleanupLegacyDownload(app)
         if (updatesDisabledForBuild(app)) {
+            deleteDownloadedApk(app)
             cancelUpdateJobs(app)
             _state.value = UpdateUiState(message = "Updates are disabled in debug builds")
             return
@@ -164,7 +202,6 @@ internal object UpdateManager {
         migrateAutoUpdatePreference(prefs(app))
         cancelReminder(app)
         ensureScheduled(app)
-        cleanupLegacyDownload(app)
         _state.value = restoredState(app)
     }
 
@@ -209,7 +246,52 @@ internal object UpdateManager {
             .remove(KEY_LEGACY_AUTO_UPDATE)
             .apply()
         ensureScheduled(app, forceReschedule = true)
+        if (frequency == AutoUpdateFrequency.OFF) {
+            cancelActiveDownload()
+            _state.value = _state.value.copy(downloadInProgress = false)
+        } else if (autoDownloadUpdates(app)) {
+            failedDownloadVersion = null
+            scheduleDownloadAndPresent(app)
+        }
         log(app, "update: automatic check frequency set to ${frequency.title.lowercase()}")
+    }
+
+    /** True unless the user explicitly turned auto-download off; on by default. */
+    fun autoDownloadUpdates(context: Context): Boolean =
+        prefs(context.applicationContext).getBoolean(KEY_AUTO_DOWNLOAD_UPDATES, true)
+
+    fun setAutoDownloadUpdates(context: Context, enabled: Boolean) {
+        val app = context.applicationContext
+        prefs(app).edit()
+            .putBoolean(KEY_AUTO_DOWNLOAD_UPDATES, enabled)
+            .apply()
+        if (!enabled) {
+            cancelActiveDownload()
+            _state.value = _state.value.copy(downloadInProgress = false)
+        } else {
+            failedDownloadVersion = null
+            scheduleDownloadAndPresent(app)
+        }
+        log(app, "update: automatic APK download ${if (enabled) "enabled" else "disabled"}")
+    }
+
+    private fun shouldAutoDownload(app: Context): Boolean =
+        UpdatePolicy.shouldAutoDownload(
+            autoDownloadEnabled = autoDownloadUpdates(app),
+            autoUpdateEnabled = autoUpdateFrequency(app) != AutoUpdateFrequency.OFF,
+        )
+
+    private fun scheduleDownloadAndPresent(app: Context) {
+        if (updatesDisabledForBuild(app)) return
+        scope.launch {
+            checkMutex.withLock {
+                if (updatesDisabledForBuild(app)) return@withLock
+                val release = currentAvailableRelease(app) ?: return@withLock
+                if (_state.value.phase != UpdatePhase.AVAILABLE) return@withLock
+                maybeAutoDownload(app, release, retryFailed = true)
+                presentAvailable(app, allowNotification = true)
+            }
+        }
     }
 
     fun ensureScheduled(context: Context, forceReschedule: Boolean = false) {
@@ -253,8 +335,12 @@ internal object UpdateManager {
         checkMutex.withLock {
             if (autoUpdateFrequency(app) == AutoUpdateFrequency.OFF) return
             val outcome = checkAndFetch(app)
-            applyOutcome(app, outcome)
-            presentAvailable(app, allowNotification = true)
+            handleOutcome(
+                app = app,
+                outcome = outcome,
+                allowNotification = true,
+                retryFailedDownload = true,
+            )
         }
     }
 
@@ -271,8 +357,12 @@ internal object UpdateManager {
         scope.launch {
             checkMutex.withLock {
                 val outcome = checkAndFetch(app)
-                applyOutcome(app, outcome)
-                presentAvailable(app, allowNotification = true)
+                handleOutcome(
+                    app = app,
+                    outcome = outcome,
+                    allowNotification = true,
+                    retryFailedDownload = true,
+                )
             }
         }
     }
@@ -283,13 +373,26 @@ internal object UpdateManager {
         if (updatesDisabledForBuild(app)) return
         presentAvailable(app, allowNotification = false)
         if (_state.value.showPrompt) return
-        if (shouldSkipOpenCheck(app)) return
         scope.launch {
             checkMutex.withLock {
-                if (shouldSkipOpenCheck(app)) return@withLock
-                val outcome = checkAndFetch(app)
-                applyOutcome(app, outcome)
-                presentAvailable(app, allowNotification = true)
+                if (updatesDisabledForBuild(app)) return@withLock
+                if (_state.value.showPrompt) return@withLock
+                val checkDue = !shouldSkipOpenCheck(app)
+                val downloadNeeded = needsAutoDownloadNow(app)
+                if (!checkDue && !downloadNeeded) return@withLock
+                if (checkDue) {
+                    val outcome = checkAndFetch(app)
+                    handleOutcome(
+                        app = app,
+                        outcome = outcome,
+                        allowNotification = true,
+                        retryFailedDownload = true,
+                    )
+                } else {
+                    val release = currentAvailableRelease(app) ?: return@withLock
+                    maybeAutoDownload(app, release, retryFailed = true)
+                    presentAvailable(app, allowNotification = true)
+                }
             }
         }
     }
@@ -304,12 +407,29 @@ internal object UpdateManager {
         }
     }
 
-    /** Opens the GitHub release page for the available update. */
+    /**
+     * Opens Android's package-installer confirmation when the APK is
+     * downloaded; otherwise opens the GitHub release page in the browser.
+     */
     fun install(context: Context) {
         val app = context.applicationContext
         val current = _state.value
         val version = current.availableVersion ?: return
         if (current.phase != UpdatePhase.AVAILABLE) return
+        if (isDownloaded(app, version)) {
+            val openedInstaller = openPackageInstaller(context)
+            if (openedInstaller) {
+                snooze(app, version)
+                _state.value = _state.value.copy(
+                    message = availableMessage(prefs(app), version),
+                    showPrompt = false,
+                )
+                MithaqNotifier.cancelUpdate(app)
+                log(app, "update: opened package installer for $version")
+                return
+            }
+            log(app, "update: could not open package installer for $version")
+        }
         val url = current.releaseUrl ?: UpdatePolicy.releasePageUrl(null, version)
         val opened = runCatching {
             context.startActivity(
@@ -350,14 +470,18 @@ internal object UpdateManager {
     fun skipVersion(context: Context) {
         val app = context.applicationContext
         val version = _state.value.availableVersion ?: return
+        deleteDownloadedApk(app)
         prefs(app).edit()
             .putString(KEY_SKIPPED_VERSION, version)
             .remove(KEY_SNOOZED_VERSION)
             .remove(KEY_SNOOZE_UNTIL)
             .remove(KEY_NOTIFIED_VERSION)
+            .remove(KEY_NOTIFIED_DOWNLOADED)
             .apply()
         _state.value = _state.value.copy(
             message = availableMessage(prefs(app), version),
+            downloadedVersion = null,
+            downloadInProgress = false,
             showPrompt = false,
         )
         MithaqNotifier.cancelUpdate(app)
@@ -369,6 +493,7 @@ internal object UpdateManager {
             .putString(KEY_SNOOZED_VERSION, version)
             .putLong(KEY_SNOOZE_UNTIL, System.currentTimeMillis() + SNOOZE_INTERVAL_MS)
             .remove(KEY_NOTIFIED_VERSION)
+            .remove(KEY_NOTIFIED_DOWNLOADED)
             .apply()
     }
 
@@ -405,6 +530,22 @@ internal object UpdateManager {
                 }
             }
         }
+    }
+
+    private suspend fun handleOutcome(
+        app: Context,
+        outcome: CheckOutcome,
+        allowNotification: Boolean,
+        retryFailedDownload: Boolean,
+    ) {
+        applyOutcome(app, outcome)
+        if (_state.value.phase == UpdatePhase.AVAILABLE) {
+            val release = currentAvailableRelease(app)
+            if (release != null) {
+                maybeAutoDownload(app, release, retryFailed = retryFailedDownload)
+            }
+        }
+        presentAvailable(app, allowNotification)
     }
 
     private fun applyOutcome(app: Context, outcome: CheckOutcome) {
@@ -446,25 +587,33 @@ internal object UpdateManager {
                     !UpdatePolicy.sameVersion(previous, outcome.release.version)
                 ) {
                     // A newer release starts a fresh prompt/notification cycle.
+                    failedDownloadVersion = null
                     prefs.edit()
                         .remove(KEY_SNOOZED_VERSION)
                         .remove(KEY_SNOOZE_UNTIL)
                         .remove(KEY_NOTIFIED_VERSION)
+                        .remove(KEY_NOTIFIED_DOWNLOADED)
                         .apply()
                 }
+                cleanupDownloadedFor(app, outcome.release.version)
                 setAvailable(app, outcome.release, now)
             }
         }
     }
 
     private fun clearVersionState(app: Context) {
+        deleteDownloadedApk(app)
+        failedDownloadVersion = null
         prefs(app).edit()
             .remove(KEY_AVAILABLE_VERSION)
+            .remove(KEY_AVAILABLE_TAG)
             .remove(KEY_RELEASE_URL)
+            .remove(KEY_APK_URL)
             .remove(KEY_SKIPPED_VERSION)
             .remove(KEY_SNOOZED_VERSION)
             .remove(KEY_SNOOZE_UNTIL)
             .remove(KEY_NOTIFIED_VERSION)
+            .remove(KEY_NOTIFIED_DOWNLOADED)
             .remove(KEY_LAST_PHASE)
             .remove(KEY_LAST_MESSAGE)
             .apply()
@@ -479,13 +628,16 @@ internal object UpdateManager {
             .putString(KEY_LAST_MESSAGE, message)
             .putLong(KEY_LAST_CHECKED_AT, checkedAt)
             .putString(KEY_AVAILABLE_VERSION, release.version)
+            .putString(KEY_AVAILABLE_TAG, release.tagName)
             .putString(KEY_RELEASE_URL, release.releaseUrl)
+            .putString(KEY_APK_URL, release.apkUrl)
             .apply()
         _state.value = UpdateUiState(
             phase = UpdatePhase.AVAILABLE,
             message = message,
             availableVersion = release.version,
             releaseUrl = release.releaseUrl,
+            downloadedVersion = downloadedVersion(app, release.version),
             showPrompt = false,
             lastCheckedAt = checkedAt,
         )
@@ -498,19 +650,23 @@ internal object UpdateManager {
             clearVersionState(app)
             return false
         }
-        val url = prefs.getString(KEY_RELEASE_URL, null)?.takeIf { it.isNotBlank() }
-            ?: UpdatePolicy.releasePageUrl(null, version)
+        val release = releaseFromPrefs(prefs, version)
+        cleanupDownloadedFor(app, version)
         val message = availableMessage(prefs, version, checkedAt)
         prefs.edit()
             .putString(KEY_LAST_PHASE, UpdatePhase.AVAILABLE.name)
             .putString(KEY_LAST_MESSAGE, message)
             .putLong(KEY_LAST_CHECKED_AT, checkedAt)
+            .putString(KEY_AVAILABLE_TAG, release.tagName)
+            .putString(KEY_RELEASE_URL, release.releaseUrl)
+            .putString(KEY_APK_URL, release.apkUrl)
             .apply()
         _state.value = UpdateUiState(
             phase = UpdatePhase.AVAILABLE,
             message = message,
             availableVersion = version,
-            releaseUrl = url,
+            releaseUrl = release.releaseUrl,
+            downloadedVersion = downloadedVersion(app, version),
             showPrompt = false,
             lastCheckedAt = checkedAt,
         )
@@ -533,6 +689,47 @@ internal object UpdateManager {
         }
     }
 
+    private fun releaseFromPrefs(
+        prefs: android.content.SharedPreferences,
+        version: String,
+    ): UpdateRelease {
+        val tag = prefs.getString(KEY_AVAILABLE_TAG, null)?.takeIf { it.isNotBlank() }
+            ?: "v$version"
+        val releaseUrl = UpdatePolicy.releasePageUrl(
+            prefs.getString(KEY_RELEASE_URL, null),
+            tag,
+        )
+        val storedApkUrl = prefs.getString(KEY_APK_URL, null)
+        val loopback = BuildConfig.DEBUG && storedApkUrl != null &&
+            runCatching { URL(storedApkUrl) }.getOrNull()
+                ?.let { isLoopbackUrl(it) } == true
+        val apkUrl = if (loopback) {
+            storedApkUrl.orEmpty()
+        } else {
+            UpdatePolicy.apkDownloadUrl(storedApkUrl, tag)
+        }
+        return UpdateRelease(tag, version, releaseUrl, apkUrl)
+    }
+
+    private fun currentAvailableRelease(app: Context): UpdateRelease? {
+        val prefs = prefs(app)
+        val version = prefs.getString(KEY_AVAILABLE_VERSION, null) ?: return null
+        if (!UpdatePolicy.isNewer(version, BuildConfig.VERSION_NAME)) return null
+        return releaseFromPrefs(prefs, version)
+    }
+
+    private fun needsAutoDownloadNow(app: Context): Boolean {
+        val current = _state.value
+        val version = current.availableVersion ?: return false
+        if (current.phase != UpdatePhase.AVAILABLE) return false
+        if (!shouldAutoDownload(app)) return false
+        val skipped = prefs(app).getString(KEY_SKIPPED_VERSION, null)
+        if (UpdatePolicy.isSkipped(version, skipped)) return false
+        if (isDownloaded(app, version)) return false
+        if (UpdatePolicy.sameVersion(failedDownloadVersion, version)) return false
+        return true
+    }
+
     @Synchronized
     private fun presentAvailable(app: Context, allowNotification: Boolean) {
         val current = _state.value
@@ -549,34 +746,344 @@ internal object UpdateManager {
         val skipped = prefs.getString(KEY_SKIPPED_VERSION, null)
         val snoozed = prefs.getString(KEY_SNOOZED_VERSION, null)
         val snoozeUntil = prefs.getLong(KEY_SNOOZE_UNTIL, 0L)
-        val eligible = !UpdatePolicy.isSkipped(version, skipped) &&
+        val downloaded = downloadedVersion(app, version)
+        val isSkipped = UpdatePolicy.isSkipped(version, skipped)
+        val eligible = !isSkipped &&
             !UpdatePolicy.isSnoozed(version, snoozed, snoozeUntil, now)
+        val waitingForDownload = shouldAutoDownload(app) &&
+            downloaded == null &&
+            !isSkipped &&
+            !UpdatePolicy.sameVersion(failedDownloadVersion, version)
         val message = availableMessage(prefs, version, now)
-        if (eligible && foregroundActivity?.get() != null) {
+        if (eligible && !waitingForDownload && foregroundActivity?.get() != null) {
             // The user is looking at Mithaq now; show the in-app popup and do
             // not also post a notification.
-            _state.value = current.copy(message = message, showPrompt = true)
-            prefs.edit().putString(KEY_NOTIFIED_VERSION, version).apply()
+            _state.value = current.copy(
+                message = message,
+                downloadedVersion = downloaded,
+                showPrompt = true,
+            )
+            prefs.edit()
+                .putString(KEY_NOTIFIED_VERSION, version)
+                .putBoolean(KEY_NOTIFIED_DOWNLOADED, downloaded != null)
+                .apply()
             MithaqNotifier.cancelUpdate(app)
         } else {
-            _state.value = current.copy(message = message, showPrompt = false)
-            if (!eligible) {
+            _state.value = current.copy(
+                message = message,
+                downloadedVersion = downloaded,
+                showPrompt = false,
+            )
+            if (!eligible || waitingForDownload) {
                 MithaqNotifier.cancelUpdate(app)
             } else if (allowNotification) {
-                notifyOnceIfNeeded(app, version)
+                notifyOnceIfNeeded(app, version, downloaded != null)
             }
         }
     }
 
-    private fun notifyOnceIfNeeded(app: Context, version: String) {
+    private fun notifyOnceIfNeeded(app: Context, version: String, downloaded: Boolean) {
         val prefs = prefs(app)
         val notified = prefs.getString(KEY_NOTIFIED_VERSION, null)
-        if (notified != null && UpdatePolicy.sameVersion(notified, version)) return
-        if (MithaqNotifier.notifyUpdateAvailable(app, version)) {
-            prefs.edit().putString(KEY_NOTIFIED_VERSION, version).apply()
-            log(app, "update: notified user once about $version")
+        val notifiedDownloaded = prefs.getBoolean(KEY_NOTIFIED_DOWNLOADED, false)
+        if (notified != null &&
+            UpdatePolicy.sameVersion(notified, version) &&
+            notifiedDownloaded == downloaded
+        ) {
+            return
+        }
+        if (MithaqNotifier.notifyUpdateAvailable(app, version, downloaded)) {
+            prefs.edit()
+                .putString(KEY_NOTIFIED_VERSION, version)
+                .putBoolean(KEY_NOTIFIED_DOWNLOADED, downloaded)
+                .apply()
+            log(
+                app,
+                if (downloaded) {
+                    "update: notified user that $version is ready to install"
+                } else {
+                    "update: notified user once about $version"
+                },
+            )
         }
     }
+
+    private suspend fun maybeAutoDownload(
+        app: Context,
+        release: UpdateRelease,
+        retryFailed: Boolean,
+    ): Boolean {
+        val version = release.version
+        val prefs = prefs(app)
+        val skipped = prefs.getString(KEY_SKIPPED_VERSION, null)
+        if (!shouldAutoDownload(app) || UpdatePolicy.isSkipped(version, skipped)) {
+            return false
+        }
+        if (!UpdatePolicy.isNewer(version, BuildConfig.VERSION_NAME)) return false
+        if (isDownloaded(app, version)) {
+            _state.value = _state.value.copy(downloadedVersion = version)
+            return true
+        }
+        if (!retryFailed && UpdatePolicy.sameVersion(failedDownloadVersion, version)) {
+            return false
+        }
+        // Remove any older/stale APK before attempting the newer release.
+        deleteDownloadedApk(app)
+        failedDownloadVersion = null
+        val generation = downloadGeneration.incrementAndGet()
+        _state.value = _state.value.copy(
+            downloadedVersion = null,
+            downloadInProgress = true,
+            showPrompt = false,
+            message = "Downloading Mithaq $version…",
+        )
+        log(app, "update: downloading ${release.apkUrl}")
+        val result = try {
+            downloadApk(app, release, generation)
+        } finally {
+            _state.value = _state.value.copy(downloadInProgress = false)
+        }
+        return when (result) {
+            DownloadResult.SUCCESS -> {
+                failedDownloadVersion = null
+                val downloaded = downloadedVersion(app, version)
+                _state.value = _state.value.copy(downloadedVersion = downloaded)
+                log(app, "update: downloaded $version")
+                true
+            }
+            DownloadResult.FAILED -> {
+                if (generation == downloadGeneration.get()) {
+                    failedDownloadVersion = version
+                }
+                log(app, "update: download failed for $version")
+                false
+            }
+            DownloadResult.CANCELLED -> {
+                log(app, "update: download cancelled for $version")
+                false
+            }
+        }
+    }
+
+    private suspend fun downloadApk(
+        app: Context,
+        release: UpdateRelease,
+        generation: Long,
+    ): DownloadResult {
+        val url = runCatching { URL(release.apkUrl) }.getOrNull()
+        val isGitHubUrl = url != null &&
+            url.protocol.equals("https", ignoreCase = true) &&
+            url.host.equals("github.com", ignoreCase = true)
+        if (url == null || (!isGitHubUrl && !isDebugLoopbackUrl(app, url))) {
+            log(app, "update: refusing invalid APK URL")
+            return DownloadResult.FAILED
+        }
+        val dir = updateDir(app)
+        if (!dir.exists() && !dir.mkdirs()) {
+            log(app, "update: could not create download directory")
+            return DownloadResult.FAILED
+        }
+        val temp = tempFile(app)
+        val target = updateFile(app)
+        var connection: HttpURLConnection? = null
+        var input: java.io.InputStream? = null
+        var output: java.io.OutputStream? = null
+        var committed = false
+        try {
+            connection = (url.openConnection() as? HttpURLConnection)
+                ?: return DownloadResult.FAILED
+            connection.requestMethod = "GET"
+            connection.connectTimeout = CONNECT_TIMEOUT_MS
+            connection.readTimeout = READ_TIMEOUT_MS
+            connection.instanceFollowRedirects = true
+            connection.setRequestProperty("Accept", "application/octet-stream")
+            connection.setRequestProperty(
+                "User-Agent",
+                "Mithaq/${BuildConfig.VERSION_NAME} (Android ${Build.VERSION.SDK_INT})",
+            )
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                log(app, "update: APK download returned HTTP $code")
+                return DownloadResult.FAILED
+            }
+            val contentLength = connection.contentLengthLong
+            if (contentLength > MAX_APK_BYTES) {
+                log(app, "update: APK download is too large")
+                return DownloadResult.FAILED
+            }
+            val source = connection.inputStream.buffered()
+            input = source
+            val sink = FileOutputStream(temp).buffered()
+            output = sink
+            val buffer = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                coroutineContext.ensureActive()
+                if (generation != downloadGeneration.get() || !shouldAutoDownload(app)) {
+                    return DownloadResult.CANCELLED
+                }
+                val read = source.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > MAX_APK_BYTES) {
+                    log(app, "update: APK download exceeded size limit")
+                    return DownloadResult.FAILED
+                }
+                sink.write(buffer, 0, read)
+            }
+            sink.flush()
+            sink.close()
+            output = null
+            source.close()
+            input = null
+            if (temp.length() <= 0L) {
+                log(app, "update: downloaded APK is empty")
+                return DownloadResult.FAILED
+            }
+            if (!isValidUpdateApk(app, temp, release.version)) {
+                log(app, "update: downloaded APK failed validation")
+                return DownloadResult.FAILED
+            }
+            synchronized(downloadLock) {
+                if (generation != downloadGeneration.get() ||
+                    !shouldAutoDownload(app) ||
+                    !UpdatePolicy.isNewer(release.version, BuildConfig.VERSION_NAME) ||
+                    UpdatePolicy.isSkipped(
+                        release.version,
+                        prefs(app).getString(KEY_SKIPPED_VERSION, null),
+                    ) ||
+                    !UpdatePolicy.sameVersion(
+                        prefs(app).getString(KEY_AVAILABLE_VERSION, null),
+                        release.version,
+                    )
+                ) {
+                    return DownloadResult.CANCELLED
+                }
+                if (target.exists() && !target.delete()) {
+                    log(app, "update: could not replace old downloaded APK")
+                    return DownloadResult.FAILED
+                }
+                if (!temp.renameTo(target)) {
+                    log(app, "update: could not finalize downloaded APK")
+                    return DownloadResult.FAILED
+                }
+                prefs(app).edit()
+                    .putString(KEY_DOWNLOADED_VERSION, release.version)
+                    .apply()
+                committed = true
+            }
+            return DownloadResult.SUCCESS
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            log(app, "update: APK download error: ${e.message}")
+            return DownloadResult.FAILED
+        } catch (e: SecurityException) {
+            log(app, "update: APK download blocked: ${e.message}")
+            return DownloadResult.FAILED
+        } finally {
+            runCatching { output?.close() }
+            runCatching { input?.close() }
+            connection?.disconnect()
+            if (!committed) runCatching { temp.delete() }
+        }
+    }
+
+    private fun isValidUpdateApk(app: Context, file: File, expectedVersion: String): Boolean {
+        @Suppress("DEPRECATION")
+        val info = app.packageManager.getPackageArchiveInfo(
+            file.absolutePath,
+            PackageManager.GET_META_DATA,
+        ) ?: return false
+        val packageName = info.packageName
+        val acceptedPackages = if (BuildConfig.DEBUG) {
+            setOf("com.iamfaizankhalid.mithaq", "com.iamfaizankhalid.mithaq.debug")
+        } else {
+            setOf(BuildConfig.APPLICATION_ID)
+        }
+        if (packageName !in acceptedPackages) return false
+        val apkVersion = info.versionName ?: return false
+        // Debug emulation may deliberately point at an existing release APK;
+        // release builds require the archive to be the announced version.
+        if (BuildConfig.DEBUG) return UpdatePolicy.parseVersion(apkVersion) != null
+        return UpdatePolicy.sameVersion(apkVersion, expectedVersion)
+    }
+
+    private fun downloadedVersion(app: Context, expectedVersion: String? = null): String? {
+        val stored = prefs(app).getString(KEY_DOWNLOADED_VERSION, null) ?: return null
+        if (!updateFile(app).isFile) return null
+        if (UpdatePolicy.parseVersion(stored) == null) return null
+        if (expectedVersion != null && !UpdatePolicy.sameVersion(stored, expectedVersion)) {
+            return null
+        }
+        return stored
+    }
+
+    private fun isDownloaded(app: Context, version: String): Boolean {
+        val downloaded = downloadedVersion(app, version) ?: return false
+        return UpdatePolicy.sameVersion(downloaded, version)
+    }
+
+    private fun cleanupDownloadedFor(app: Context, availableVersion: String) {
+        val prefs = prefs(app)
+        val stored = prefs.getString(KEY_DOWNLOADED_VERSION, null)
+        if (stored == null) {
+            deleteDownloadedApk(app)
+            return
+        }
+        val keep = UpdatePolicy.shouldKeepDownload(
+            downloadedVersion = stored,
+            installedVersion = BuildConfig.VERSION_NAME,
+            availableVersion = availableVersion,
+            skippedVersion = prefs.getString(KEY_SKIPPED_VERSION, null),
+        ) && updateFile(app).isFile
+        if (keep) {
+            runCatching { tempFile(app).delete() }
+        } else {
+            deleteDownloadedApk(app)
+        }
+    }
+
+    private fun deleteDownloadedApk(app: Context) {
+        synchronized(downloadLock) {
+            downloadGeneration.incrementAndGet()
+            runCatching { updateFile(app).delete() }
+            runCatching { tempFile(app).delete() }
+            prefs(app).edit().remove(KEY_DOWNLOADED_VERSION).apply()
+        }
+    }
+
+    private fun cancelActiveDownload() {
+        downloadGeneration.incrementAndGet()
+    }
+
+    private fun openPackageInstaller(context: Context): Boolean {
+        val file = updateFile(context)
+        if (!file.isFile) return false
+        return runCatching {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.files",
+                file,
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, MIME_APK)
+                clipData = ClipData.newRawUri("update", uri)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            context.startActivity(intent)
+        }.isSuccess
+    }
+
+    private fun updateDir(app: Context): File = File(app.cacheDir, UPDATE_DOWNLOAD_DIR)
+
+    private fun updateFile(app: Context): File = File(updateDir(app), UPDATE_APK_NAME)
+
+    private fun tempFile(app: Context): File =
+        File(updateDir(app), UPDATE_APK_NAME + UPDATE_TEMP_SUFFIX)
 
     private fun setTransient(app: Context, phase: UpdatePhase, message: String) {
         _state.value = _state.value.copy(
@@ -597,6 +1104,7 @@ internal object UpdateManager {
             message = message,
             availableVersion = null,
             releaseUrl = null,
+            downloadedVersion = null,
             showPrompt = false,
             lastCheckedAt = checkedAt,
         )
@@ -605,7 +1113,9 @@ internal object UpdateManager {
             .putString(KEY_LAST_MESSAGE, message)
             .putLong(KEY_LAST_CHECKED_AT, checkedAt)
             .remove(KEY_AVAILABLE_VERSION)
+            .remove(KEY_AVAILABLE_TAG)
             .remove(KEY_RELEASE_URL)
+            .remove(KEY_APK_URL)
             .apply()
     }
 
@@ -661,7 +1171,19 @@ internal object UpdateManager {
         val version = UpdatePolicy.versionFromTag(tag)
             ?: return Lookup.Failure("Latest release tag is not a version")
         val releaseUrl = UpdatePolicy.releasePageUrl(json.optString("html_url"), tag)
-        return Lookup.Found(UpdateRelease(tag, version, releaseUrl))
+        var assetUrl: String? = null
+        val assets = json.optJSONArray("assets")
+        if (assets != null) {
+            for (index in 0 until assets.length()) {
+                val asset = assets.optJSONObject(index) ?: continue
+                if (asset.optString("name") == UpdatePolicy.UPDATE_ASSET_NAME) {
+                    assetUrl = asset.optString("browser_download_url")
+                    break
+                }
+            }
+        }
+        val apkUrl = UpdatePolicy.apkDownloadUrl(assetUrl, tag)
+        return Lookup.Found(UpdateRelease(tag, version, releaseUrl, apkUrl))
     }
 
     private fun restoredState(app: Context): UpdateUiState {
@@ -669,13 +1191,14 @@ internal object UpdateManager {
         val checkedAt = prefs.getLong(KEY_LAST_CHECKED_AT, 0L).takeIf { it > 0L }
         val available = prefs.getString(KEY_AVAILABLE_VERSION, null)
         if (available != null && UpdatePolicy.isNewer(available, BuildConfig.VERSION_NAME)) {
-            val url = prefs.getString(KEY_RELEASE_URL, null)?.takeIf { it.isNotBlank() }
-                ?: UpdatePolicy.releasePageUrl(null, available)
+            val release = releaseFromPrefs(prefs, available)
+            cleanupDownloadedFor(app, available)
             return UpdateUiState(
                 phase = UpdatePhase.AVAILABLE,
                 message = availableMessage(prefs, available),
                 availableVersion = available,
-                releaseUrl = url,
+                releaseUrl = release.releaseUrl,
+                downloadedVersion = downloadedVersion(app, available),
                 showPrompt = false,
                 lastCheckedAt = checkedAt,
             )
@@ -684,6 +1207,9 @@ internal object UpdateManager {
         if (storedPhase == UpdatePhase.AVAILABLE.name || available != null) {
             // The installed app has caught up with the stored release.
             clearVersionState(app)
+        } else {
+            // No pending newer release can own a cached APK.
+            cleanupDownloadedFor(app, availableVersion = "")
         }
         val phase = when (storedPhase) {
             UpdatePhase.UP_TO_DATE.name -> UpdatePhase.UP_TO_DATE
@@ -696,6 +1222,7 @@ internal object UpdateManager {
             message = prefs.getString(KEY_LAST_MESSAGE, null).orEmpty(),
             availableVersion = null,
             releaseUrl = null,
+            downloadedVersion = null,
             showPrompt = false,
             lastCheckedAt = checkedAt,
         )
@@ -720,12 +1247,15 @@ internal object UpdateManager {
             editor.remove(KEY_LAST_PHASE)
                 .remove(KEY_LAST_MESSAGE)
                 .remove(KEY_AVAILABLE_VERSION)
+                .remove(KEY_AVAILABLE_TAG)
                 .remove(KEY_RELEASE_URL)
+                .remove(KEY_APK_URL)
         }
         if (hadLegacy) {
             // Let the new notifier announce an available release once instead
             // of leaving a stale "update ready to install" notification.
             editor.remove(KEY_NOTIFIED_VERSION)
+                .remove(KEY_NOTIFIED_DOWNLOADED)
             MithaqNotifier.cancelUpdate(app)
         }
         editor.apply()
@@ -754,6 +1284,7 @@ internal object UpdateManager {
         context: Context,
         version: String?,
         releaseUrl: String? = null,
+        apkUrl: String? = null,
     ) {
         if (!BuildConfig.DEBUG) return
         val app = context.applicationContext
@@ -762,6 +1293,7 @@ internal object UpdateManager {
             prefs.edit()
                 .remove(DEBUG_KEY_VERSION)
                 .remove(DEBUG_KEY_URL)
+                .remove(DEBUG_KEY_APK_URL)
                 .apply()
             cancelUpdateJobs(app)
             clearVersionState(app)
@@ -775,19 +1307,35 @@ internal object UpdateManager {
             return
         }
         val url = UpdatePolicy.releasePageUrl(releaseUrl, tag)
-        prefs.edit()
+        deleteDownloadedApk(app)
+        failedDownloadVersion = null
+        val editor = prefs.edit()
             .putString(DEBUG_KEY_VERSION, tag)
             .putString(DEBUG_KEY_URL, url)
             .remove(KEY_LAST_PHASE)
             .remove(KEY_LAST_MESSAGE)
             .remove(KEY_LAST_CHECKED_AT)
             .remove(KEY_AVAILABLE_VERSION)
+            .remove(KEY_AVAILABLE_TAG)
             .remove(KEY_RELEASE_URL)
+            .remove(KEY_APK_URL)
             .remove(KEY_SKIPPED_VERSION)
             .remove(KEY_SNOOZED_VERSION)
             .remove(KEY_SNOOZE_UNTIL)
             .remove(KEY_NOTIFIED_VERSION)
-            .apply()
+            .remove(KEY_NOTIFIED_DOWNLOADED)
+        if (apkUrl.isNullOrBlank()) {
+            editor.remove(DEBUG_KEY_APK_URL)
+        } else {
+            val trimmed = apkUrl.trim()
+            val loopback = runCatching { URL(trimmed) }.getOrNull()
+                ?.let { isLoopbackUrl(it) } == true
+            editor.putString(
+                DEBUG_KEY_APK_URL,
+                if (loopback) trimmed else UpdatePolicy.apkDownloadUrl(trimmed, tag),
+            )
+        }
+        editor.apply()
         _state.value = UpdateUiState()
         MithaqNotifier.cancelUpdate(app)
         ensureScheduled(app)
@@ -804,8 +1352,32 @@ internal object UpdateManager {
             prefs.getString(DEBUG_KEY_URL, null),
             tag,
         )
-        return Lookup.Found(UpdateRelease(tag, version, url))
+        val storedApkUrl = prefs.getString(DEBUG_KEY_APK_URL, null)
+        val loopback = storedApkUrl
+            ?.let { runCatching { URL(it) }.getOrNull() }
+            ?.let { isDebugLoopbackUrl(app, it) } == true
+        val apkUrl = if (loopback) {
+            storedApkUrl.orEmpty()
+        } else {
+            UpdatePolicy.apkDownloadUrl(storedApkUrl, tag)
+        }
+        log(
+            app,
+            "update: debug release $tag apk=$apkUrl stored=$storedApkUrl loopback=$loopback active=${isDebugEmulationActive(app)}",
+        )
+        return Lookup.Found(UpdateRelease(tag, version, url, apkUrl))
     }
+
+    /** Debug emulation may serve an APK over an adb-reversed loopback port. */
+    private fun isDebugLoopbackUrl(app: Context, url: URL): Boolean =
+        BuildConfig.DEBUG &&
+            isDebugEmulationActive(app) &&
+            isLoopbackUrl(url)
+
+    private fun isLoopbackUrl(url: URL): Boolean =
+        url.protocol.equals("http", ignoreCase = true) &&
+            (url.host.equals("127.0.0.1", ignoreCase = true) ||
+                url.host.equals("localhost", ignoreCase = true))
 
     private fun prefs(app: Context) =
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

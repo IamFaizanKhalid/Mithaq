@@ -187,6 +187,7 @@ class MainActivity : ComponentActivity() {
     private val openContactRequests = MutableStateFlow<String?>(null)
     private var pendingDebugUpdateVersion: String? = null
     private var pendingDebugUpdateUrl: String? = null
+    private var pendingDebugUpdateApkUrl: String? = null
 
     private fun captureDebugUpdateIntent(intent: Intent?) {
         if (!BuildConfig.DEBUG || intent == null) return
@@ -194,16 +195,22 @@ class MainActivity : ComponentActivity() {
             ?: return
         pendingDebugUpdateVersion = version
         pendingDebugUpdateUrl = intent.getStringExtra(UpdateManager.EXTRA_DEBUG_EMULATE_URL)
+        pendingDebugUpdateApkUrl = intent.getStringExtra(
+            UpdateManager.EXTRA_DEBUG_EMULATE_APK_URL,
+        )
         intent.removeExtra(UpdateManager.EXTRA_DEBUG_EMULATE_VERSION)
         intent.removeExtra(UpdateManager.EXTRA_DEBUG_EMULATE_URL)
+        intent.removeExtra(UpdateManager.EXTRA_DEBUG_EMULATE_APK_URL)
     }
 
     private fun applyPendingDebugUpdate() {
         val version = pendingDebugUpdateVersion ?: return
         val url = pendingDebugUpdateUrl
+        val apkUrl = pendingDebugUpdateApkUrl
         pendingDebugUpdateVersion = null
         pendingDebugUpdateUrl = null
-        UpdateManager.setDebugEmulatedRelease(this, version, url)
+        pendingDebugUpdateApkUrl = null
+        UpdateManager.setDebugEmulatedRelease(this, version, url, apkUrl)
         UpdateManager.checkNow(this)
     }
 
@@ -217,15 +224,15 @@ class MainActivity : ComponentActivity() {
         }
         captureDebugUpdateIntent(intent)
         if (pendingDebugUpdateVersion != null) {
-            runCatching { UpdateManager.onActivityResumed(this) }
             runCatching { applyPendingDebugUpdate() }
+            runCatching { UpdateManager.onActivityResumed(this) }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        runCatching { UpdateManager.onActivityResumed(this) }
         runCatching { applyPendingDebugUpdate() }
+        runCatching { UpdateManager.onActivityResumed(this) }
         // Somebody opening Mithaq is usually about to exchange a contact, so
         // make peers visible now rather than on the next background burst.
         runCatching { MithaqEngine.get(applicationContext).setUiVisible(true) }
@@ -1618,9 +1625,13 @@ internal fun MithaqApp(
     if (updateState.showPrompt && availableVersion != null &&
         updateState.phase == UpdateManager.UpdatePhase.AVAILABLE
     ) {
+        val apkDownloaded = updateState.downloadedVersion != null &&
+            UpdatePolicy.sameVersion(updateState.downloadedVersion, availableVersion)
         AlertDialog(
             onDismissRequest = { UpdateManager.later(context) },
-            title = { Text("Update available") },
+            title = {
+                Text(if (apkDownloaded) "Update ready to install" else "Update available")
+            },
             text = {
                 Column {
                     val availableLabel = if (availableVersion.startsWith("v", true)) {
@@ -1635,7 +1646,7 @@ internal fun MithaqApp(
                         "v$currentVersion"
                     }
                     Text(
-                        "A newer version is available: $availableLabel\n" +
+                        "New version: $availableLabel\n" +
                             "Current version: $currentLabel",
                     )
                     Spacer(Modifier.height(2.dp))

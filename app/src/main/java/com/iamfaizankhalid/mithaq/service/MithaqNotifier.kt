@@ -87,7 +87,7 @@ object MithaqNotifier {
                 "App updates",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
-                description = "Mithaq updates that are ready to install"
+                description = "Mithaq update downloads and install prompts"
                 enableVibration(false)
             },
         )
@@ -230,7 +230,11 @@ object MithaqNotifier {
      * it was actually shown. Tapping it opens Mithaq, which then shows the
      * in-app update popup.
      */
-    fun notifyUpdateAvailable(context: Context, version: String): Boolean {
+    fun notifyUpdateAvailable(
+        context: Context,
+        version: String,
+        downloaded: Boolean = false,
+    ): Boolean {
         ensureChannels(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -250,10 +254,15 @@ object MithaqNotifier {
             open,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val text = "Mithaq $version is available. Tap to view."
+        val title = if (downloaded) "Update ready to install" else "Mithaq update available"
+        val text = if (downloaded) {
+            "Mithaq $version is downloaded. Tap to install."
+        } else {
+            "Mithaq $version is available. Tap to view."
+        }
         val notification = NotificationCompat.Builder(context, CHANNEL_UPDATES)
             .setSmallIcon(R.drawable.ic_mithaq_notification)
-            .setContentTitle("Mithaq update available")
+            .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
