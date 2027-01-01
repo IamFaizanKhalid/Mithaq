@@ -182,6 +182,45 @@ A peer port with no listener refuses the connection. Closing the `Closeable`
 returned by `listen()` stops accepting new connections on that port; existing
 connections continue until closed.
 
+### Waking a background app (optional manifest declaration)
+
+By default a port with no listener refuses new connections. An approved app
+that wants Mithaq to wake it when a connection arrives can declare a wake
+service in its manifest; no SDK or AIDL change is required:
+
+```xml
+<service
+    android:name=".MyWakeService"
+    android:exported="true"
+    android:permission="com.iamfaizankhalid.mithaq.permission.ACCESS_SERVICE">
+    <intent-filter>
+        <action android:name="com.iamfaizankhalid.mithaq.action.WAKE" />
+    </intent-filter>
+    <meta-data
+        android:name="com.iamfaizankhalid.mithaq.WAKE_PORTS"
+        android:value="8080,8081" />
+</service>
+```
+
+Debug Mithaq builds use `<mithaqPackage>.debug` and its matching permission.
+Mithaq discovers the service through its package-visibility queries, accepts
+the first incoming stream for that app and contact without reading it (the
+sender is back-pressured by the normal receive window), and binds the service
+explicitly. The service must verify the caller UID against the installed
+Mithaq package by handling binder transaction
+`IBinder.FIRST_CALL_TRANSACTION + 0x57` and returning `true` only for Mithaq;
+its `onTransact` should then start the app/repository and open the declared
+ports. `onBind` must return `null` for any other intent action. Mithaq releases
+the held stream once the app calls `listen(port)` for the target port, and
+resets it if this does not happen within 15 seconds. Further streams for the
+same app and contact are rejected as busy while one is held.
+
+The wake binding stays until no held or live stream needs the app. A
+force-stopped app cannot be woken by Mithaq (Android stops its services and
+bindings until the user acts); background restrictions and OEM battery
+policies may also delay or refuse process start, so keep a visible
+notification/fallback where the platform requires it.
+
 ### 4. HTTP/1.1 client and server
 
 The SDK includes a blocking HTTP/1.1 client and a single-port server on top of

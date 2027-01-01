@@ -630,6 +630,43 @@ responder one DH. Mithaq therefore rejects it cheaply:
 - While the universal shutdown switch is on, an approved app's service state is
   reported as `suspended` (`APP_STATE_SUSPENDED = 3`) and connections reset.
 
+### Waking a background application
+
+- An approved application may optionally declare a wake service in its
+  manifest: an exported service guarded by Mithaq's
+  `<mithaqPackage>.permission.ACCESS_SERVICE`, an intent filter for
+  `com.iamfaizankhalid.mithaq.action.WAKE`, and string metadata
+  `com.iamfaizankhalid.mithaq.WAKE_PORTS` listing comma-separated numeric ports.
+  Mithaq's manifest declares the matching `<queries><intent>` so package
+  visibility allows discovery. This is manifest-only; it changes neither the
+  SDK API version 1 contract nor `Contact.apps` or `AVAILABILITY`.
+- When a new incoming stream targets an approved app with no live listener on
+  the port, Mithaq checks that declaration. If present, it accepts the stream
+  and holds it unread: no inbound bytes are ACKed until the application opens
+  the port, so the sender's normal receive window bounds buffering. Mithaq then
+  explicitly binds the declared service component (no implicit intents).
+- The wake service must verify the caller UID equals the installed Mithaq
+  package before starting work. Mithaq sends one standard binder transaction
+  (`IBinder.FIRST_CALL_TRANSACTION + 0x57`); a service that does not reply
+  `true` is treated as refusing the wake. No AIDL interface is required. After
+  verification, the service starts or binds its application process and opens
+  the listening port(s); Mithaq releases the held stream only once the app is
+  both registered and listening on the original port.
+- At most one held stream exists per application and contact. Further streams
+  for that pair, or from an app without a valid declaration or approval, are
+  rejected as before (busy/no listener). Wake binds are rate-limited per
+  application. A wake that does not register and listen within 15 seconds is
+  reset toward the sender, as are held streams on stop, unregister, revocation
+  or peer reset.
+- The binding is kept while a held or live stream needs the application
+  process and released once none remains, so the process can be reclaimed
+  normally. Wake timeouts are capped by Android background-start and OEM
+  restrictions: a force-stopped application cannot be woken by Mithaq itself,
+  and incoming calls may fall back to a direct call-style notification when a
+  background foreground-service start is refused. Mithaq reads only app ID,
+  port and manifest metadata; it never inspects payload contents for wake
+  decisions.
+
 ### Contacts and device details
 
 - **Add contact** lists Nearby first, then other ways to add: a local IP

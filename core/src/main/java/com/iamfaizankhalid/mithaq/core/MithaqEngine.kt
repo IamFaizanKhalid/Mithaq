@@ -1,10 +1,14 @@
 package com.iamfaizankhalid.mithaq.core
 
+import android.content.ComponentName
 import android.content.Context
-import android.content.pm.ApplicationInfo
-import android.os.PowerManager
 import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.ApplicationInfo
 import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import com.iamfaizankhalid.mithaq.core.util.B64 as Base64
 import com.iamfaizankhalid.mithaq.core.contacts.AddDeviceResult
@@ -62,6 +66,7 @@ import com.iamfaizankhalid.mithaq.core.transport.IrohTransport
 import com.iamfaizankhalid.mithaq.core.transport.RelayPolicy
 import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
 import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
+import com.iamfaizankhalid.mithaq.core.wake.AppWakeManifest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Dispatchers
@@ -304,6 +309,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     )
 
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
+    private val wakeLock = Any()
+    private val pendingWakes = ConcurrentHashMap<String, PendingWake>()
+    private val pendingWakeByStream = ConcurrentHashMap<Int, PendingWake>()
+    private val pendingWakeJobs = ConcurrentHashMap<Int, Job>()
+    private val wakeBindings = ConcurrentHashMap<String, WakeBinding>()
+    private val lastWakeAttemptAt = ConcurrentHashMap<String, Long>()
     /** Last path value each device reported to apps, to emit only changes. */
     private val appConnectionTypes = ConcurrentHashMap<String, Int>()
     /** Last public contact book seen by apps, used to emit contact changes. */
@@ -453,6 +464,69 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private data class RemoteStreamKey(val connection: PeerConnection, val streamId: Int)
 
+    /**
+     * One accepted stream waiting for its application to register and open
+     * the target port after an explicit wake bind. At most one exists per
+     * application and contact; additional arrivals are rejected as busy.
+     */
+    private class PendingWake(
+        val key: String,
+        val appId: String,
+        val contactId: String,
+        val port: Int,
+        val globalId: Int,
+        val handle: StreamHandle,
+    )
+
+    private inner class WakeBinding(
+        val appId: String,
+        val component: ComponentName,
+    ) : ServiceConnection {
+        @Volatile
+        var bound = false
+
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val verified = service != null && runCatching {
+                val data = android.os.Parcel.obtain()
+                val reply = android.os.Parcel.obtain()
+                try {
+                    service.transact(AppWakeManifest.VERIFY_TRANSACTION, data, reply, 0)
+                } finally {
+                    data.recycle()
+                    reply.recycle()
+                }
+            }.getOrDefault(false)
+            if (verified) {
+                log("wake: $appId service connected")
+            } else {
+                log("wake: $appId service rejected caller")
+                failWakeBinding(this, "wake service rejected caller")
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            // The binding is still registered; the system may reconnect it.
+            // The pending-stream timeout bounds a wake that never returns.
+            log("wake: $appId service disconnected")
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            log("wake: $appId binding died")
+            failWakeBinding(this, "wake binding died")
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            log("wake: $appId returned a null binding")
+            failWakeBinding(this, "wake service refused binding")
+        }
+
+        fun unbind() {
+            if (!bound) return
+            bound = false
+            runCatching { appContext.unbindService(this) }
+        }
+    }
+
     /** Outcome of one endpoint-record publish attempt, for the connection test. */
     private data class EndpointPublishAttempt(
         val confirmed: Boolean,
@@ -589,6 +663,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         clearDropCandidate()
         pendingContactOffer = null
         connections.stop(reason)
+        releaseAllWakeBindings()
     }
 
     fun stop() {
@@ -4201,6 +4276,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
         }
         if (!connectionsSuspended) ensurePathWatcher()
+        resolvePendingWakes(appId)
         refresh()
     }
 
@@ -4216,6 +4292,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         callbacks[appId] = app.copy(ports = app.ports + port)
         log("app: listening $appId port $port")
         connections.broadcastAvailability()
+        resolvePendingWakes(appId)
         refresh()
         return true
     }
@@ -4303,6 +4380,237 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             .forEach { handle ->
                 resetStreamHandle(handle, reason, notifyApp = !handle.state.isLocalClosed)
             }
+    }
+
+    // ---- Explicit app wake -----------------------------------------------------
+
+    private fun wakePermission(): String =
+        appContext.packageName + ".permission.ACCESS_SERVICE"
+
+    private fun removePendingWakeLocked(pending: PendingWake): Boolean {
+        val removed = pendingWakes.remove(pending.key, pending)
+        pendingWakeByStream.remove(pending.globalId, pending)
+        pendingWakeJobs.remove(pending.globalId)?.cancel()
+        return removed
+    }
+
+    private fun takePendingWakeLocked(globalId: Int): PendingWake? {
+        val pending = pendingWakeByStream[globalId] ?: return null
+        removePendingWakeLocked(pending)
+        return pending
+    }
+
+    /**
+     * Accepts the first stream for an approved application that has no live
+     * listener but declares a wake service for the port. The stream is held
+     * unread (so no ACK is sent and the sender is backpressured by the receive
+     * window) until the application registers and opens the port.
+     */
+    private fun startWakeStream(
+        appId: String,
+        port: Int,
+        connection: PeerConnection,
+        remoteStreamId: Int,
+        token: Long,
+    ): Boolean {
+        val key = "$appId\u0000${connection.contactId}"
+        val now = SystemClock.elapsedRealtime()
+        var rejection: String? = null
+        var wakeBinding: WakeBinding? = null
+        var pending: PendingWake? = null
+        synchronized(wakeLock) {
+            if (pendingWakes.containsKey(key)) {
+                rejection = "stream: rejected ${connection.contactId}/$appId:$port (wake busy)"
+                return@synchronized
+            }
+            val declaration = AppWakeManifest.find(
+                context = appContext,
+                appId = appId,
+                port = port,
+                requiredPermission = wakePermission(),
+            )
+            if (declaration == null) {
+                rejection = "stream: rejected ${connection.contactId}/$appId:$port (no listener on port)"
+                return@synchronized
+            }
+            if (wakeBindings[appId] == null) {
+                val last = lastWakeAttemptAt[appId]
+                if (last != null && now - last < WAKE_RATE_LIMIT_MS) {
+                    rejection = "stream: rejected ${connection.contactId}/$appId:$port (wake rate limited)"
+                    return@synchronized
+                }
+                val component = ComponentName(appId, declaration.serviceClass)
+                val candidate = WakeBinding(appId, component)
+                val intent = Intent(AppWakeManifest.ACTION).setComponent(component)
+                lastWakeAttemptAt[appId] = now
+                val bound = runCatching {
+                    appContext.bindService(intent, candidate, Context.BIND_AUTO_CREATE)
+                }.getOrDefault(false)
+                if (!bound) {
+                    rejection = "wake: could not bind $appId (${declaration.serviceClass})"
+                    return@synchronized
+                }
+                candidate.bound = true
+                wakeBindings[appId] = candidate
+                wakeBinding = candidate
+            }
+            val globalId = nextStreamId.getAndIncrement()
+            val handle = StreamHandle(
+                globalId = globalId,
+                appId = appId,
+                contactId = connection.contactId,
+                port = port,
+                token = token,
+                incoming = true,
+            )
+            handle.connection = connection
+            handle.remoteStreamId = remoteStreamId
+            streams[globalId] = handle
+            streamsByRemote[RemoteStreamKey(connection, remoteStreamId)] = handle
+            appStreamsOpened.computeIfAbsent(appId) { AtomicInteger() }.incrementAndGet()
+            noteAppLink(appId, connection.contactId)
+            touchApp(appId)
+            val waiting = PendingWake(
+                key = key,
+                appId = appId,
+                contactId = connection.contactId,
+                port = port,
+                globalId = globalId,
+                handle = handle,
+            )
+            pendingWakes[key] = waiting
+            pendingWakeByStream[globalId] = waiting
+            pending = waiting
+        }
+        rejection?.let {
+            log(it)
+            return false
+        }
+        val waiting = pending ?: return false
+        wakeBinding?.let {
+            log("wake: requested $appId port $port via ${it.component.flattenToShortString()}")
+        }
+        val timeout = scope.launch {
+            try {
+                delay(WAKE_TIMEOUT_MS)
+                failPendingWake(waiting.globalId, "wake timed out")
+            } finally {
+                pendingWakeJobs.remove(waiting.globalId)
+            }
+        }
+        pendingWakeJobs[waiting.globalId] = timeout
+        log("stream: incoming #${waiting.globalId} ${waiting.contactId}/${waiting.appId}:${waiting.port} (waking app)")
+        refresh()
+        notifyAppConnectionType(waiting.contactId)
+        connections.reviewStreamPaths(waiting.contactId)
+        // The application may have registered while bindService ran.
+        resolvePendingWakes(appId)
+        return true
+    }
+
+    /** Delivers any held streams once the app is registered and listening. */
+    private fun resolvePendingWakes(appId: String) {
+        val ready = ArrayList<PendingWake>()
+        synchronized(wakeLock) {
+            pendingWakes.values
+                .filter { it.appId == appId }
+                .forEach { pending ->
+                    val app = callbacks[appId]
+                    if (app != null && isApplicationApproved(appId) && pending.port in app.ports) {
+                        if (removePendingWakeLocked(pending)) ready += pending
+                    }
+                }
+        }
+        if (ready.isEmpty()) return
+        for (pending in ready) {
+            val app = callbacks[pending.appId]
+            if (app != null && isApplicationApproved(pending.appId) &&
+                pending.port in app.ports
+            ) {
+                touchApp(pending.appId)
+                log(
+                    "stream: #${pending.globalId} released after wake " +
+                        "${pending.contactId}/${pending.appId}:${pending.port}",
+                )
+                refresh()
+                notifyAppConnectionType(pending.contactId)
+                app.callback.onIncomingConnection(
+                    pending.globalId,
+                    pending.contactId,
+                    pending.port,
+                )
+            } else {
+                resetStreamHandle(
+                    pending.handle,
+                    "wake listener changed",
+                    notifyApp = false,
+                )
+            }
+        }
+        releaseWakeBindingIfIdle(appId)
+    }
+
+    private fun failPendingWake(globalId: Int, reason: String) {
+        val pending = synchronized(wakeLock) { takePendingWakeLocked(globalId) } ?: return
+        log("stream: #${pending.globalId} $reason")
+        resetStreamHandle(pending.handle, reason, notifyPeer = true, notifyApp = false)
+        releaseWakeBindingIfIdle(pending.appId)
+    }
+
+    private fun failWakeBinding(binding: WakeBinding, reason: String) {
+        val affected = synchronized(wakeLock) {
+            val current = wakeBindings[binding.appId] === binding
+            if (current) wakeBindings.remove(binding.appId)
+            val waiting = if (current) {
+                pendingWakes.values.filter { it.appId == binding.appId }
+            } else {
+                emptyList()
+            }
+            waiting.forEach { removePendingWakeLocked(it) }
+            waiting
+        }
+        binding.unbind()
+        affected.forEach { pending ->
+            log("stream: #${pending.globalId} $reason")
+            resetStreamHandle(pending.handle, reason, notifyPeer = true, notifyApp = false)
+        }
+        if (affected.isNotEmpty()) releaseWakeBindingIfIdle(binding.appId)
+    }
+
+    /**
+     * Keeps the explicit wake binding while any held or live stream needs the
+     * application process, then releases it so the process can be cached or
+     * reclaimed normally.
+     */
+    private fun releaseWakeBindingIfIdle(appId: String) {
+        val binding = synchronized(wakeLock) {
+            if (pendingWakes.values.any { it.appId == appId }) return
+            if (streams.values.any {
+                    it.appId == appId && !it.state.isLocalClosed && !it.state.isReset
+                }
+            ) {
+                return
+            }
+            wakeBindings.remove(appId)
+        } ?: return
+        binding.unbind()
+        log("wake: released $appId")
+    }
+
+    private fun releaseAllWakeBindings() {
+        val (dropped, bindings) = synchronized(wakeLock) {
+            val waiting = pendingWakes.values.toList()
+            waiting.forEach { removePendingWakeLocked(it) }
+            val all = wakeBindings.values.toList()
+            wakeBindings.clear()
+            waiting to all
+        }
+        bindings.forEach { it.unbind() }
+        dropped.forEach { pending ->
+            if (pending.handle.state.isLocalClosed || pending.handle.state.isReset) return@forEach
+            log("stream: #${pending.globalId} wake cancelled")
+            resetStreamHandle(pending.handle, "wake cancelled", notifyApp = false)
+        }
     }
 
     private fun appViews(): List<AppView> {
@@ -4794,6 +5102,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             }
         }
         log("stream: #${handle.globalId} closed (closed locally)")
+        releaseWakeBindingIfIdle(handle.appId)
         refresh()
         notifyAppConnectionType(handle.contactId)
     }
@@ -4864,9 +5173,13 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         val app = callbacks[appId]?.takeIf {
             port in it.ports && isApplicationApproved(appId)
-        } ?: run {
-            log("stream: rejected ${connection.contactId}/$appId:$port (no listener on port)")
-            return false
+        }
+        if (app == null) {
+            if (!isApplicationApproved(appId)) {
+                log("stream: rejected ${connection.contactId}/$appId:$port (no listener on port)")
+                return false
+            }
+            return startWakeStream(appId, port, connection, remoteStreamId, token)
         }
         val globalId = nextStreamId.getAndIncrement()
         val handle = StreamHandle(
@@ -4960,12 +5273,14 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         closedRemoteStreams.remove(key)
         val handle = streamsByRemote.remove(key) ?: return
         streams.remove(handle.globalId, handle)
+        val pending = synchronized(wakeLock) { takePendingWakeLocked(handle.globalId) }
         val wasLocallyClosed = handle.state.isLocalClosed
         handle.state.receiveReset()
-        if (!wasLocallyClosed) {
+        if (!wasLocallyClosed && pending == null) {
             callbacks[handle.appId]?.callback?.onConnectionReset(handle.globalId)
         }
         log("stream: #${handle.globalId} reset by peer${reason?.let { " ($it)" }.orEmpty()}")
+        releaseWakeBindingIfIdle(handle.appId)
         refresh()
         notifyAppConnectionType(handle.contactId)
     }
@@ -5369,6 +5684,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         notifyApp: Boolean = true,
     ) {
         val wasLocalClosed = handle.state.isLocalClosed
+        val pending = synchronized(wakeLock) { takePendingWakeLocked(handle.globalId) }
         val wasActive = streams.remove(handle.globalId, handle)
         handle.state.receiveReset()
         streamsByRemote.keys.filter { streamsByRemote[it] === handle }.forEach {
@@ -5383,11 +5699,15 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
                 runCatching { connection.sendReset(remote) }
             }
         }
-        if (!wasActive) return
-        if (notifyApp && !wasLocalClosed) {
+        if (!wasActive) {
+            if (pending != null) releaseWakeBindingIfIdle(handle.appId)
+            return
+        }
+        if (notifyApp && !wasLocalClosed && pending == null) {
             callbacks[handle.appId]?.callback?.onConnectionReset(handle.globalId)
         }
         log("stream: #${handle.globalId} closed ($reason)")
+        releaseWakeBindingIfIdle(handle.appId)
         refresh()
         notifyAppConnectionType(handle.contactId)
     }
@@ -5690,6 +6010,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         const val ACK_BATCH_BYTES = 32 * 1024
         private const val APP_LINK_TTL_MS = 30L * 60_000
         private const val MAX_STREAMS_PER_CONTACT = 64
+        /** Time an approved app has to wake, register and open the target port. */
+        private const val WAKE_TIMEOUT_MS = 15_000L
+        /** Minimum gap between wake binds for the same app. */
+        private const val WAKE_RATE_LIMIT_MS = 3_000L
         private const val MAX_REPLAY_BYTES = 2 * 1024 * 1024
         private const val ACK_INTERVAL_BYTES = 8 * 1024L
         private const val STREAM_DRAIN_RETENTION_MS = 60_000L

@@ -58,6 +58,12 @@
         android:protectionLevel="normal" />
     <uses-permission android:name="${applicationId}.permission.ACCESS_SERVICE" />
 
+    <queries>
+        <intent>
+            <action android:name="com.iamfaizankhalid.mithaq.action.WAKE" />
+        </intent>
+    </queries>
+
     <application
         android:name=".MithaqApplication"
         android:allowBackup="false"
