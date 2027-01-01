@@ -13,7 +13,7 @@
 <p align="center">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Android%208.0%2B-3DDC84?logo=android&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-Apache%202.0-0F4D3A">
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.0-0F4D3A">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.1-0F4D3A">
 </p>
 
 ---
@@ -80,7 +80,7 @@ Mithaq is also a platform for Android developers. Add the SDK to your app to use
 
 ```kotlin
 dependencies {
-    implementation("io.github.iamfaizankhalid.mithaq:sdk:1.0.1")
+    implementation("io.github.iamfaizankhalid.mithaq:sdk:1.0.2")
 }
 ```
 
@@ -99,7 +99,7 @@ Start here:
 
 ## 📦 Install
 
-Mithaq **1.0.0** requires **Android 8.0 or newer**.
+Mithaq **1.0.1** requires **Android 8.0 or newer**.
 
 Download the signed APK from the [Releases page](https://github.com/IamFaizanKhalid/Mithaq/releases) when published. Remaining release checks are tracked in [`docs/VALIDATION.md`](docs/VALIDATION.md).
 

@@ -7,11 +7,11 @@ Hardening still required before tagging v1:
 - [x] v1 scope locked and release-blocking future work separated.
 - [x] API version 1 frozen and documented.
 - [x] App, SDK, and documentation release versions finalized and aligned
-      (app 1.0.0, SDK 1.0.1).
-      - On 2026-12-31 the app moved to `1.0.0` with `versionCode` 1 and the
-        README, developer guide, architecture and release docs were aligned.
-        The SDK is `1.0.1` in `gradle.properties` and is published to Maven
-        Central.
+      (app 1.0.1, SDK 1.0.2).
+      - On 2026-12-31 the app moved to `1.0.0` with `versionCode` 1, then on
+        2027-01-01 to `1.0.1` with `versionCode` 2; the SDK moved to `1.0.2`
+        in `gradle.properties` and the README, developer guide, architecture
+        and release docs were aligned.
 - [x] Dependent-app settings hidden from the v1 backup/restore UI.
 - [x] Signed release build configured; R8/ProGuard output verified on device.
 - [x] CI runs core unit tests, app assembly, and SDK publication.
@@ -83,14 +83,14 @@ its evidence is recorded; do not tag v1 while any item remains open.
         diagnostics rendered; `MithaqService` ran in the foreground; Iroh
         endpoint/relay connectivity, STUN mapping, discovery and the update
         check succeeded; no fatal, class-loading or R8 errors were logged.
-      - The final `1.0.0` (`versionCode` 1) release APK was rebuilt on
+      - The final `1.0.1` (`versionCode` 2) release APK was rebuilt on
         2027-01-01 with the same release key (certificate SHA-256
         `c2c4ac89…ecda5b`). APK SHA-256:
-        `161bc5166a52ca9c5e84eb9abfbd08c7ca240c75cc22ba57c87673dcfe391458`.
+        `b10f177fa19baef71fc25cac310987ea874f4e0cac0dbf2cf99a9f2bfc3eda84`.
         The SDK sources jar duplicate-AIDL-placeholder failure was fixed so
-        `:sdk:publishToMavenLocal` succeeds. No device was attached via `adb`,
-        so installing this build over `0.17.5` and exercising the updater path
-        on device remain pending.
+        `:sdk:publishToMavenLocal` succeeds. The 1.0.1 debug and release apps
+        were installed on A07 (`R8VY800T1ZR`) and A35 (`RFCXC0JWEWL`) on
+        2027-01-01; exercising the updater path on device remains pending.
 - [x] Add CI that runs core unit tests, assembles the app, and publishes the
       SDK.
       - `.github/workflows/ci.yml` runs core/app unit tests, debug/release app

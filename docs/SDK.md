@@ -29,7 +29,7 @@ The SDK is published to Maven Central:
 
 ```kotlin
 dependencies {
-    implementation("io.github.iamfaizankhalid.mithaq:sdk:1.0.1")
+    implementation("io.github.iamfaizankhalid.mithaq:sdk:1.0.2")
 }
 ```
 

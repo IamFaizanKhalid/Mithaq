@@ -95,9 +95,8 @@ the only supported formats.
 - `IMithaqService`, `IMithaqCallback`, `MithaqResult`, `MithaqSdk`, and the
   AIDL client helper are the v1 public contract at API version 1.
   `MithaqSdk.API_VERSION` remains `1`. The pre-release `1.0.0` test Maven
-  publish predates the socket-equivalent and numeric-port redesign and is
-  replaced by `1.0.1` on Maven Central; no shipped client depends on the old
-  stream methods.
+  publish predates the socket-equivalent and numeric-port redesign; no shipped
+  client depends on the old stream methods.
 - The public surface is socket-equivalent: device IDs are addresses, the
   calling package is an isolated namespace, and numeric ports `1..65535`
   select endpoints inside the peer application. `MithaqClient.listen(port)`
@@ -142,10 +141,9 @@ the only supported formats.
 - JSON contact entries may gain new fields; existing field names and meanings
   stay stable. The internal diagnostics connection-type hint remains
   `none`/`direct`/`relayed` and is not exposed through the public SDK.
-- The SDK version is `1.0.1`, configured by `mithaqSdkVersion` in the root
-  `gradle.properties`, and is published to Maven Central; `1.0.0` is the
-  abandoned pre-release. The app release version is `1.0.0` with
-  `versionCode` 1.
+- The SDK version is `1.0.2`, configured by `mithaqSdkVersion` in the root
+  `gradle.properties`; `1.0.0` is the abandoned pre-release. The app release
+  version is `1.0.1` with `versionCode` 2.
   Release builds keep the release application ID and service address; debug
   builds use the separate `.debug` application ID, permission and service
   action, and debug builds do not check for GitHub updates.
