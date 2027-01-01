@@ -6,7 +6,8 @@
 
 <p align="center">
   <strong>Private, direct connections between Android devices.</strong><br>
-  No account. No Mithaq cloud. No ads. Just approved people, approved apps and the best path available.
+  An app for approved people and approved apps—and an SDK for developers who want to build on the same private connection layer.<br>
+  No account. No Mithaq cloud. No ads.
 </p>
 
 <p align="center">
@@ -17,11 +18,14 @@
 
 ---
 
-## What is Mithaq?
+## ✨ What is Mithaq?
 
 Mithaq is the secure connection layer for compatible Android apps. It finds another approved device nearby or across the internet, chooses the best available route, and gives apps a private connection to use.
 
 Think of it as the road, not the cargo: Mithaq does not read, store or acknowledge the data an app sends through a connection.
+
+- **If you are using the app:** approve people and apps, then connect through compatible apps such as Najwa.
+- **If you are building an app:** add the Mithaq SDK to your Android project and get approved, encrypted, socket-like connections without building your own discovery, pairing or transport layer. See the [SDK guide](docs/SDK.md).
 
 Mithaq is designed for everyday privacy:
 
@@ -34,7 +38,7 @@ Mithaq is designed for everyday privacy:
 
 1. **Add someone.** Find a nearby device, scan a QR code, use a 6-character pairing code or invite code, or import a Mithaq identity from your phonebook. The other person confirms the request.
 2. **Allow your apps.** Open **Apps**, review what is asking for access, and allow only the apps you trust.
-3. **Connect.** Compatible apps—such as Najwa—use Mithaq to reach your approved contacts. Mithaq picks the route, encrypts the connection end to end with Noise, and keeps it alive when the network changes.
+3. **Connect.** Compatible apps—such as Najwa, or your own app built with the SDK—use Mithaq to reach your approved contacts. Mithaq picks the route, encrypts the connection end to end with Noise, and keeps it alive when the network changes.
 
 ## Ways Mithaq connects
 
@@ -49,7 +53,7 @@ Mithaq is designed for everyday privacy:
 
 Mithaq tries the available paths in parallel and keeps the strongest one, switching transparently if your network changes.
 
-## Private by design
+## 🔒 Private by design
 
 - **End-to-end authentication and encryption.** Every contact has a unique identity key, and sessions are protected with Noise IK.
 - **Explicit approval.** Unknown devices must solve a small proof of work, requests are rate-limited, and nothing is shared before you tap **Allow**.
@@ -59,7 +63,7 @@ Mithaq tries the available paths in parallel and keeps the strongest one, switch
 - **App lock.** Protect Mithaq with a PIN and fingerprint.
 - **Private backup.** Back up identity, contacts and settings to a password-protected file that can only be restored once.
 
-## Handy features
+## 📱 Handy features
 
 - **Nearby discovery** for phones on the same Wi-Fi or Bluetooth, without listing your own device.
 - **MithaqDrop**: hold two phones close to share a contact; both people confirm before anything is shared.
@@ -70,17 +74,39 @@ Mithaq tries the available paths in parallel and keeps the strongest one, switch
 - **Optional update checks** — Hourly, Daily, Weekly or Off. **Auto-download updates** is on by default while checks are enabled: Mithaq fetches the release APK in the background, then asks before opening Android's installer. **Later** asks again in four hours, and **Skip this version** hides that release and removes its download. Without a downloaded APK, **Install** opens the release page in your browser.
 - **Detailed device screen** showing status, live paths, last connected path and muted-grey `Up:` / `Down:` traffic totals.
 
-## Install
+## 🛠️ Build with Mithaq
+
+Mithaq is also a platform for Android developers. Add the SDK to your app to use the same approved, encrypted connections the Mithaq app uses.
+
+```kotlin
+dependencies {
+    implementation("io.github.iamfaizankhalid.mithaq:sdk:1.0.1")
+}
+```
+
+With the SDK your app can:
+
+- Open socket-style, ordered byte streams with `MithaqClient.connect()` and `listen()`, complete with `InputStream`/`OutputStream`, half-close and standard Java socket errors.
+- Serve and consume a blocking HTTP/1.1 client and server over `mithaq://DEVICE_ID:PORT/path`.
+- Register automatically for approval and receive app-state, contact and reachability callbacks.
+
+Mithaq owns identity, contact approval, discovery, transport selection and Noise encryption. Your app owns its own data and protocol.
+
+Start here:
+
+- **[SDK guide](docs/SDK.md)** — dependency setup, approval and lifecycle, contacts, raw connections and complete HTTP client/server examples.
+- **[Developer guide](docs/DEVELOPERS.md)** — repository modules, local builds, SDK publishing and platform details.
+
+## 📦 Install
 
 Mithaq **1.0.0** requires **Android 8.0 or newer**.
 
 Download the signed APK from the [Releases page](https://github.com/IamFaizanKhalid/Mithaq/releases) when published. Remaining release checks are tracked in [`docs/V1.md`](docs/V1.md).
 
-## For developers
+## 📚 Documentation
 
-Mithaq is built as three modules: a public `:sdk` with socket-equivalent connections and an HTTP/1.1 client/server layer, a private `:core` engine, and the `:app` UI and bound service. Compatible apps depend only on the SDK.
-
-- [`docs/DEVELOPERS.md`](docs/DEVELOPERS.md) — build, SDK usage, publishing and platform details
+- [`docs/SDK.md`](docs/SDK.md) — use the Mithaq SDK in your Android app, with usage examples
+- [`docs/DEVELOPERS.md`](docs/DEVELOPERS.md) — repository layout, build and publishing details
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — how identity, discovery, transports and connections work
 - [`docs/V1.md`](docs/V1.md) — locked v1 scope, API contract and release gates
 - [`docs/FUTURE.md`](docs/FUTURE.md) — post-v1 plans, including My devices, contact groups and P2P servers

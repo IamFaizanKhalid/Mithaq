@@ -81,110 +81,9 @@ v1 scope, the frozen API contract, and the remaining release gates are in
 
 ## SDK usage
 
-Applications depend only on the SDK and never link against `:core`:
-
-```kotlin
-dependencies {
-    implementation("io.github.iamfaizankhalid.mithaq:sdk:1.0.1")
-}
-```
-
-### Lifecycle and approval
-
-Create one `MithaqClient`, call `bind()`, and call `unbind()` when the
-application is finished. Binding registers the application automatically, so
-outbound-only and HTTP-only applications receive state, contact, and
-reachability callbacks without opening a listener. The first registration is
-pending until the user allows the application in Mithaq; use
-`openMithaqAppAccess(context)` to take the user to the Apps tab. `unbind()`
-unregisters the application and closes its ports and live connections.
-
-```kotlin
-val client = MithaqClient(
-    context,
-    object : MithaqEvents {
-        override fun onApplicationState(state: Int) {
-            // Update app state; call openMithaqAppAccess(context) from a user action
-            // when state == MithaqSdk.APP_STATE_PENDING.
-        }
-
-        override fun onContactChanged(deviceId: String, reachability: Int) {
-            // REACHABILITY_UNREACHABLE, CONNECTING, or REACHABLE
-        }
-    },
-)
-client.bind()
-
-// When the app is done:
-client.unbind()
-```
-
-Callbacks run on binder threads: hand blocking work to another thread and do
-not block in callbacks. `contacts()` returns a snapshot of approved contacts;
-re-query it after contact changes. `requestReachability(deviceId)` asks Mithaq
-to refresh reachability and reports changes through `onContactChanged`.
-
-### Raw connections
-
-Device IDs are addresses and ports are numeric endpoints `1..65535` inside the
-peer application. Both calls block; run them off the main thread.
-
-```kotlin
-val listener = client.listen(8080) { connection ->
-    // Each accepted connection is an ordered, duplicate-free byte stream.
-    connection.use {
-        val request = it.getInputStream().bufferedReader().readText()
-        it.getOutputStream().write("hello".toByteArray())
-    }
-}
-
-val connection = client.connect(deviceId, 8080, timeoutMs = 30_000)
-connection.use {
-    it.getOutputStream().write("ping".toByteArray())
-    it.shutdownOutput()
-    val reply = it.getInputStream().readBytes()
-}
-listener.close()
-```
-
-`Connection` provides blocking reads and writes, read timeouts,
-`InputStream`/`OutputStream`, `shutdownOutput()` (FIN), `shutdownInput()`, and
-standard Java socket exceptions for unknown devices, refused ports, timeouts,
-and resets.
-
-### HTTP/1.1
-
-The SDK includes a blocking HTTP/1.1 client and single-port server over the
-same connections. Pass a shared `MithaqClient` to mix HTTP and raw connections,
-or use the `Context` constructors to own and bind a client automatically.
-
-```kotlin
-val server = MithaqHttpServer(client, port = 8080)
-server.start { request ->
-    when (request.path) {
-        "/echo" -> MithaqHttpResponse(200)
-            .header("Content-Type", "text/plain")
-            .body(request.bodyText())
-        else -> MithaqHttpResponse(404)
-    }
-}
-
-val http = MithaqHttpClient(client, connectTimeoutMs = 30_000, readTimeoutMs = 30_000)
-val response = http.get("mithaq://$deviceId:8080/echo?name=x").execute()
-val body = response.bodyText()
-
-http.close()
-server.close()
-client.unbind() // only when the application is finished
-```
-
-The layer supports `mithaq://DEVICE_ID[:PORT]/path?query` (default port 80),
-normal HTTP methods, headers and status codes, `Content-Length`, chunked
-decoding, and configurable header/body limits. Each connection carries one
-request and closes; there is no TLS, HTTP/2, WebSocket, redirect, cookie, or
-JSON handling. `execute()` is blocking and throws
-`NetworkOnMainThreadException` if called on the main thread. The `Context`
-constructors also close and unregister their owned client when closed.
+See the [SDK guide](SDK.md) for dependency setup, approval and lifecycle,
+raw connections, HTTP/1.1 client/server examples, threading and error
+handling.
 
 ## Platform
 
@@ -253,7 +152,7 @@ constructors also close and unregister their owned client when closed.
 
 ## Documentation
 
-See [`V1.md`](V1.md) for the locked v1 scope, frozen API contract,
+See [`SDK.md`](SDK.md) for SDK usage, [`V1.md`](V1.md) for the locked v1 scope, frozen API contract,
 and remaining release gates, [`ARCHITECTURE.md`](ARCHITECTURE.md) for
 the current design (including the DHT endpoint refresh),
 [`FUTURE.md`](FUTURE.md) for captured field failures, design notes
