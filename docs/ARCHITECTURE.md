@@ -792,7 +792,7 @@ polling timers, background jobs or persistent counters.
 
 `IMithaqService` exposes application registration/approval state, this
 device's identity (`getDeviceId()`, `getDeviceName()`), the approved contact
-phonebook (`listContacts()`), reachability request/get, per-port listeners
+phonebook (`listContacts()`), reachability refresh/get, per-port listeners
 (`listen(port)`, `closePort(port)`), and connection handle operations
 `connect(deviceId, port, timeoutMs)`, `readConnection`, `writeConnection`,
 `shutdownOutput`, `shutdownInput`, `closeConnection` and `available`. The
@@ -828,9 +828,10 @@ socket-equivalent `Connection`: `deviceId` and `port` metadata, blocking
 calling application, including outbound-only and HTTP-only clients; `register()`
 re-registers after `unregister()` while the client stays bound, and `unbind()`
 unregisters and closes ports and live connections. `deviceId()` and
-`deviceName()` return this device's own identity; `contacts()`, `contact(id)`,
-`devices(contactId)`, `device(deviceId)` and `contactForDevice(deviceId)`
-expose the approved contact book, with reachability kept separate. `listen(port) { connection -> ... }`
+`deviceName()` return this device's own identity; `contacts()` returns an
+immutable `ContactBook` snapshot with `contact(id)`, `devices(contactId)`,
+`device(deviceId)` and `contactForDevice(deviceId)` lookups, with reachability
+kept separate. `listen(port) { connection -> ... }`
 returns a `Closeable` for one port; `connect(deviceId, port, timeoutMs)` dials
 one port on an approved device, and a port with no listener yields
 `ConnectException`.

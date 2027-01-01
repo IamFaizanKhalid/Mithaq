@@ -190,7 +190,7 @@ class MithaqService : Service() {
             return engine.publicContactsJson()
         }
 
-        override fun requestReachability(deviceId: String?): Int {
+        override fun refreshReachability(deviceId: String?): Int {
             val appId = callingPackage() ?: return MithaqSdk.REACHABILITY_UNKNOWN
             if (!registeredAndApproved(appId)) return MithaqSdk.REACHABILITY_UNKNOWN
             val id = deviceId.orEmpty()

@@ -43,8 +43,9 @@ interface IMithaqService {
      */
     String listContacts();
 
-    // Reachability.
-    int requestReachability(String deviceId);
+    // Reachability. refreshReachability triggers a probe and returns the
+    // current state; updates arrive through onDeviceReachabilityChanged.
+    int refreshReachability(String deviceId);
     int getReachability(String deviceId);
 
     // Port listeners. Existing connections survive closePort.

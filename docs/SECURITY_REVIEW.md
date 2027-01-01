@@ -232,9 +232,10 @@ require a non-blank password at encode time.
   not start because A35 left `adb`; the test asserts that guard. Core/app/SDK
   unit tests and debug/release app assembly passed.
 - After rewriting the SDK device and contact APIs on 2027-01-01 (`deviceId()`,
-  `deviceName()`, contact/device lookup helpers, separate
-  `onDeviceReachabilityChanged` and `onContactChanged` callbacks, and no
-  `available` field on `Device`), core/app/SDK unit tests and debug/release app
+  `deviceName()`, immutable `ContactBook` snapshot lookups,
+  `refreshReachability()`, separate `onDeviceReachabilityChanged` and
+  `onContactChanged` callbacks, and no `available` field on `Device`),
+  core/app/SDK unit tests and debug/release app
   assembly passed. Debug instrumentation on A07 (`R8VY800T1ZR`) passed 16/16:
   `PhoneContactsTest` (3), `PhoneLinkMergeTest` (1) and `MithaqServiceTest`
   (12), including the own-device, contact/device lookup and

@@ -109,10 +109,10 @@ the only supported formats.
   `protocolVersion`, `discoverable`, `streamId`, `streamName`, raw contact JSON
   and direct/relayed transport hints are not part of the public SDK.
 - `MithaqClient.deviceId()` and `deviceName()` return this device's own Mithaq
-  identity. Approved contacts and their linked devices are exposed through
-  `contacts()`, `contact(id)`, `devices(contactId)`, `device(deviceId)` and
-  `contactForDevice(deviceId)`. Device reachability is separate:
-  `reachability(deviceId)` is a cached read, `requestReachability(deviceId)`
+  identity. `contacts()` returns an immutable `ContactBook` snapshot with
+  `contact(id)`, `devices(contactId)`, `device(deviceId)` and
+  `contactForDevice(deviceId)` lookups. Device reachability is separate:
+  `reachability(deviceId)` is a cached read, `refreshReachability(deviceId)`
   triggers a probe and returns current state, and
   `onDeviceReachabilityChanged(deviceId, reachability)` pushes changes.
   Contact-book additions, changes and removals use

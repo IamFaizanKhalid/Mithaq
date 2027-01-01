@@ -104,15 +104,17 @@ background thread or coroutine dispatcher.
 ### 2. Read contacts, devices and reachability
 
 `deviceId()` and `deviceName()` return this device's own Mithaq identity.
-`contacts()` returns a snapshot of approved contacts and their linked devices.
-Re-query it after `onContactChanged(contactId)`. Lookups are available through
+`contacts()` fetches one immutable `ContactBook` snapshot of approved contacts
+and their linked devices. It also behaves as a `List<Contact>` and provides
 `contact(id)`, `devices(contactId)`, `device(deviceId)` and
-`contactForDevice(deviceId)`; each returns `null` or an empty list when the
-contact or device is not public.
+`contactForDevice(deviceId)` lookups without additional binder calls; each
+returns `null` or an empty list when the contact or device is not public.
+Re-query `contacts()` after `onContactChanged(contactId)` to get a fresh
+snapshot.
 
 `Contact` and `Device` contain contact-book metadata only. Reachability is
 separate: `reachability(deviceId)` reads the last known state without network
-work, while `requestReachability(deviceId)` asks Mithaq to try reaching the
+work, while `refreshReachability(deviceId)` asks Mithaq to try reaching the
 device and returns the current state. Updates arrive through
 `onDeviceReachabilityChanged(deviceId, reachability)`.
 
@@ -123,12 +125,12 @@ val contacts = client.contacts()
 for (contact in contacts) {
     for (device in contact.devices) {
         val state = client.reachability(device.id)
-        val owner = client.contactForDevice(device.id)
+        val owner = contacts.contactForDevice(device.id)
         // Use device.id as the address when calling connect().
     }
 }
 
-client.requestReachability(deviceId)
+client.refreshReachability(deviceId)
 ```
 
 Device IDs are opaque, case-sensitive addresses. Ports are numeric endpoints
@@ -244,7 +246,8 @@ handling. Mithaq already encrypts and authenticates the underlying connection.
 The public API lives in the `:sdk` module:
 
 - `MithaqSdk` — constants, status codes and `openMithaqAppAccess()`
-- `MithaqClient` — binding, registration, `deviceId()`, `deviceName()`, contact/device lookups, reachability, `listen()` and `connect()`
+- `MithaqClient` — binding, registration, `deviceId()`, `deviceName()`, `contacts()`, reachability, `listen()` and `connect()`
+- `Contact`, `Device`, `ContactBook` — approved contact-book snapshot and lookups
 - `MithaqEvents` — service, application-state, device-reachability and contact-book callbacks
 - `Connection` — blocking byte stream with socket-style semantics
 - `MithaqHttpClient`, `MithaqHttpServer`, `MithaqHttpRequest`, `MithaqHttpResponse`,

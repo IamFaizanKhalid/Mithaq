@@ -94,6 +94,24 @@ data class Contact(
 )
 
 /**
+ * An immutable snapshot of the approved contact book returned by [MithaqClient.contacts].
+ * Use its lookups for consistent contact/device queries without another binder call.
+ */
+class ContactBook internal constructor(
+    private val entries: List<Contact>,
+) : List<Contact> by entries {
+    fun contact(id: String): Contact? = entries.firstOrNull { it.id == id }
+
+    fun devices(contactId: String): List<Device> = contact(contactId)?.devices.orEmpty()
+
+    fun device(id: String): Device? =
+        entries.asSequence().flatMap { it.devices.asSequence() }.firstOrNull { it.id == id }
+
+    fun contactForDevice(deviceId: String): Contact? =
+        entries.firstOrNull { contact -> contact.devices.any { it.id == deviceId } }
+}
+
+/**
  * Event callbacks delivered on a binder thread. Do not block in these methods;
  * hand work such as reading or writing to another thread.
  */
@@ -761,40 +779,33 @@ class MithaqClient @JvmOverloads constructor(
         }
     }
 
-    /** Approved contacts and their devices. */
-    fun contacts(): List<Contact> {
-        val service = boundService ?: return emptyList()
+    /** One immutable snapshot of the approved contact book. */
+    fun contacts(): ContactBook {
+        val service = boundService ?: return ContactBook(emptyList())
         val json = runCatching { service.listContacts() }.getOrDefault("[]")
         return parseContacts(json)
     }
 
-    fun contact(id: String): Contact? = contacts().firstOrNull { it.id == id }
-
-    /** Devices linked to a public contact; empty if the contact is not public. */
-    fun devices(contactId: String): List<Device> = contact(contactId)?.devices.orEmpty()
-
-    /** An approved public device, or null if it is not public. */
-    fun device(id: String): Device? =
-        contacts().asSequence().flatMap { it.devices.asSequence() }.firstOrNull { it.id == id }
-
-    /** The public contact that owns a device, or null if the device is not public. */
-    fun contactForDevice(deviceId: String): Contact? =
-        contacts().firstOrNull { contact -> contact.devices.any { it.id == deviceId } }
-
-    fun requestReachability(deviceId: String): Int {
+    /**
+     * Asks Mithaq to try reaching [deviceId] and returns the currently known
+     * reachability state. The probe result arrives later through
+     * [MithaqEvents.onDeviceReachabilityChanged].
+     */
+    fun refreshReachability(deviceId: String): Int {
         val service = boundService ?: return MithaqSdk.REACHABILITY_UNKNOWN
-        return runCatching { service.requestReachability(deviceId) }
+        return runCatching { service.refreshReachability(deviceId) }
             .getOrDefault(MithaqSdk.REACHABILITY_UNKNOWN)
     }
 
+    /** Last known reachability state; performs no network work. */
     fun reachability(deviceId: String): Int {
         val service = boundService ?: return MithaqSdk.REACHABILITY_UNKNOWN
         return runCatching { service.getReachability(deviceId) }
             .getOrDefault(MithaqSdk.REACHABILITY_UNKNOWN)
     }
 
-    private fun parseContacts(json: String): List<Contact> {
-        val array = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+    private fun parseContacts(json: String): ContactBook {
+        val array = runCatching { JSONArray(json) }.getOrNull() ?: return ContactBook(emptyList())
         val result = ArrayList<Contact>(array.length())
         for (i in 0 until array.length()) {
             val group = array.optJSONObject(i) ?: continue
@@ -823,7 +834,7 @@ class MithaqClient @JvmOverloads constructor(
                 devices = devices,
             )
         }
-        return result
+        return ContactBook(result)
     }
 
     private fun requirePort(port: Int) {
