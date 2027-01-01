@@ -209,9 +209,9 @@ require a non-blank password at encode time.
   This used the installed release pair (`0.17.5` / `0.6.13`), which predates
   the numeric-port wire change; cross-device delivery with the new port wire
   format remains to be rechecked after a Najwa release build using SDK
-  `1.0.1`. Najwa's release dependency declares `1.0.1`, resolves it from
-  Maven Central, and its release Kotlin compilation passes; Najwa was not
-  released.
+  `1.0.1`. At that check, Najwa's release dependency declared `1.0.1`,
+  resolved it from Maven Central, and its release Kotlin compilation passed;
+  Najwa was not released.
 - Local verification on 2026-12-29 for the port and HTTP work: `./gradlew
   :sdk:testDebugUnitTest :core:testDebugUnitTest :app:testDebugUnitTest
   :app:compileDebugAndroidTestKotlin` and debug/release app and SDK assembly

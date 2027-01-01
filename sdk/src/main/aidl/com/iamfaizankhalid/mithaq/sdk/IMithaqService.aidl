@@ -33,7 +33,7 @@ interface IMithaqService {
      */
     int getApplicationState();
 
-    /** This device's Mithaq device ID and display name. */
+    /** This device's Mithaq device ID and device name. */
     String getDeviceId();
     String getDeviceName();
 

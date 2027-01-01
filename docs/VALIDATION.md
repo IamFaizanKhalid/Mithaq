@@ -450,16 +450,15 @@ measurement.
 
 - [ ] All release gates and field-validation groups above are checked with
       recorded evidence.
-- [x] The app version moves to 1.0.0 and documentation is aligned; SDK 1.0.1
-      is published when v1 ships, and API remains version 1.
-      - App/docs are aligned at `1.0.0` (`versionCode` 1); SDK `1.0.1` is
-        published on Maven Central, Najwa's release dependency resolves it,
-        and API version remains `1`.
-- [ ] The signed 1.0.0 build is verified over the previous build where
+- [x] The app version moves to 1.0.1 and documentation is aligned; SDK 1.0.2
+      is prepared for publication, and API remains version 1.
+      - App/docs are aligned at `1.0.1` (`versionCode` 2), SDK `1.0.2`, and
+        Najwa `0.6.14` (`versionCode` 2); API version remains `1`.
+- [ ] The signed 1.0.1 build is verified over the previous build where
       applicable, including the updater path.
-      - Signed `1.0.0` APK is built and statically verified (version, package,
-        signature); on-device install-over and updater verification is pending
-        because no device was attached.
+      - Signed `1.0.1` debug and release builds are installed on A07
+        (`R8VY800T1ZR`) and A35 (`RFCXC0JWEWL`); on-device updater
+        verification is pending.
 
 Out-of-scope post-v1 items (My devices, multi-hop routing, persistent
 availability sync, per-app network permissions, courier forwarding, padding,

@@ -733,7 +733,7 @@ class MithaqClient @JvmOverloads constructor(
         return runCatching { service.deviceId }.getOrDefault("")
     }
 
-    /** This device's Mithaq display name, or empty when unavailable or not approved. */
+    /** This device's Mithaq device name, or empty when unavailable or not approved. */
     fun deviceName(): String {
         val service = boundService ?: return ""
         return runCatching { service.deviceName }.getOrDefault("")

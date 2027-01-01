@@ -71,7 +71,7 @@ Mithaq tries the available paths in parallel and keeps the strongest one, switch
 - **Phonebook import and contact photo sync:** linked phone contacts store every device public key of that contact; photo sync supports Off, Phone to Mithaq, Mithaq to phone and Bi-directional options.
 - **Connection test** with plain-language checks for network, routes, radios, pairing, listeners, direct transports, relay paths, STUN/NAT and recent activity.
 - **Share app logs** for support, with seven days of local history and no automatic upload.
-- **Optional update checks** — Hourly, Daily, Weekly or Off. **Auto-download updates** is on by default while checks are enabled: Mithaq fetches the release APK in the background, then asks before opening Android's installer. **Later** asks again in four hours, and **Skip this version** hides that release and removes its download. Without a downloaded APK, **Install** opens the release page in your browser.
+- **Optional update checks** — Hourly, Daily, Weekly or Off. **Auto-download updates** is on by default while checks are enabled: Mithaq fetches the release APK in the background, then asks before opening Android's installer. The prompt shows the GitHub release description. **Later** asks again in four hours, and **Skip this version** hides that release and removes its download. Without a downloaded APK, **Install** opens the release page in your browser.
 - **Detailed device screen** showing status, live paths, last connected path and muted-grey `Up:` / `Down:` traffic totals.
 
 ## 🛠️ Build with Mithaq
