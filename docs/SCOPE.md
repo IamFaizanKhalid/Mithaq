@@ -58,9 +58,10 @@ streams. Mithaq never parses, stores, or retains application payloads.
   background; if the download fails, the normal **Update available** prompt
   is used. The popup offers **Install** (opens Android's package-installer
   confirmation when the APK is downloaded, otherwise the GitHub release page
-  in the browser), **Later** (hides the popup and asks again after four
-  hours), and a small **Skip this version** action (never prompts or notifies
-  for that version again and deletes its APK; a newer release still can).
+  in the browser), displays the release description from GitHub in the update
+  prompt, **Later** (hides the popup and asks again after four hours), and a
+  small **Skip this version** action (never prompts or notifies for that
+  version again and deletes its APK; a newer release still can).
   `REQUEST_INSTALL_PACKAGES` is declared solely to let the user's Install
   action open the system installer; Mithaq never installs silently and holds
   no `INSTALL_PACKAGES` permission. Downloaded APKs are deleted when the

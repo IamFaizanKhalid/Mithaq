@@ -63,6 +63,7 @@ internal object UpdateManager {
         val message: String = "",
         val availableVersion: String? = null,
         val releaseUrl: String? = null,
+        val releaseNotes: String = "",
         val downloadedVersion: String? = null,
         val downloadInProgress: Boolean = false,
         val showPrompt: Boolean = false,
@@ -116,6 +117,7 @@ internal object UpdateManager {
     private const val KEY_AVAILABLE_VERSION = "available_version"
     private const val KEY_AVAILABLE_TAG = "available_tag"
     private const val KEY_RELEASE_URL = "release_url"
+    private const val KEY_RELEASE_NOTES = "release_notes"
     private const val KEY_APK_URL = "apk_url"
     private const val KEY_DOWNLOADED_VERSION = "downloaded_apk_version"
     private const val KEY_SKIPPED_VERSION = "skipped_version"
@@ -126,6 +128,7 @@ internal object UpdateManager {
     private const val DEBUG_KEY_VERSION = "debug_emulated_version"
     private const val DEBUG_KEY_URL = "debug_emulated_url"
     private const val DEBUG_KEY_APK_URL = "debug_emulated_apk_url"
+    private const val DEBUG_KEY_NOTES = "debug_emulated_notes"
 
     // Keys/files from the old forced-install updater; cleaned up on startup.
     private const val LEGACY_KEY_DOWNLOADED_VERSION = "downloaded_version"
@@ -141,6 +144,8 @@ internal object UpdateManager {
         "com.iamfaizankhalid.mithaq.debug.EMULATE_UPDATE_URL"
     const val EXTRA_DEBUG_EMULATE_APK_URL =
         "com.iamfaizankhalid.mithaq.debug.EMULATE_UPDATE_APK_URL"
+    const val EXTRA_DEBUG_EMULATE_NOTES =
+        "com.iamfaizankhalid.mithaq.debug.EMULATE_UPDATE_NOTES"
     // Old install-reminder job; kept so upgrades can cancel it.
     private const val LEGACY_REMINDER_JOB_ID = 9002
     private const val SNOOZE_INTERVAL_MS = 4 * 60 * 60 * 1000L
@@ -608,6 +613,7 @@ internal object UpdateManager {
             .remove(KEY_AVAILABLE_VERSION)
             .remove(KEY_AVAILABLE_TAG)
             .remove(KEY_RELEASE_URL)
+            .remove(KEY_RELEASE_NOTES)
             .remove(KEY_APK_URL)
             .remove(KEY_SKIPPED_VERSION)
             .remove(KEY_SNOOZED_VERSION)
@@ -630,6 +636,7 @@ internal object UpdateManager {
             .putString(KEY_AVAILABLE_VERSION, release.version)
             .putString(KEY_AVAILABLE_TAG, release.tagName)
             .putString(KEY_RELEASE_URL, release.releaseUrl)
+            .putString(KEY_RELEASE_NOTES, release.releaseNotes)
             .putString(KEY_APK_URL, release.apkUrl)
             .apply()
         _state.value = UpdateUiState(
@@ -637,6 +644,7 @@ internal object UpdateManager {
             message = message,
             availableVersion = release.version,
             releaseUrl = release.releaseUrl,
+            releaseNotes = release.releaseNotes,
             downloadedVersion = downloadedVersion(app, release.version),
             showPrompt = false,
             lastCheckedAt = checkedAt,
@@ -659,6 +667,7 @@ internal object UpdateManager {
             .putLong(KEY_LAST_CHECKED_AT, checkedAt)
             .putString(KEY_AVAILABLE_TAG, release.tagName)
             .putString(KEY_RELEASE_URL, release.releaseUrl)
+            .putString(KEY_RELEASE_NOTES, release.releaseNotes)
             .putString(KEY_APK_URL, release.apkUrl)
             .apply()
         _state.value = UpdateUiState(
@@ -666,6 +675,7 @@ internal object UpdateManager {
             message = message,
             availableVersion = version,
             releaseUrl = release.releaseUrl,
+            releaseNotes = release.releaseNotes,
             downloadedVersion = downloadedVersion(app, version),
             showPrompt = false,
             lastCheckedAt = checkedAt,
@@ -708,7 +718,16 @@ internal object UpdateManager {
         } else {
             UpdatePolicy.apkDownloadUrl(storedApkUrl, tag)
         }
-        return UpdateRelease(tag, version, releaseUrl, apkUrl)
+        val releaseNotes = UpdatePolicy.releaseNotes(
+            prefs.getString(KEY_RELEASE_NOTES, null),
+        )
+        return UpdateRelease(
+            tagName = tag,
+            version = version,
+            releaseUrl = releaseUrl,
+            apkUrl = apkUrl,
+            releaseNotes = releaseNotes,
+        )
     }
 
     private fun currentAvailableRelease(app: Context): UpdateRelease? {
@@ -1115,6 +1134,7 @@ internal object UpdateManager {
             .remove(KEY_AVAILABLE_VERSION)
             .remove(KEY_AVAILABLE_TAG)
             .remove(KEY_RELEASE_URL)
+            .remove(KEY_RELEASE_NOTES)
             .remove(KEY_APK_URL)
             .apply()
     }
@@ -1183,7 +1203,17 @@ internal object UpdateManager {
             }
         }
         val apkUrl = UpdatePolicy.apkDownloadUrl(assetUrl, tag)
-        return Lookup.Found(UpdateRelease(tag, version, releaseUrl, apkUrl))
+        val rawNotes = if (json.isNull("body")) null else json.optString("body")
+        val releaseNotes = UpdatePolicy.releaseNotes(rawNotes)
+        return Lookup.Found(
+            UpdateRelease(
+                tagName = tag,
+                version = version,
+                releaseUrl = releaseUrl,
+                apkUrl = apkUrl,
+                releaseNotes = releaseNotes,
+            ),
+        )
     }
 
     private fun restoredState(app: Context): UpdateUiState {
@@ -1198,6 +1228,7 @@ internal object UpdateManager {
                 message = availableMessage(prefs, available),
                 availableVersion = available,
                 releaseUrl = release.releaseUrl,
+                releaseNotes = release.releaseNotes,
                 downloadedVersion = downloadedVersion(app, available),
                 showPrompt = false,
                 lastCheckedAt = checkedAt,
@@ -1249,6 +1280,7 @@ internal object UpdateManager {
                 .remove(KEY_AVAILABLE_VERSION)
                 .remove(KEY_AVAILABLE_TAG)
                 .remove(KEY_RELEASE_URL)
+                .remove(KEY_RELEASE_NOTES)
                 .remove(KEY_APK_URL)
         }
         if (hadLegacy) {
@@ -1285,6 +1317,7 @@ internal object UpdateManager {
         version: String?,
         releaseUrl: String? = null,
         apkUrl: String? = null,
+        releaseNotes: String? = null,
     ) {
         if (!BuildConfig.DEBUG) return
         val app = context.applicationContext
@@ -1294,6 +1327,7 @@ internal object UpdateManager {
                 .remove(DEBUG_KEY_VERSION)
                 .remove(DEBUG_KEY_URL)
                 .remove(DEBUG_KEY_APK_URL)
+                .remove(DEBUG_KEY_NOTES)
                 .apply()
             cancelUpdateJobs(app)
             clearVersionState(app)
@@ -1318,6 +1352,7 @@ internal object UpdateManager {
             .remove(KEY_AVAILABLE_VERSION)
             .remove(KEY_AVAILABLE_TAG)
             .remove(KEY_RELEASE_URL)
+            .remove(KEY_RELEASE_NOTES)
             .remove(KEY_APK_URL)
             .remove(KEY_SKIPPED_VERSION)
             .remove(KEY_SNOOZED_VERSION)
@@ -1334,6 +1369,12 @@ internal object UpdateManager {
                 DEBUG_KEY_APK_URL,
                 if (loopback) trimmed else UpdatePolicy.apkDownloadUrl(trimmed, tag),
             )
+        }
+        val normalizedNotes = UpdatePolicy.releaseNotes(releaseNotes)
+        if (normalizedNotes.isEmpty()) {
+            editor.remove(DEBUG_KEY_NOTES)
+        } else {
+            editor.putString(DEBUG_KEY_NOTES, normalizedNotes)
         }
         editor.apply()
         _state.value = UpdateUiState()
@@ -1365,7 +1406,18 @@ internal object UpdateManager {
             app,
             "update: debug release $tag apk=$apkUrl stored=$storedApkUrl loopback=$loopback active=${isDebugEmulationActive(app)}",
         )
-        return Lookup.Found(UpdateRelease(tag, version, url, apkUrl))
+        val releaseNotes = UpdatePolicy.releaseNotes(
+            prefs.getString(DEBUG_KEY_NOTES, null),
+        )
+        return Lookup.Found(
+            UpdateRelease(
+                tagName = tag,
+                version = version,
+                releaseUrl = url,
+                apkUrl = apkUrl,
+                releaseNotes = releaseNotes,
+            ),
+        )
     }
 
     /** Debug emulation may serve an APK over an adb-reversed loopback port. */

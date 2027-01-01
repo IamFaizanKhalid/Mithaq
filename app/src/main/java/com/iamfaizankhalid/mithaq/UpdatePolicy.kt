@@ -7,6 +7,7 @@ internal data class UpdateRelease(
     val version: String,
     val releaseUrl: String,
     val apkUrl: String,
+    val releaseNotes: String = "",
 )
 
 /** Pure release/version rules for the GitHub update checker. */
@@ -90,6 +91,13 @@ internal object UpdatePolicy {
         if (!sameVersion(downloadedVersion, availableVersion)) return false
         return !isSkipped(downloadedVersion, skippedVersion)
     }
+
+    /** Normalizes a GitHub release description for display in the update prompt. */
+    fun releaseNotes(raw: String?): String =
+        raw.orEmpty()
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .trim()
 
     /**
      * Uses the API's GitHub release page when it is an HTTPS github.com URL;

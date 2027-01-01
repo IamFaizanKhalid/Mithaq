@@ -708,10 +708,10 @@ responder one DH. Mithaq therefore rejects it cheaply:
   completes; if the download fails, the normal **Update available** prompt is
   shown so the release page remains usable. The prompt offers **Install**
   (opens Android's package-installer confirmation when the APK is ready, or
-  the GitHub release page in the browser otherwise), **Later** (hides the
-  prompt and asks again after four hours), and a small **Skip this version**
-  action (never prompts for that release again and deletes its APK; a newer
-  release still can). Background checks send one high-priority notification
+  the GitHub release page in the browser otherwise), the GitHub release
+  description, **Later** (hides the prompt and asks again after four hours),
+  and a small **Skip this version** action (never prompts for that release
+  again and deletes its APK; a newer release still can). Background checks send one high-priority notification
   per prompt cycle when Mithaq is not in the foreground; tapping it opens
   Mithaq and shows the popup. Hourly checks do not repeat an unchanged
   notification. Opening Mithaq also triggers a check when the selected

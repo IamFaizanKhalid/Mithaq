@@ -49,10 +49,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
@@ -188,6 +190,7 @@ class MainActivity : ComponentActivity() {
     private var pendingDebugUpdateVersion: String? = null
     private var pendingDebugUpdateUrl: String? = null
     private var pendingDebugUpdateApkUrl: String? = null
+    private var pendingDebugUpdateNotes: String? = null
 
     private fun captureDebugUpdateIntent(intent: Intent?) {
         if (!BuildConfig.DEBUG || intent == null) return
@@ -198,19 +201,25 @@ class MainActivity : ComponentActivity() {
         pendingDebugUpdateApkUrl = intent.getStringExtra(
             UpdateManager.EXTRA_DEBUG_EMULATE_APK_URL,
         )
+        pendingDebugUpdateNotes = intent.getStringExtra(
+            UpdateManager.EXTRA_DEBUG_EMULATE_NOTES,
+        )
         intent.removeExtra(UpdateManager.EXTRA_DEBUG_EMULATE_VERSION)
         intent.removeExtra(UpdateManager.EXTRA_DEBUG_EMULATE_URL)
         intent.removeExtra(UpdateManager.EXTRA_DEBUG_EMULATE_APK_URL)
+        intent.removeExtra(UpdateManager.EXTRA_DEBUG_EMULATE_NOTES)
     }
 
     private fun applyPendingDebugUpdate() {
         val version = pendingDebugUpdateVersion ?: return
         val url = pendingDebugUpdateUrl
         val apkUrl = pendingDebugUpdateApkUrl
+        val notes = pendingDebugUpdateNotes
         pendingDebugUpdateVersion = null
         pendingDebugUpdateUrl = null
         pendingDebugUpdateApkUrl = null
-        UpdateManager.setDebugEmulatedRelease(this, version, url, apkUrl)
+        pendingDebugUpdateNotes = null
+        UpdateManager.setDebugEmulatedRelease(this, version, url, apkUrl, notes)
         UpdateManager.checkNow(this)
     }
 
@@ -1714,6 +1723,28 @@ internal fun MithaqApp(
                         "New version: $availableLabel\n" +
                             "Current version: $currentLabel",
                     )
+                    val releaseNotes = updateState.releaseNotes.trim()
+                    if (releaseNotes.isNotEmpty()) {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            "What's new",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Column(
+                            Modifier
+                                .heightIn(max = 220.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    releaseNotes,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(2.dp))
                     Text(
                         "Skip this version",

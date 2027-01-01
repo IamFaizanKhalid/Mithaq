@@ -76,6 +76,16 @@ class UpdatePolicyTest {
     }
 
     @Test
+    fun releaseNotesNormalizeLineEndingsAndTrimBlankSpace() {
+        assertEquals("", UpdatePolicy.releaseNotes(null))
+        assertEquals("", UpdatePolicy.releaseNotes("  \n\t "))
+        assertEquals(
+            "Fixed sync\n\n- Faster connects\n- UI polish",
+            UpdatePolicy.releaseNotes("  Fixed sync\r\n\r\n- Faster connects\r- UI polish \n"),
+        )
+    }
+
+    @Test
     fun autoDownloadRequiresBothSettings() {
         assertTrue(UpdatePolicy.shouldAutoDownload(true, true))
         assertFalse(UpdatePolicy.shouldAutoDownload(false, true))

@@ -86,7 +86,7 @@ its evidence is recorded; do not tag v1 while any item remains open.
       - The final `1.0.0` (`versionCode` 1) release APK was rebuilt on
         2027-01-01 with the same release key (certificate SHA-256
         `c2c4ac89…ecda5b`). APK SHA-256:
-        `20137a58b7f6c77e7580f2139386b08b9fada682870fbc1e1a5b4087a45d74d6`.
+        `161bc5166a52ca9c5e84eb9abfbd08c7ca240c75cc22ba57c87673dcfe391458`.
         The SDK sources jar duplicate-AIDL-placeholder failure was fixed so
         `:sdk:publishToMavenLocal` succeeds. No device was attached via `adb`,
         so installing this build over `0.17.5` and exercising the updater path
