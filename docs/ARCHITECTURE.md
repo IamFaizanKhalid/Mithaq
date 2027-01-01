@@ -642,8 +642,12 @@ responder one DH. Mithaq therefore rejects it cheaply:
   of every device in that person on the phone contact as one custom data row
   per device (like several numbers on one contact), and imports its photo
   immediately. The device rows use a stable MIME type shared by debug and
-  release builds, so they do not depend on the local app ID or identity, and
-  devices added, moved or removed are mirrored on the linked phone contact.
+  release builds, so they do not depend on the local app ID or identity.
+  Syncing is additive: adding a device or merging devices after a restore adds
+  missing rows without duplicating existing device IDs or deleting older
+  identities, and moving a device leaves its row on the source phone contact.
+  Only explicitly removing a device or unlinking its person removes saved
+  keys, and phone contacts not linked in Mithaq are never modified.
   New-contact saving is enabled whenever the name is non-blank, including the
   prefilled default name.
 - **Contact and device details** show status, traffic, the last connected
@@ -658,10 +662,13 @@ responder one DH. Mithaq therefore rejects it cheaply:
 - **Phonebook sync** can import saved Mithaq device keys from phone contacts;
   all devices stored on one phone contact are grouped under that contact.
   Legacy single-identity rows and notes from older builds are readable and are
-  replaced when their device is saved again. The photo sync selector supports
-  Off, Phone to Mithaq, Mithaq to phone and Bi-directional. Unlinking a phone
-  contact keeps both sides separate without deleting the phone contact, and
-  removes the linked person's saved device keys from it.
+  replaced when their device is saved again. Restoring contacts merges their
+  device keys into linked phone contacts without removing older rows, and
+  contacts or identities not represented in Mithaq are left untouched. The
+  photo sync selector supports Off, Phone to Mithaq, Mithaq to phone and
+  Bi-directional. Unlinking a phone contact keeps both sides separate without
+  deleting the phone contact, and removes the linked person's saved device
+  keys from it.
 
 ### Updates
 

@@ -508,9 +508,10 @@ internal fun MithaqApp(
         contactNav = contactNav + ContactDestination.Device(contactId)
     }
 
-    // Mirror each linked Mithaq person's devices into the phone contact as one
-    // row per device public key. Removed or moved devices are taken off the
-    // phone contact, while other rows already stored there stay untouched.
+    // Merge each linked Mithaq person's devices into its phone contact as one
+    // row per device public key. This is additive: other identities already
+    // on the contact stay, and contacts not linked in Mithaq are never touched.
+    // Moves and restores therefore keep old rows instead of deleting them.
     val phoneLinkVersions = state.contactGroups
         .filter { it.phoneContactId != 0L }
         .map { person ->
@@ -519,44 +520,18 @@ internal fun MithaqApp(
                 .sortedBy { it.first }
         }
         .sortedBy { it.first }
-    val syncedPhoneContacts = remember { mutableMapOf<Long, Set<String>>() }
     LaunchedEffect(phoneLinkVersions) {
-        val current = phoneLinkVersions.toMap()
-        val previous = syncedPhoneContacts.toMap()
-        val failed = withContext(Dispatchers.IO) {
-            val failures = mutableSetOf<Long>()
-            current.forEach { (phoneContactId, entries) ->
+        if (phoneLinkVersions.isEmpty()) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            phoneLinkVersions.forEach { (phoneContactId, entries) ->
                 val devices = entries.mapNotNull { (contactId, displayName) ->
                     engine.contactPublicKeyBase64(contactId)?.let { key ->
                         PhoneContacts.Device(contactId, key, displayName)
                     }
                 }
-                if (devices.isNotEmpty() &&
-                    !PhoneContacts.save(context, phoneContactId, devices)
-                ) {
-                    failures += phoneContactId
+                if (devices.isNotEmpty()) {
+                    PhoneContacts.save(context, phoneContactId, devices)
                 }
-            }
-            (previous.keys + current.keys).forEach { phoneContactId ->
-                val currentIds: Set<String> =
-                    current[phoneContactId]?.map { it.first }?.toSet() ?: emptySet()
-                val removed = (previous[phoneContactId] ?: emptySet()) - currentIds
-                if (removed.isNotEmpty() &&
-                    !PhoneContacts.remove(context, phoneContactId, removed)
-                ) {
-                    failures += phoneContactId
-                }
-            }
-            failures
-        }
-        (previous.keys + current.keys).forEach { phoneContactId ->
-            if (phoneContactId in failed) return@forEach
-            val currentIds: Set<String>? =
-                current[phoneContactId]?.map { it.first }?.toSet()
-            if (currentIds == null) {
-                syncedPhoneContacts.remove(phoneContactId)
-            } else {
-                syncedPhoneContacts[phoneContactId] = currentIds
             }
         }
     }
@@ -1433,8 +1408,17 @@ internal fun MithaqApp(
                     onPhotoOptions = { photoMenu = person.groupId },
                     onLinkPhoneContact = { startPhoneSync(person.groupId) },
                     onUnlinkPhoneContact = {
-                        engine.unlinkPersonPhoneContact(person.groupId)
-                        notify("Phone contact unlinked")
+                        val phoneContactId = person.phoneContactId
+                        val deviceIds = person.devices.map { it.contactId }.toSet()
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                if (phoneContactId != 0L && deviceIds.isNotEmpty()) {
+                                    PhoneContacts.remove(context, phoneContactId, deviceIds)
+                                }
+                            }
+                            engine.unlinkPersonPhoneContact(person.groupId)
+                            notify("Phone contact unlinked")
+                        }
                     },
                     onBlockChange = { blocked ->
                         engine.setPersonBlocked(person.groupId, blocked)
@@ -1471,6 +1455,24 @@ internal fun MithaqApp(
                     engine = engine,
                     onDismiss = ::popContactNav,
                     onNotify = ::notify,
+                    onRemoveDevice = {
+                        val phoneContactId = contact.phoneContactId
+                        val deviceId = contact.contactId
+                        notify("Device removed")
+                        popContactNav()
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                if (phoneContactId != 0L) {
+                                    PhoneContacts.remove(
+                                        context,
+                                        phoneContactId,
+                                        setOf(deviceId),
+                                    )
+                                }
+                            }
+                            engine.removeContact(deviceId)
+                        }
+                    },
                     onMoveToPerson = { targetId ->
                         engine.moveDeviceToPerson(contact.contactId, targetId)
                         notify("Device moved")

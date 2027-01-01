@@ -81,6 +81,18 @@ class PhoneContactsTest {
         }
     }
 
+    private fun countRows(mime: String): Int {
+        var count = 0
+        context.contentResolver.query(
+            ContactsContract.Data.CONTENT_URI,
+            arrayOf(ContactsContract.Data._ID),
+            "${ContactsContract.Data.RAW_CONTACT_ID}=? AND ${ContactsContract.Data.MIMETYPE}=?",
+            arrayOf(rawId.toString(), mime),
+            null,
+        )?.use { cursor -> count = cursor.count }
+        return count
+    }
+
     @Test
     fun storesEveryDeviceAsItsOwnRowAndRemovesOnlyTheChosenOne() {
         assertFalse(PhoneContacts.MIME.contains(".debug"))
@@ -93,6 +105,11 @@ class PhoneContactsTest {
         }
         assertEquals(setOf("DEVICE-A", "DEVICE-B"), stored.map { it.deviceId }.toSet())
         assertEquals("KEY-A", stored.first { it.deviceId == "DEVICE-A" }.publicKey)
+
+        // Saving the same merge again must not add duplicate rows or notes.
+        assertTrue(PhoneContacts.save(context, contactId, listOf(first, second)))
+        assertEquals(2, countRows(PhoneContacts.MIME))
+        assertEquals(1, countRows(ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE))
 
         assertTrue(PhoneContacts.remove(context, contactId, setOf("DEVICE-A")))
         val remaining = PhoneContacts.savedDevices(context).filter {

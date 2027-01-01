@@ -828,6 +828,7 @@ internal fun ContactDialog(
     engine: MithaqEngine,
     onDismiss: () -> Unit,
     onNotify: (String) -> Unit,
+    onRemoveDevice: () -> Unit,
     onMoveToPerson: (String) -> Unit,
     onMoveToNewContact: () -> Unit,
     onApprove: () -> Unit,
@@ -1187,9 +1188,7 @@ internal fun ContactDialog(
             confirmButton = {
                 TextButton(onClick = {
                     confirmRemove = false
-                    engine.removeContact(contact.contactId)
-                    onNotify("Device removed")
-                    onDismiss()
+                    onRemoveDevice()
                 }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
