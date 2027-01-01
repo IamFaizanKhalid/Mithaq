@@ -646,10 +646,17 @@ responder one DH. Mithaq therefore rejects it cheaply:
   Syncing is additive: adding a device or merging devices after a restore adds
   missing rows without duplicating existing device IDs or deleting older
   identities, and moving a device leaves its row on the source phone contact.
-  Only explicitly removing a device or unlinking its person removes saved
-  keys, and phone contacts not linked in Mithaq are never modified.
-  New-contact saving is enabled whenever the name is non-blank, including the
-  prefilled default name.
+  Explicitly linking a phone contact also imports any older identities already
+  saved there and groups them under the linked Mithaq contact. Removing one
+  device removes only that device's row; removing the final device of a Mithaq
+  contact, rejecting its key change, or unlinking it removes every saved
+  Mithaq device row from the linked phone contact while leaving the phone
+  contact itself intact. Phone contacts not linked in Mithaq are never
+  modified. New-contact saving is enabled whenever the name is non-blank,
+  including the prefilled default name.
+- While MithaqDrop is enabled, debug builds prefix their advertised and
+  offer-card name with `(Debug) ` so a nearby release phone's Drop prompt,
+  card, logs and saved contact clearly identify the debug app.
 - **Contact and device details** show status, traffic, the last connected
   time, and live paths. Traffic is rendered as two muted grey monospace lines,
   `Up:` and `Down:`, with the byte totals right-aligned; when disconnected both
@@ -667,8 +674,7 @@ responder one DH. Mithaq therefore rejects it cheaply:
   contacts or identities not represented in Mithaq are left untouched. The
   photo sync selector supports Off, Phone to Mithaq, Mithaq to phone and
   Bi-directional. Unlinking a phone contact keeps both sides separate without
-  deleting the phone contact, and removes the linked person's saved device
-  keys from it.
+  deleting the phone contact, and removes all of its saved Mithaq device rows.
 
 ### Updates
 

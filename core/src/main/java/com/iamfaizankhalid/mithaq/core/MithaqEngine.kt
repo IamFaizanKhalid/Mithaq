@@ -1,6 +1,7 @@
 package com.iamfaizankhalid.mithaq.core
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.PowerManager
 import android.content.Intent
 import android.os.Build
@@ -177,7 +178,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private val transport = TcpTransport()
     private val ble = BleTransport(appContext, ::log).also {
-        it.setLocalNameProvider { displayName() }
+        it.setLocalNameProvider { dropLabel(displayName()) }
         it.setLocalTagProvider { BleTransport.tagFor(identity.publicKey) }
         it.setLocalKindProvider { localDeviceKind }
         it.setHighPowerDiscovery(options.bluetoothHighPower)
@@ -277,11 +278,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         resolveEndpointRecord = { contact -> endpointDirectory.lookup(contact) },
         pairingOpen = ::pairingOpen,
         dropEnabled = { mithaqDrop },
-        localCard = { inviteCode() },
+        localCard = { inviteCode(dropLabel(displayName())) },
         discoverable = ::isVisible,
         scope = scope,
         localApps = ::registeredAppIds,
         localDisplayName = ::displayName,
+        localDropName = { dropLabel(displayName()) },
         localDeviceKind = { localDeviceKind.id },
         host = this,
         hasActiveStreams = ::hasOpenStreams,
@@ -1067,6 +1069,16 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     fun displayName(): String = profile.displayName.ifBlank { deviceName() }
 
+    /** True for the debug application ID or any debuggable build. */
+    private val debugVariant: Boolean by lazy {
+        (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 ||
+            appContext.packageName.endsWith(".debug")
+    }
+
+    /** MithaqDrop labels the debug build so it cannot be mistaken for release. */
+    private fun dropLabel(name: String): String =
+        if (mithaqDrop && debugVariant) "(Debug) $name" else name
+
     /** Human name of this phone, used until the user picks a name. */
     fun deviceName(): String {
         val configured = runCatching {
@@ -1635,9 +1647,10 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         contactId: String,
         displayName: String,
         publicKey: ByteArray,
+        fromPhoneLink: Boolean = false,
     ): AddContactResult {
         if (contactId == identity.contactId) return AddContactResult.Invalid("that is this device")
-        if (!canImportPhonebookContact(contactId)) {
+        if (!fromPhoneLink && !canImportPhonebookContact(contactId)) {
             return AddContactResult.Invalid("not in the restored contact book")
         }
         contacts.resolve(contactId)?.takeIf { it.contactId != contactId }?.let { moved ->
@@ -2051,7 +2064,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private fun importAppSettings(settings: JSONObject): Int = settings.length()
 
-    fun inviteCode(): String {
+    fun inviteCode(advertisedName: String = displayName()): String {
         val endpoints = buildList {
             if (transport.port > 0) {
                 // Advertise every routable address, including global IPv6: a
@@ -2064,7 +2077,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         }
         return InviteCode.create(
             contactId = identity.contactId,
-            displayName = displayName(),
+            displayName = advertisedName,
             publicKey = identity.publicKey,
             endpoints = endpoints,
             // Carrying the ticket makes an invite work across the internet

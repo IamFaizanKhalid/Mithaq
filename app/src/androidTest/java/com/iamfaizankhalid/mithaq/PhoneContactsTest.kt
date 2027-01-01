@@ -123,6 +123,44 @@ class PhoneContactsTest {
     }
 
     @Test
+    fun removesAllSavedDevicesWithoutDeletingThePhoneContact() {
+        val first = PhoneContacts.Device("DEVICE-A", "KEY-A", "Phone A")
+        val second = PhoneContacts.Device("DEVICE-B", "KEY-B", "Phone B")
+        assertTrue(PhoneContacts.save(context, contactId, listOf(first, second)))
+        assertEquals(
+            setOf("DEVICE-A", "DEVICE-B"),
+            PhoneContacts.devices(context, contactId).map { it.deviceId }.toSet(),
+        )
+        val legacyMime = "vnd.android.cursor.item/com.iamfaizankhalid.mithaq.identity"
+        context.contentResolver.insert(
+            ContactsContract.Data.CONTENT_URI,
+            ContentValues().apply {
+                put(ContactsContract.Data.RAW_CONTACT_ID, rawId)
+                put(ContactsContract.Data.MIMETYPE, legacyMime)
+                put(ContactsContract.Data.DATA1, "LEGACY-DEVICE")
+                put(ContactsContract.Data.DATA2, "OLD-KEY")
+                put(ContactsContract.Data.DATA3, "Legacy Phone")
+            },
+        )
+        assertEquals(
+            setOf("DEVICE-A", "DEVICE-B", "LEGACY-DEVICE"),
+            PhoneContacts.devices(context, contactId).map { it.deviceId }.toSet(),
+        )
+
+        assertTrue(PhoneContacts.removeAll(context, contactId))
+        assertTrue(PhoneContacts.devices(context, contactId).isEmpty())
+        assertTrue(PhoneContacts.savedDevices(context).none { it.phoneContactId == contactId })
+        val stillExists = context.contentResolver.query(
+            ContactsContract.RawContacts.CONTENT_URI,
+            arrayOf(ContactsContract.RawContacts._ID),
+            "${ContactsContract.RawContacts._ID}=?",
+            arrayOf(rawId.toString()),
+            null,
+        )?.use { it.moveToFirst() } ?: false
+        assertTrue(stillExists)
+    }
+
+    @Test
     fun readsLegacyRowsAndMigratesOnlyTheSavedDevice() {
         val legacyMime = "vnd.android.cursor.item/com.iamfaizankhalid.mithaq.debug.identity"
         fun insertLegacy(deviceId: String, key: String, name: String) {

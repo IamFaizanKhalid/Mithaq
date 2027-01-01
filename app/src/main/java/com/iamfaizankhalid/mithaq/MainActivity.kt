@@ -482,6 +482,36 @@ internal fun MithaqApp(
         contactNav = contactNav.dropLast(1)
     }
 
+    fun removeMithaqContact(
+        contactId: String,
+        phoneContactId: Long,
+        lastDeviceInPerson: Boolean,
+        message: String,
+        rejectedRotation: Boolean = false,
+    ) {
+        notify(message)
+        popContactNav()
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                if (phoneContactId != 0L) {
+                    if (lastDeviceInPerson) {
+                        // The whole Mithaq contact is gone. Clear every saved
+                        // device row from its phone contact, but keep the phone
+                        // contact itself and all of its other fields.
+                        PhoneContacts.removeAll(context, phoneContactId)
+                    } else {
+                        PhoneContacts.remove(context, phoneContactId, setOf(contactId))
+                    }
+                }
+            }
+            if (rejectedRotation) {
+                engine.rejectRotation(contactId)
+            } else {
+                engine.removeContact(contactId)
+            }
+        }
+    }
+
     /**
      * Ends the add flow. The device is already a contact and its request is
      * already sent, so backing out of the optional grouping step leaves it as
@@ -904,6 +934,11 @@ internal fun MithaqApp(
             }
             engine.renamePerson(groupingId, targetName)
             engine.linkPersonPhoneContact(groupingId, link.contactId, targetName)
+            PhoneLinkMerge.merge(
+                engine,
+                PhoneContacts.devices(context, link.contactId),
+                groupingId,
+            )
             engine.dismissGrouping()
             notify("Linked to $targetName")
             scope.launch {
@@ -954,6 +989,11 @@ internal fun MithaqApp(
         val saved = PhoneContacts.save(context, link, devices)
         if (saved) {
             engine.linkPersonPhoneContact(personId, link.contactId, link.displayName)
+            PhoneLinkMerge.merge(
+                engine,
+                PhoneContacts.devices(context, link.contactId),
+                personId,
+            )
             notify("Saved to ${link.displayName}")
         } else {
             notify("Could not update that phone contact")
@@ -1409,11 +1449,10 @@ internal fun MithaqApp(
                     onLinkPhoneContact = { startPhoneSync(person.groupId) },
                     onUnlinkPhoneContact = {
                         val phoneContactId = person.phoneContactId
-                        val deviceIds = person.devices.map { it.contactId }.toSet()
                         scope.launch {
                             withContext(Dispatchers.IO) {
-                                if (phoneContactId != 0L && deviceIds.isNotEmpty()) {
-                                    PhoneContacts.remove(context, phoneContactId, deviceIds)
+                                if (phoneContactId != 0L) {
+                                    PhoneContacts.removeAll(context, phoneContactId)
                                 }
                             }
                             engine.unlinkPersonPhoneContact(person.groupId)
@@ -1454,24 +1493,22 @@ internal fun MithaqApp(
                     },
                     engine = engine,
                     onDismiss = ::popContactNav,
-                    onNotify = ::notify,
                     onRemoveDevice = {
-                        val phoneContactId = contact.phoneContactId
-                        val deviceId = contact.contactId
-                        notify("Device removed")
-                        popContactNav()
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                if (phoneContactId != 0L) {
-                                    PhoneContacts.remove(
-                                        context,
-                                        phoneContactId,
-                                        setOf(deviceId),
-                                    )
-                                }
-                            }
-                            engine.removeContact(deviceId)
-                        }
+                        removeMithaqContact(
+                            contactId = contact.contactId,
+                            phoneContactId = contact.phoneContactId,
+                            lastDeviceInPerson = (person?.devices?.size ?: 1) <= 1,
+                            message = "Device removed",
+                        )
+                    },
+                    onRejectRotation = {
+                        removeMithaqContact(
+                            contactId = contact.contactId,
+                            phoneContactId = contact.phoneContactId,
+                            lastDeviceInPerson = (person?.devices?.size ?: 1) <= 1,
+                            message = "Contact removed",
+                            rejectedRotation = true,
+                        )
                     },
                     onMoveToPerson = { targetId ->
                         engine.moveDeviceToPerson(contact.contactId, targetId)

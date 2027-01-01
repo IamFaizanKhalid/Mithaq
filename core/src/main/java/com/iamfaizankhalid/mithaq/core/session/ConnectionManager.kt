@@ -113,6 +113,8 @@ class ConnectionManager(
     private val scope: CoroutineScope,
     private val localApps: () -> List<String>,
     private val localDisplayName: () -> String,
+    /** Name shown in a MithaqDrop offer; debug builds add a clear marker. */
+    private val localDropName: () -> String = localDisplayName,
     private val localDeviceKind: () -> String = { "" },
     private val host: PeerConnectionHost,
     private val hasActiveStreams: (String) -> Boolean = { false },
@@ -499,13 +501,14 @@ class ConnectionManager(
                         // attempt (or from delivering a decline). A queued
                         // request is not delivered just by keeping it alive,
                         // so send it over that link instead of dialling again.
+                        val drop = contactId in dropOffers
                         val sent = runCatching {
                             live.sendContactRequest(
-                                localDisplayName(),
+                                if (drop) localDropName() else localDisplayName(),
                                 null,
                                 localDeviceKind(),
                                 attempt = current.requestAttempt,
-                                drop = contactId in dropOffers,
+                                drop = drop,
                             )
                         }.isSuccess
                         if (!sent) runCatching { live.close("request send failed") }
@@ -2427,12 +2430,13 @@ class ConnectionManager(
             if (contact != null && !contact.approved && contact.pendingOutgoing &&
                 contact.requestQueued
             ) {
+                val drop = session.contactId in dropOffers
                 session.sendContactRequest(
-                    localDisplayName(),
+                    if (drop) localDropName() else localDisplayName(),
                     null,
                     localDeviceKind(),
                     attempt = contact.requestAttempt,
-                    drop = session.contactId in dropOffers,
+                    drop = drop,
                 )
             } else if (approved) {
                 // If the peer approved us while we were offline, this lets its
@@ -3062,12 +3066,13 @@ class ConnectionManager(
             connection.close("could not solve challenge")
             return
         }
+        val drop = connection.contactId in dropOffers
         connection.sendContactRequest(
-            localDisplayName(),
+            if (drop) localDropName() else localDisplayName(),
             counter,
             localDeviceKind(),
             attempt = contact.requestAttempt,
-            drop = connection.contactId in dropOffers,
+            drop = drop,
         )
         host.onLog("contact: solved proof for ${connection.contactId}")
     }

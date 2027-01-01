@@ -827,8 +827,8 @@ internal fun ContactDialog(
     otherPeople: List<ContactGroupView>,
     engine: MithaqEngine,
     onDismiss: () -> Unit,
-    onNotify: (String) -> Unit,
     onRemoveDevice: () -> Unit,
+    onRejectRotation: () -> Unit,
     onMoveToPerson: (String) -> Unit,
     onMoveToNewContact: () -> Unit,
     onApprove: () -> Unit,
@@ -915,11 +915,7 @@ internal fun ContactDialog(
                                             },
                                         ) { Text("OK", color = WarningContent) }
                                         TextButton(
-                                            onClick = {
-                                                engine.rejectRotation(contact.contactId)
-                                                onNotify("Contact removed")
-                                                onDismiss()
-                                            },
+                                            onClick = onRejectRotation,
                                         ) {
                                             Text(
                                                 "This wasn't ${contact.displayName}",

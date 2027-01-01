@@ -142,6 +142,24 @@ object PhoneContacts {
         true
     }.getOrDefault(false)
 
+    /** Devices currently saved on one phone contact, including legacy rows. */
+    fun devices(context: Context, phoneContactId: Long): List<Device> = runCatching {
+        devicesOfRows(rowsForContact(context, phoneContactId))
+    }.getOrDefault(emptyList())
+
+    /**
+     * Removes every Mithaq device row and our readable note from a phone
+     * contact. The phone contact itself and its other fields stay intact.
+     */
+    @Synchronized
+    fun removeAll(context: Context, phoneContactId: Long): Boolean = runCatching {
+        val rawIds = rawIdsOf(context, phoneContactId)
+        val rawId = rawIds.firstOrNull() ?: return false
+        rowsForContact(context, phoneContactId).forEach { deleteRow(context, it.rowId) }
+        rewriteNote(context, phoneContactId, rawIds, rawId)
+        true
+    }.getOrDefault(false)
+
     private fun insertRow(context: Context, rawId: Long, device: Device): Boolean {
         val values = ContentValues().apply {
             put(ContactsContract.Data.RAW_CONTACT_ID, rawId)
