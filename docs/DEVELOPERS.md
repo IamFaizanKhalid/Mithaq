@@ -76,8 +76,8 @@ Central Portal token and GPG key settings, and run:
 
 `.env` and `*.asc` are git-ignored; never commit secrets or signing keys.
 
-v1 scope, the frozen API contract, and the remaining release gates are in
-[`V1.md`](V1.md).
+v1 scope and the frozen API contract are in [`SCOPE.md`](SCOPE.md); release
+checks and validation evidence are in [`VALIDATION.md`](VALIDATION.md).
 
 ## SDK usage
 
@@ -105,7 +105,7 @@ handling.
 - Apps must be allowed in Mithaq before they can read contacts or open
   connections. Until then they stay registered as pending and receive no data.
   Per-app limits on mobile data, Wi-Fi and internet are not part of v1; see
-  [`V1.md`](V1.md) and [`FUTURE.md`](FUTURE.md).
+  [`SCOPE.md`](SCOPE.md) and [`FUTURE.md`](FUTURE.md).
 - Adding someone sends an authenticated connection request. The new contact
   stays blocked until the recipient taps **Allow**; no app connections,
   availability, or messages flow before that.
@@ -152,7 +152,7 @@ handling.
 
 ## Documentation
 
-See [`SDK.md`](SDK.md) for SDK usage, [`V1.md`](V1.md) for the locked v1 scope, frozen API contract,
+See [`SDK.md`](SDK.md) for SDK usage, [`SCOPE.md`](SCOPE.md) for the locked v1 scope, frozen API contract,
 and remaining release gates, [`ARCHITECTURE.md`](ARCHITECTURE.md) for
 the current design (including the DHT endpoint refresh),
 [`FUTURE.md`](FUTURE.md) for captured field failures, design notes

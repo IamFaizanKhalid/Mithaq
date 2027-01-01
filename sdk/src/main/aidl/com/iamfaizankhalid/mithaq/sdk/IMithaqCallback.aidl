@@ -1,4 +1,4 @@
-// Mithaq SDK, API version 1. Pre-release; see docs/V1.md.
+// Mithaq SDK, API version 1. Pre-release; see docs/SDK.md.
 package com.iamfaizankhalid.mithaq.sdk;
 
 /** Events delivered from Mithaq to a registered application. */
@@ -12,6 +12,9 @@ oneway interface IMithaqCallback {
     /** A live connection was reset; buffered bytes are gone. */
     void onConnectionReset(int handle);
 
-    /** 0 = unknown, 1 = unreachable, 2 = connecting, 3 = reachable. */
-    void onContactChanged(String deviceId, int reachability);
+    /** A device's reachability changed: 0 = unknown, 1 = unreachable, 2 = connecting, 3 = reachable. */
+    void onDeviceChanged(String deviceId, int reachability);
+
+    /** An approved contact in the public contact book was added, changed or removed. */
+    void onContactChanged(String contactId);
 }

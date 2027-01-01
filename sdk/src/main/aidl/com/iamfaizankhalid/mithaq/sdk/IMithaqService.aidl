@@ -1,4 +1,4 @@
-// Mithaq SDK, API version 1. Pre-release; see docs/V1.md.
+// Mithaq SDK, API version 1. Pre-release; see docs/SDK.md.
 package com.iamfaizankhalid.mithaq.sdk;
 
 import com.iamfaizankhalid.mithaq.sdk.IMithaqCallback;
@@ -33,8 +33,8 @@ interface IMithaqService {
      */
     int getApplicationState();
 
-    /** Read-only Mithaq identity. */
-    String getContactId();
+    /** This device's Mithaq device ID and display name. */
+    String getDeviceId();
     String getDisplayName();
 
     /**
@@ -64,4 +64,7 @@ interface IMithaqService {
     int shutdownInput(int handle);
     void closeConnection(int handle);
     int available(int handle);
+
+    /** The approved contact that owns [deviceId], or empty if it is not public. */
+    String getContactId(String deviceId);
 }

@@ -306,6 +306,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private val callbacks = ConcurrentHashMap<String, RegisteredApp>()
     /** Last path value each device reported to apps, to emit only changes. */
     private val appConnectionTypes = ConcurrentHashMap<String, Int>()
+    /** Last public contact book seen by apps, used to emit contact changes. */
+    private var publicContactFingerprints: Map<String, String>? = null
     private var pathWatchJob: Job? = null
     /** Wakes the path watcher when a session appears, instead of polling blind. */
     private val pathWatchSignal = Channel<Unit>(Channel.CONFLATED)
@@ -4161,6 +4163,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             !device.removedByPeer && !device.unpaired
     }
 
+    /** Local contact ID for a device in the public book, or null if not public. */
+    fun publicContactIdOf(deviceId: String): String? {
+        if (!isPublicDevice(deviceId)) return null
+        return localContactIdOf(deviceId)
+    }
+
     fun reachability(contactId: String): Int = ConnectionSuspensionPolicy.reachability(
         suspended = connectionsSuspended,
         current = connections.currentReachability(contactId),
@@ -4978,7 +4986,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // can retry immediately instead of on the next periodic sweep.
         val reachability = connections.currentReachability(contactId)
         approvedCallbacks().forEach { app ->
-            runCatching { app.callback.onContactChanged(contactId, reachability) }
+            runCatching { app.callback.onDeviceChanged(contactId, reachability) }
         }
     }
 
@@ -5396,7 +5404,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             notifyAppConnectionType(contactId)
             approvedCallbacks().forEach { app ->
                 runCatching {
-                    app.callback.onContactChanged(contactId, Reachability.UNREACHABLE)
+                    app.callback.onDeviceChanged(contactId, Reachability.UNREACHABLE)
                 }
             }
             return
@@ -5407,7 +5415,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         pathWatchSignal.trySend(Unit)
         notifyAppConnectionType(contactId)
         approvedCallbacks().forEach { app ->
-            runCatching { app.callback.onContactChanged(contactId, code) }
+            runCatching { app.callback.onDeviceChanged(contactId, code) }
         }
     }
 
@@ -5438,6 +5446,40 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
 
     private fun refresh() {
         _state.value = buildSnapshot()
+        notifyPublicContactChanges()
+    }
+
+    private fun publicContactFingerprints(): Map<String, String> {
+        val array = runCatching { JSONArray(publicContactsJson()) }.getOrNull() ?: return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        for (i in 0 until array.length()) {
+            val contact = array.optJSONObject(i) ?: continue
+            val id = contact.optString("id")
+            if (id.isBlank()) continue
+            // Availability is a device-reachability event, not a contact change.
+            contact.optJSONArray("devices")?.let { devices ->
+                for (j in 0 until devices.length()) {
+                    devices.optJSONObject(j)?.remove("available")
+                }
+            }
+            result[id] = contact.toString()
+        }
+        return result
+    }
+
+    private fun notifyPublicContactChanges() {
+        val current = publicContactFingerprints()
+        val previous = publicContactFingerprints
+        publicContactFingerprints = current
+        if (previous == null) return
+        val changed = (previous.keys + current.keys).filter { previous[it] != current[it] }
+        if (changed.isEmpty()) return
+        val apps = approvedCallbacks()
+        changed.forEach { contactId ->
+            apps.forEach { app ->
+                runCatching { app.callback.onContactChanged(contactId) }
+            }
+        }
     }
 
     private fun buildSnapshot(): EngineSnapshot {

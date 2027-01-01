@@ -3,7 +3,7 @@
 These are captured field failures, design notes and plans. Sections marked
 **implemented** describe what landed; for the authoritative current behaviour
 see [`ARCHITECTURE.md`](ARCHITECTURE.md). The v1 scope is locked in
-[`V1.md`](V1.md); sections marked **post-v1** are future tasks, not v1
+[`SCOPE.md`](SCOPE.md); sections marked **post-v1** are future tasks, not v1
 blockers. Unimplemented sections still need approval and testing. For
 uncommitted ideas that are not tasks or plans, see [`IDEAS.md`](IDEAS.md).
 

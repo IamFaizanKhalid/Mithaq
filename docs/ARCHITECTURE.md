@@ -790,8 +790,9 @@ polling timers, background jobs or persistent counters.
 
 ## AIDL contract (API version 1)
 
-`IMithaqService` exposes application registration/approval state, identity,
-the approved contact phonebook, reachability request/get, per-port listeners
+`IMithaqService` exposes application registration/approval state, this
+device's identity (`getDeviceId()`, `getDisplayName()`), the approved contact
+phonebook (`listContacts()`, `getContactId(deviceId)`), reachability request/get, per-port listeners
 (`listen(port)`, `closePort(port)`), and connection handle operations
 `connect(deviceId, port, timeoutMs)`, `readConnection`, `writeConnection`,
 `shutdownOutput`, `shutdownInput`, `closeConnection` and `available`. The
@@ -803,18 +804,21 @@ returned as a filtered JSON phonebook containing only approved contacts:
 removed, mismatched and unpaired entries and all internal endpoints,
 diagnostics and transport types stay inside Mithaq.
 
-API version 1 is the Mithaq v1 contract; see [`V1.md`](V1.md). New binder
-methods go only at the end of the interface, because transaction IDs follow
-declaration order. Incompatible changes require a new API version, not a v1
-edit.
+API version 1 is the Mithaq v1 contract; see [`SCOPE.md`](SCOPE.md).
+`getDeviceId()` returns this device's own Mithaq ID; `getContactId(deviceId)`
+returns the approved contact that owns a public device, or empty for a
+non-public device. New binder methods go only at the end of the interface,
+because transaction IDs follow declaration order. Incompatible changes require
+a new API version, not a v1 edit.
 
 `IMithaqCallback` delivers service state, incoming connections (handle, device
-ID and port), connection resets and approved-device reachability changes.
-Application state is `0` registered, `1` unavailable, `2` pending approval, or
-`3` suspended by the universal shutdown switch. There is deliberately no
-transport-type callback or public stream ID or name: path changes and
-repacketization are invisible to applications. Callbacks run on binder threads
-and must not block.
+ID and port), connection resets, approved-device reachability changes
+(`onDeviceChanged(deviceId, reachability)`) and public contact-book changes
+(`onContactChanged(contactId)`). Application state is `0` registered,
+`1` unavailable, `2` pending approval, or `3` suspended by the universal
+shutdown switch. There is deliberately no transport-type callback or public
+stream ID or name: path changes and repacketization are invisible to
+applications. Callbacks run on binder threads and must not block.
 
 The public SDK in `:sdk` maps this handle surface onto a blocking
 socket-equivalent `Connection`: `deviceId` and `port` metadata, blocking
@@ -823,12 +827,14 @@ socket-equivalent `Connection`: `deviceId` and `port` metadata, blocking
 (discard inbound direction). `MithaqClient.bind()` automatically registers the
 calling application, including outbound-only and HTTP-only clients; `register()`
 re-registers after `unregister()` while the client stays bound, and `unbind()`
-unregisters and closes ports and live connections. `listen(port) { connection -> ... }`
+unregisters and closes ports and live connections. `deviceId()` returns this
+device's own ID, `contactId(deviceId)` maps a public device to its owning
+contact, and `contacts()` lists the approved contact book. `listen(port) { connection -> ... }`
 returns a `Closeable` for one port; `connect(deviceId, port, timeoutMs)` dials
-one port on an approved contact, and a port with no listener yields
+one port on an approved device, and a port with no listener yields
 `ConnectException`.
 Errors follow standard Java meanings: `UnknownHostException` for unknown,
-malformed, blocked or non-contact device IDs; `ConnectException` when the peer
+malformed, blocked or non-public device IDs; `ConnectException` when the peer
 has no listener on that port; `NoRouteToHostException` when no path exists in
 the connect window; `SocketTimeoutException` for connect or read timeouts;
 `SocketException("Connection reset")` for peer RST, contact removal/block,
@@ -862,7 +868,7 @@ probes, background jobs, polling timers or persistent stores are introduced.
 
 ## v1 status
 
-Mithaq v1 is scoped in [`V1.md`](V1.md). The working stack is: identity with
+Mithaq v1 is scoped in [`SCOPE.md`](SCOPE.md). The working stack is: identity with
 Ed25519 signing, selective backup/restore with old keys kept only for unsynced
 contacts, unpaired contacts and unsynced-contact key tracking, invite codes,
 contact

@@ -82,7 +82,11 @@ interface MithaqAppCallback {
     /** A connection ended because of a reset; buffered bytes are gone. */
     fun onConnectionReset(handleId: Int)
 
-    fun onContactChanged(contactId: String, reachability: Int)
+    /** A public device's reachability changed. */
+    fun onDeviceChanged(deviceId: String, reachability: Int)
+
+    /** The public contact book changed for this contact ID. */
+    fun onContactChanged(contactId: String)
 
     /** Internal path change notice; the public SDK does not expose transport type. */
     fun onConnectionTypeChanged(contactId: String, type: Int)

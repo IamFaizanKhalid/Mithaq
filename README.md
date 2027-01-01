@@ -101,14 +101,16 @@ Start here:
 
 Mithaq **1.0.0** requires **Android 8.0 or newer**.
 
-Download the signed APK from the [Releases page](https://github.com/IamFaizanKhalid/Mithaq/releases) when published. Remaining release checks are tracked in [`docs/V1.md`](docs/V1.md).
+Download the signed APK from the [Releases page](https://github.com/IamFaizanKhalid/Mithaq/releases) when published. Remaining release checks are tracked in [`docs/VALIDATION.md`](docs/VALIDATION.md).
 
 ## 📚 Documentation
 
 - [`docs/SDK.md`](docs/SDK.md) — use the Mithaq SDK in your Android app, with usage examples
 - [`docs/DEVELOPERS.md`](docs/DEVELOPERS.md) — repository layout, build and publishing details
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — how identity, discovery, transports and connections work
-- [`docs/V1.md`](docs/V1.md) — locked v1 scope, API contract and release gates
+- [`docs/SCOPE.md`](docs/SCOPE.md) — locked v1 scope and API contract
+- [`docs/VALIDATION.md`](docs/VALIDATION.md) — release checks and validation evidence
+- [`docs/SECURITY_REVIEW.md`](docs/SECURITY_REVIEW.md) — security review
 - [`docs/FUTURE.md`](docs/FUTURE.md) — post-v1 plans, including My devices, contact labels and P2P servers
 - [`docs/IDEAS.md`](docs/IDEAS.md) — uncommitted ideas
 

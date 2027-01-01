@@ -73,9 +73,13 @@ private val client = MithaqClient(
             }
         }
 
-        override fun onContactChanged(deviceId: String, reachability: Int) {
+        override fun onDeviceChanged(deviceId: String, reachability: Int) {
             // REACHABILITY_UNREACHABLE, REACHABILITY_CONNECTING or
             // REACHABILITY_REACHABLE.
+        }
+
+        override fun onContactChanged(contactId: String) {
+            // A contact was added, changed or removed; re-query contacts().
         }
     },
 )
@@ -97,17 +101,23 @@ ports and resets live connections.
 Callbacks run on binder threads. Do not block in them; hand blocking work to a
 background thread or coroutine dispatcher.
 
-### 2. Read contacts and reachability
+### 2. Read contacts, devices and reachability
 
-`contacts()` returns a snapshot of approved contacts and their linked devices.
-Re-query it after contact changes. `requestReachability(deviceId)` asks Mithaq
-to refresh reachability; changes arrive through `onContactChanged`.
+`deviceId()` returns this device's own Mithaq device ID. `contacts()` returns a
+snapshot of approved contacts and their linked devices. Re-query it after
+`onContactChanged(contactId)`. `contactId(deviceId)` returns the approved
+contact that owns a public device, or empty if the device is not public.
+
+`requestReachability(deviceId)` asks Mithaq to refresh reachability; device
+changes arrive through `onDeviceChanged(deviceId, reachability)`.
 
 ```kotlin
+val ownDeviceId = client.deviceId()
 val contacts = client.contacts()
 for (contact in contacts) {
     for (device in contact.devices) {
         val state = client.reachability(device.id)
+        val ownerContactId = client.contactId(device.id)
         // Use device.id as the address when calling connect().
     }
 }
@@ -220,7 +230,7 @@ handling. Mithaq already encrypts and authenticates the underlying connection.
   is active, applications see `APP_STATE_SUSPENDED`; resuming restores normal
   connections.
 - Per-app limits on mobile data, Wi-Fi and internet are not part of v1. See
-  [`V1.md`](V1.md) for the frozen API contract and [`FUTURE.md`](FUTURE.md) for
+  [`SCOPE.md`](SCOPE.md) for the frozen API contract and [`FUTURE.md`](FUTURE.md) for
   later plans.
 
 ## Reference
@@ -228,8 +238,8 @@ handling. Mithaq already encrypts and authenticates the underlying connection.
 The public API lives in the `:sdk` module:
 
 - `MithaqSdk` — constants, status codes and `openMithaqAppAccess()`
-- `MithaqClient` — binding, registration, contacts, reachability, `listen()` and `connect()`
-- `MithaqEvents` — service, application-state and contact callbacks
+- `MithaqClient` — binding, registration, `deviceId()`, `contactId(deviceId)`, `contacts()`, reachability, `listen()` and `connect()`
+- `MithaqEvents` — service, application-state, device-reachability and contact-book callbacks
 - `Connection` — blocking byte stream with socket-style semantics
 - `MithaqHttpClient`, `MithaqHttpServer`, `MithaqHttpRequest`, `MithaqHttpResponse`,
   `MithaqHttpCall` and `MithaqHttpUrl` — HTTP/1.1 client and server

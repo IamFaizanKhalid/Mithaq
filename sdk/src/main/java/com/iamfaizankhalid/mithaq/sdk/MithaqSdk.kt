@@ -104,7 +104,10 @@ interface MithaqEvents {
     fun onApplicationState(state: Int) = Unit
 
     /** Reachability of an approved device changed. */
-    fun onContactChanged(deviceId: String, reachability: Int) = Unit
+    fun onDeviceChanged(deviceId: String, reachability: Int) = Unit
+
+    /** An approved contact was added, changed or removed. */
+    fun onContactChanged(contactId: String) = Unit
 }
 
 /**
@@ -476,8 +479,12 @@ class MithaqClient @JvmOverloads constructor(
             connections[handle]?.markReset()
         }
 
-        override fun onContactChanged(deviceId: String?, reachability: Int) {
-            events.onContactChanged(deviceId.orEmpty(), reachability)
+        override fun onDeviceChanged(deviceId: String?, reachability: Int) {
+            events.onDeviceChanged(deviceId.orEmpty(), reachability)
+        }
+
+        override fun onContactChanged(contactId: String?) {
+            events.onContactChanged(contactId.orEmpty())
         }
     }
 
@@ -576,7 +583,7 @@ class MithaqClient @JvmOverloads constructor(
     /**
      * Binds to Mithaq and registers this application as soon as the service is
      * connected. Registration is automatic, so outbound-only and HTTP-only
-     * applications receive application-state, contact and reachability events
+     * applications receive application-state, device-reachability and contact-book events
      * without opening a listener.
      */
     fun bind(): Boolean {
@@ -703,9 +710,16 @@ class MithaqClient @JvmOverloads constructor(
             .getOrDefault(MithaqSdk.APP_STATE_UNAVAILABLE)
     }
 
-    fun contactId(): String {
+    /** This device's Mithaq device ID, or empty when unavailable or not approved. */
+    fun deviceId(): String {
         val service = boundService ?: return ""
-        return runCatching { service.contactId }.getOrDefault("")
+        return runCatching { service.deviceId }.getOrDefault("")
+    }
+
+    /** The approved contact that owns [deviceId], or empty if it is not public. */
+    fun contactId(deviceId: String): String {
+        val service = boundService ?: return ""
+        return runCatching { service.getContactId(deviceId) }.getOrDefault("")
     }
 
     fun displayName(): String {

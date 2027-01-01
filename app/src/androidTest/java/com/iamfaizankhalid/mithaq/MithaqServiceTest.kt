@@ -138,14 +138,16 @@ class MithaqServiceTest {
 
         // Binding registers automatically; nothing is exposed before approval.
         assertEquals(MithaqSdk.APP_STATE_PENDING, client.applicationState())
-        assertEquals("", client.contactId())
+        assertEquals("", client.deviceId())
         assertEquals("", client.displayName())
+        assertEquals("", client.contactId("no-device"))
         assertTrue(client.contacts().isEmpty())
         assertTrue(runCatching { client.connect("no-device", TEST_PORT) }.exceptionOrNull() is SecurityException)
 
         val listener = client.listen(TEST_PORT) { }
         assertEquals(MithaqSdk.APP_STATE_PENDING, client.applicationState())
-        assertEquals("", client.contactId())
+        assertEquals("", client.deviceId())
+        assertEquals("", client.contactId("no-device"))
         assertTrue(client.contacts().isEmpty())
         assertTrue(runCatching { client.connect("no-device", TEST_PORT) }.exceptionOrNull() is SecurityException)
 
@@ -168,7 +170,7 @@ class MithaqServiceTest {
         engine.allowApplication(packageNameValue)
         events.awaitState(MithaqSdk.APP_STATE_REGISTERED)
         assertEquals(MithaqSdk.APP_STATE_REGISTERED, client.applicationState())
-        assertEquals(engine.identity.contactId, client.contactId())
+        assertEquals(engine.identity.contactId, client.deviceId())
         assertEquals(engine.displayName(), client.displayName())
 
         val book = client.contacts()
@@ -182,13 +184,22 @@ class MithaqServiceTest {
         assertFalse(phoneA.available)
         assertEquals(null, alice.devices.first { it.id == idB }.kind)
         assertNotNull(client.contact(localContactId))
+        assertEquals(localContactId, client.contactId(idA))
+        assertEquals(localContactId, client.contactId(idB))
+        assertEquals("", client.contactId(idBlocked))
         assertFalse(book.any { contact -> contact.devices.any { it.id == idBlocked } })
+
+        // Contact-level changes stay contact events; device reachability stays device events.
+        engine.renameContact(localContactId, "Alice Renamed")
+        events.awaitContactChanged(localContactId)
+        assertEquals("Alice Renamed", client.contact(localContactId)?.name)
 
         // Revoking ends the public surface and sticky until allowed again.
         engine.revokeApplication(packageNameValue)
         events.awaitState(MithaqSdk.APP_STATE_UNAVAILABLE)
         assertEquals(MithaqSdk.APP_STATE_UNAVAILABLE, client.applicationState())
-        assertEquals("", client.contactId())
+        assertEquals("", client.deviceId())
+        assertEquals("", client.contactId(idA))
         assertTrue(client.contacts().isEmpty())
         assertTrue(runCatching { client.connect(idA, TEST_PORT) }.exceptionOrNull() is SecurityException)
 
@@ -212,7 +223,7 @@ class MithaqServiceTest {
         engine.allowApplication(packageNameValue)
         events.awaitState(MithaqSdk.APP_STATE_REGISTERED)
         assertEquals(MithaqSdk.APP_STATE_REGISTERED, client.applicationState())
-        assertEquals(engine.identity.contactId, client.contactId())
+        assertEquals(engine.identity.contactId, client.deviceId())
         assertEquals(engine.displayName(), client.displayName())
         assertNotNull(client.contact(contactId))
 
@@ -1031,7 +1042,8 @@ class MithaqServiceTest {
         private var connected = false
         private val states = mutableListOf<Int>()
         private val accepted = mutableListOf<Connection>()
-        private val contactChanges = mutableListOf<Pair<String, Int>>()
+        private val deviceChanges = mutableListOf<Pair<String, Int>>()
+        private val contactChanges = mutableListOf<String>()
 
         @Volatile
         var portListener: Closeable? = null
@@ -1059,9 +1071,16 @@ class MithaqServiceTest {
             }
         }
 
-        override fun onContactChanged(deviceId: String, reachability: Int) {
+        override fun onDeviceChanged(deviceId: String, reachability: Int) {
             synchronized(lock) {
-                contactChanges += deviceId to reachability
+                deviceChanges += deviceId to reachability
+                lock.notifyAll()
+            }
+        }
+
+        override fun onContactChanged(contactId: String) {
+            synchronized(lock) {
+                contactChanges += contactId
                 lock.notifyAll()
             }
         }
@@ -1079,6 +1098,12 @@ class MithaqServiceTest {
         fun awaitState(expected: Int, timeoutMs: Long = 5_000) {
             await("application state $expected", timeoutMs) {
                 if (states.lastOrNull() == expected) Unit else null
+            }
+        }
+
+        fun awaitContactChanged(contactId: String, timeoutMs: Long = 5_000) {
+            await("contact change $contactId", timeoutMs) {
+                if (contactId in contactChanges) Unit else null
             }
         }
 

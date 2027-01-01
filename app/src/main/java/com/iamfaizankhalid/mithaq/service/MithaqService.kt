@@ -148,10 +148,15 @@ class MithaqService : Service() {
                         deliver(appId, callback) { it.onConnectionReset(handleId) }
                     }
 
-                    override fun onContactChanged(contactId: String, reachability: Int) {
+                    override fun onDeviceChanged(deviceId: String, reachability: Int) {
                         if (!engine.isApplicationApproved(appId)) return
-                        if (!engine.isPublicDevice(contactId)) return
-                        deliver(appId, callback) { it.onContactChanged(contactId, reachability) }
+                        if (!engine.isPublicDevice(deviceId)) return
+                        deliver(appId, callback) { it.onDeviceChanged(deviceId, reachability) }
+                    }
+
+                    override fun onContactChanged(contactId: String) {
+                        if (!engine.isApplicationApproved(appId)) return
+                        deliver(appId, callback) { it.onContactChanged(contactId) }
                     }
 
                     override fun onConnectionTypeChanged(contactId: String, type: Int) = Unit
@@ -173,7 +178,7 @@ class MithaqService : Service() {
             return engine.applicationState(appId)
         }
 
-        override fun getContactId(): String =
+        override fun getDeviceId(): String =
             if (registeredAndApproved(callingPackage())) engine.identity.contactId else ""
 
         override fun getDisplayName(): String =
@@ -183,6 +188,12 @@ class MithaqService : Service() {
             val appId = callingPackage() ?: return "[]"
             if (!registeredAndApproved(appId)) return "[]"
             return engine.publicContactsJson()
+        }
+
+        override fun getContactId(deviceId: String?): String {
+            val appId = callingPackage() ?: return ""
+            if (!registeredAndApproved(appId)) return ""
+            return engine.publicContactIdOf(deviceId.orEmpty()).orEmpty()
         }
 
         override fun requestReachability(deviceId: String?): Int {
