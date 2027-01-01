@@ -84,7 +84,6 @@ data class Device(
     val id: String,
     val name: String,
     val kind: String? = null,
-    val available: Boolean = false,
 )
 
 /** One approved contact, with the devices it has been linked to. */
@@ -104,7 +103,7 @@ interface MithaqEvents {
     fun onApplicationState(state: Int) = Unit
 
     /** Reachability of an approved device changed. */
-    fun onDeviceChanged(deviceId: String, reachability: Int) = Unit
+    fun onDeviceReachabilityChanged(deviceId: String, reachability: Int) = Unit
 
     /** An approved contact was added, changed or removed. */
     fun onContactChanged(contactId: String) = Unit
@@ -479,8 +478,8 @@ class MithaqClient @JvmOverloads constructor(
             connections[handle]?.markReset()
         }
 
-        override fun onDeviceChanged(deviceId: String?, reachability: Int) {
-            events.onDeviceChanged(deviceId.orEmpty(), reachability)
+        override fun onDeviceReachabilityChanged(deviceId: String?, reachability: Int) {
+            events.onDeviceReachabilityChanged(deviceId.orEmpty(), reachability)
         }
 
         override fun onContactChanged(contactId: String?) {
@@ -716,15 +715,10 @@ class MithaqClient @JvmOverloads constructor(
         return runCatching { service.deviceId }.getOrDefault("")
     }
 
-    /** The approved contact that owns [deviceId], or empty if it is not public. */
-    fun contactId(deviceId: String): String {
+    /** This device's Mithaq display name, or empty when unavailable or not approved. */
+    fun deviceName(): String {
         val service = boundService ?: return ""
-        return runCatching { service.getContactId(deviceId) }.getOrDefault("")
-    }
-
-    fun displayName(): String {
-        val service = boundService ?: return ""
-        return runCatching { service.displayName }.getOrDefault("")
+        return runCatching { service.deviceName }.getOrDefault("")
     }
 
     /**
@@ -776,6 +770,17 @@ class MithaqClient @JvmOverloads constructor(
 
     fun contact(id: String): Contact? = contacts().firstOrNull { it.id == id }
 
+    /** Devices linked to a public contact; empty if the contact is not public. */
+    fun devices(contactId: String): List<Device> = contact(contactId)?.devices.orEmpty()
+
+    /** An approved public device, or null if it is not public. */
+    fun device(id: String): Device? =
+        contacts().asSequence().flatMap { it.devices.asSequence() }.firstOrNull { it.id == id }
+
+    /** The public contact that owns a device, or null if the device is not public. */
+    fun contactForDevice(deviceId: String): Contact? =
+        contacts().firstOrNull { contact -> contact.devices.any { it.id == deviceId } }
+
     fun requestReachability(deviceId: String): Int {
         val service = boundService ?: return MithaqSdk.REACHABILITY_UNKNOWN
         return runCatching { service.requestReachability(deviceId) }
@@ -810,7 +815,6 @@ class MithaqClient @JvmOverloads constructor(
                     id = deviceId,
                     name = item.optString("name").ifBlank { deviceId.take(10) },
                     kind = kind,
-                    available = item.optBoolean("available", false),
                 )
             }
             result += Contact(

@@ -28,6 +28,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -139,16 +140,19 @@ class MithaqServiceTest {
         // Binding registers automatically; nothing is exposed before approval.
         assertEquals(MithaqSdk.APP_STATE_PENDING, client.applicationState())
         assertEquals("", client.deviceId())
-        assertEquals("", client.displayName())
-        assertEquals("", client.contactId("no-device"))
+        assertEquals("", client.deviceName())
         assertTrue(client.contacts().isEmpty())
+        assertTrue(client.devices("no-contact").isEmpty())
+        assertNull(client.device("no-device"))
+        assertNull(client.contactForDevice("no-device"))
         assertTrue(runCatching { client.connect("no-device", TEST_PORT) }.exceptionOrNull() is SecurityException)
 
         val listener = client.listen(TEST_PORT) { }
         assertEquals(MithaqSdk.APP_STATE_PENDING, client.applicationState())
         assertEquals("", client.deviceId())
-        assertEquals("", client.contactId("no-device"))
         assertTrue(client.contacts().isEmpty())
+        assertNull(client.device("no-device"))
+        assertNull(client.contactForDevice("no-device"))
         assertTrue(runCatching { client.connect("no-device", TEST_PORT) }.exceptionOrNull() is SecurityException)
 
         val peerA = Identity.generate()
@@ -171,7 +175,7 @@ class MithaqServiceTest {
         events.awaitState(MithaqSdk.APP_STATE_REGISTERED)
         assertEquals(MithaqSdk.APP_STATE_REGISTERED, client.applicationState())
         assertEquals(engine.identity.contactId, client.deviceId())
-        assertEquals(engine.displayName(), client.displayName())
+        assertEquals(engine.displayName(), client.deviceName())
 
         val book = client.contacts()
         // The device may hold other real contacts; only this test's contact is asserted.
@@ -181,12 +185,15 @@ class MithaqServiceTest {
         val phoneA = alice.devices.first { it.id == idA }
         assertEquals("Phone A", phoneA.name)
         assertEquals("phone", phoneA.kind)
-        assertFalse(phoneA.available)
         assertEquals(null, alice.devices.first { it.id == idB }.kind)
         assertNotNull(client.contact(localContactId))
-        assertEquals(localContactId, client.contactId(idA))
-        assertEquals(localContactId, client.contactId(idB))
-        assertEquals("", client.contactId(idBlocked))
+        assertEquals(listOf(idA, idB).toSet(), client.devices(localContactId).map { it.id }.toSet())
+        assertTrue(client.devices("missing-contact").isEmpty())
+        assertEquals(phoneA, client.device(idA))
+        assertNull(client.device(idBlocked))
+        assertEquals(localContactId, client.contactForDevice(idA)?.id)
+        assertEquals(localContactId, client.contactForDevice(idB)?.id)
+        assertNull(client.contactForDevice(idBlocked))
         assertFalse(book.any { contact -> contact.devices.any { it.id == idBlocked } })
 
         // Contact-level changes stay contact events; device reachability stays device events.
@@ -199,8 +206,9 @@ class MithaqServiceTest {
         events.awaitState(MithaqSdk.APP_STATE_UNAVAILABLE)
         assertEquals(MithaqSdk.APP_STATE_UNAVAILABLE, client.applicationState())
         assertEquals("", client.deviceId())
-        assertEquals("", client.contactId(idA))
         assertTrue(client.contacts().isEmpty())
+        assertNull(client.device(idA))
+        assertNull(client.contactForDevice(idA))
         assertTrue(runCatching { client.connect(idA, TEST_PORT) }.exceptionOrNull() is SecurityException)
 
         listener.close()
@@ -224,7 +232,7 @@ class MithaqServiceTest {
         events.awaitState(MithaqSdk.APP_STATE_REGISTERED)
         assertEquals(MithaqSdk.APP_STATE_REGISTERED, client.applicationState())
         assertEquals(engine.identity.contactId, client.deviceId())
-        assertEquals(engine.displayName(), client.displayName())
+        assertEquals(engine.displayName(), client.deviceName())
         assertNotNull(client.contact(contactId))
 
         // Explicit unregister while bound stops access until register() is called.
@@ -1071,7 +1079,7 @@ class MithaqServiceTest {
             }
         }
 
-        override fun onDeviceChanged(deviceId: String, reachability: Int) {
+        override fun onDeviceReachabilityChanged(deviceId: String, reachability: Int) {
             synchronized(lock) {
                 deviceChanges += deviceId to reachability
                 lock.notifyAll()

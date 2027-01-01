@@ -3902,7 +3902,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             val deviceJson = JSONObject()
                 .put("id", storedDevice.contactId)
                 .put("name", storedDevice.alias.ifBlank { storedDevice.displayName })
-                .put("available", reachability(storedDevice.contactId) == Reachability.REACHABLE)
             if (storedDevice.deviceKind.isNotBlank()) deviceJson.put("kind", storedDevice.deviceKind)
             deviceLists.getValue(localContactId).put(deviceJson)
         }
@@ -4161,12 +4160,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         val device = devices.get(deviceId) ?: return false
         return device.approved && !device.blocked && !device.keyMismatch &&
             !device.removedByPeer && !device.unpaired
-    }
-
-    /** Local contact ID for a device in the public book, or null if not public. */
-    fun publicContactIdOf(deviceId: String): String? {
-        if (!isPublicDevice(deviceId)) return null
-        return localContactIdOf(deviceId)
     }
 
     fun reachability(contactId: String): Int = ConnectionSuspensionPolicy.reachability(
@@ -4986,7 +4979,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         // can retry immediately instead of on the next periodic sweep.
         val reachability = connections.currentReachability(contactId)
         approvedCallbacks().forEach { app ->
-            runCatching { app.callback.onDeviceChanged(contactId, reachability) }
+            runCatching { app.callback.onDeviceReachabilityChanged(contactId, reachability) }
         }
     }
 
@@ -5404,7 +5397,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             notifyAppConnectionType(contactId)
             approvedCallbacks().forEach { app ->
                 runCatching {
-                    app.callback.onDeviceChanged(contactId, Reachability.UNREACHABLE)
+                    app.callback.onDeviceReachabilityChanged(contactId, Reachability.UNREACHABLE)
                 }
             }
             return
@@ -5415,7 +5408,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         pathWatchSignal.trySend(Unit)
         notifyAppConnectionType(contactId)
         approvedCallbacks().forEach { app ->
-            runCatching { app.callback.onDeviceChanged(contactId, code) }
+            runCatching { app.callback.onDeviceReachabilityChanged(contactId, code) }
         }
     }
 
@@ -5456,12 +5449,6 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             val contact = array.optJSONObject(i) ?: continue
             val id = contact.optString("id")
             if (id.isBlank()) continue
-            // Availability is a device-reachability event, not a contact change.
-            contact.optJSONArray("devices")?.let { devices ->
-                for (j in 0 until devices.length()) {
-                    devices.optJSONObject(j)?.remove("available")
-                }
-            }
             result[id] = contact.toString()
         }
         return result

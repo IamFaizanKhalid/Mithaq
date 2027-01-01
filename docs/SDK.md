@@ -73,9 +73,9 @@ private val client = MithaqClient(
             }
         }
 
-        override fun onDeviceChanged(deviceId: String, reachability: Int) {
-            // REACHABILITY_UNREACHABLE, REACHABILITY_CONNECTING or
-            // REACHABILITY_REACHABLE.
+        override fun onDeviceReachabilityChanged(deviceId: String, reachability: Int) {
+            // REACHABILITY_UNKNOWN, REACHABILITY_UNREACHABLE, REACHABILITY_CONNECTING
+            // or REACHABILITY_REACHABLE.
         }
 
         override fun onContactChanged(contactId: String) {
@@ -103,21 +103,27 @@ background thread or coroutine dispatcher.
 
 ### 2. Read contacts, devices and reachability
 
-`deviceId()` returns this device's own Mithaq device ID. `contacts()` returns a
-snapshot of approved contacts and their linked devices. Re-query it after
-`onContactChanged(contactId)`. `contactId(deviceId)` returns the approved
-contact that owns a public device, or empty if the device is not public.
+`deviceId()` and `deviceName()` return this device's own Mithaq identity.
+`contacts()` returns a snapshot of approved contacts and their linked devices.
+Re-query it after `onContactChanged(contactId)`. Lookups are available through
+`contact(id)`, `devices(contactId)`, `device(deviceId)` and
+`contactForDevice(deviceId)`; each returns `null` or an empty list when the
+contact or device is not public.
 
-`requestReachability(deviceId)` asks Mithaq to refresh reachability; device
-changes arrive through `onDeviceChanged(deviceId, reachability)`.
+`Contact` and `Device` contain contact-book metadata only. Reachability is
+separate: `reachability(deviceId)` reads the last known state without network
+work, while `requestReachability(deviceId)` asks Mithaq to try reaching the
+device and returns the current state. Updates arrive through
+`onDeviceReachabilityChanged(deviceId, reachability)`.
 
 ```kotlin
 val ownDeviceId = client.deviceId()
+val ownDeviceName = client.deviceName()
 val contacts = client.contacts()
 for (contact in contacts) {
     for (device in contact.devices) {
         val state = client.reachability(device.id)
-        val ownerContactId = client.contactId(device.id)
+        val owner = client.contactForDevice(device.id)
         // Use device.id as the address when calling connect().
     }
 }
@@ -238,7 +244,7 @@ handling. Mithaq already encrypts and authenticates the underlying connection.
 The public API lives in the `:sdk` module:
 
 - `MithaqSdk` — constants, status codes and `openMithaqAppAccess()`
-- `MithaqClient` — binding, registration, `deviceId()`, `contactId(deviceId)`, `contacts()`, reachability, `listen()` and `connect()`
+- `MithaqClient` — binding, registration, `deviceId()`, `deviceName()`, contact/device lookups, reachability, `listen()` and `connect()`
 - `MithaqEvents` — service, application-state, device-reachability and contact-book callbacks
 - `Connection` — blocking byte stream with socket-style semantics
 - `MithaqHttpClient`, `MithaqHttpServer`, `MithaqHttpRequest`, `MithaqHttpResponse`,

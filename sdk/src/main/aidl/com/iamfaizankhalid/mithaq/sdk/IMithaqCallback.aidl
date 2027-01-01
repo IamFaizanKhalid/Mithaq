@@ -13,7 +13,7 @@ oneway interface IMithaqCallback {
     void onConnectionReset(int handle);
 
     /** A device's reachability changed: 0 = unknown, 1 = unreachable, 2 = connecting, 3 = reachable. */
-    void onDeviceChanged(String deviceId, int reachability);
+    void onDeviceReachabilityChanged(String deviceId, int reachability);
 
     /** An approved contact in the public contact book was added, changed or removed. */
     void onContactChanged(String contactId);

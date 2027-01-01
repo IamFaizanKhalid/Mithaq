@@ -83,7 +83,7 @@ interface MithaqAppCallback {
     fun onConnectionReset(handleId: Int)
 
     /** A public device's reachability changed. */
-    fun onDeviceChanged(deviceId: String, reachability: Int)
+    fun onDeviceReachabilityChanged(deviceId: String, reachability: Int)
 
     /** The public contact book changed for this contact ID. */
     fun onContactChanged(contactId: String)

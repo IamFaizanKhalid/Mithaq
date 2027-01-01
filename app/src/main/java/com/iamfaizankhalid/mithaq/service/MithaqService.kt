@@ -148,10 +148,10 @@ class MithaqService : Service() {
                         deliver(appId, callback) { it.onConnectionReset(handleId) }
                     }
 
-                    override fun onDeviceChanged(deviceId: String, reachability: Int) {
+                    override fun onDeviceReachabilityChanged(deviceId: String, reachability: Int) {
                         if (!engine.isApplicationApproved(appId)) return
                         if (!engine.isPublicDevice(deviceId)) return
-                        deliver(appId, callback) { it.onDeviceChanged(deviceId, reachability) }
+                        deliver(appId, callback) { it.onDeviceReachabilityChanged(deviceId, reachability) }
                     }
 
                     override fun onContactChanged(contactId: String) {
@@ -181,19 +181,13 @@ class MithaqService : Service() {
         override fun getDeviceId(): String =
             if (registeredAndApproved(callingPackage())) engine.identity.contactId else ""
 
-        override fun getDisplayName(): String =
+        override fun getDeviceName(): String =
             if (registeredAndApproved(callingPackage())) engine.displayName() else ""
 
         override fun listContacts(): String {
             val appId = callingPackage() ?: return "[]"
             if (!registeredAndApproved(appId)) return "[]"
             return engine.publicContactsJson()
-        }
-
-        override fun getContactId(deviceId: String?): String {
-            val appId = callingPackage() ?: return ""
-            if (!registeredAndApproved(appId)) return ""
-            return engine.publicContactIdOf(deviceId.orEmpty()).orEmpty()
         }
 
         override fun requestReachability(deviceId: String?): Int {

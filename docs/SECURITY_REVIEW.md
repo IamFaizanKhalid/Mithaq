@@ -174,11 +174,11 @@ require a non-blank password at encode time.
   callbacks; `RemoteException` and runtime callback failures cannot crash the
   shared service. Malformed callbacks cannot inject an app ID because
   callbacks are bound to the registering UID/package.
-- Pending and revoked apps receive no `onDeviceChanged` or `onContactChanged`
-  events. Public device reachability changes are filtered to approved, usable
-  devices so pending, blocked, removed or mismatched device IDs are not
-  leaked; contact change events name only contacts that were in or are in the
-  public book. Incoming
+- Pending and revoked apps receive no `onDeviceReachabilityChanged` or
+  `onContactChanged` events. Public device reachability changes are filtered to
+  approved, usable devices so pending, blocked, removed or mismatched device
+  IDs are not leaked; contact change events name only contacts that were in or
+  are in the public book. Incoming
   connections are delivered only while the app is approved with that exact
   port open, and their handles are reset if the registration disappears.
 - The service rejects access to a handle owned by another application without
@@ -231,11 +231,13 @@ require a non-blank password at encode time.
   device's approval/alias unchanged compiled, but its repeat device run could
   not start because A35 left `adb`; the test asserts that guard. Core/app/SDK
   unit tests and debug/release app assembly passed.
-- After splitting the SDK device and contact APIs and callbacks on 2027-01-01,
-  core/app/SDK unit tests and debug/release app assembly passed. Debug
-  instrumentation on A07 (`R8VY800T1ZR`) passed 16/16: `PhoneContactsTest` (3),
-  `PhoneLinkMergeTest` (1) and `MithaqServiceTest` (12), including the separate
-  `deviceId()` / `contactId(deviceId)` calls and device/contact callbacks. The
-  final release APK hash is recorded in
-  [`VALIDATION.md`](VALIDATION.md#release-engineering-and-security).
+- After rewriting the SDK device and contact APIs on 2027-01-01 (`deviceId()`,
+  `deviceName()`, contact/device lookup helpers, separate
+  `onDeviceReachabilityChanged` and `onContactChanged` callbacks, and no
+  `available` field on `Device`), core/app/SDK unit tests and debug/release app
+  assembly passed. Debug instrumentation on A07 (`R8VY800T1ZR`) passed 16/16:
+  `PhoneContactsTest` (3), `PhoneLinkMergeTest` (1) and `MithaqServiceTest`
+  (12), including the own-device, contact/device lookup and
+  reachability/contact callback paths. The final release APK hash is recorded
+  in [`VALIDATION.md`](VALIDATION.md#release-engineering-and-security).
 

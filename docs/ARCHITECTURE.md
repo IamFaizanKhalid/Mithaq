@@ -791,8 +791,8 @@ polling timers, background jobs or persistent counters.
 ## AIDL contract (API version 1)
 
 `IMithaqService` exposes application registration/approval state, this
-device's identity (`getDeviceId()`, `getDisplayName()`), the approved contact
-phonebook (`listContacts()`, `getContactId(deviceId)`), reachability request/get, per-port listeners
+device's identity (`getDeviceId()`, `getDeviceName()`), the approved contact
+phonebook (`listContacts()`), reachability request/get, per-port listeners
 (`listen(port)`, `closePort(port)`), and connection handle operations
 `connect(deviceId, port, timeoutMs)`, `readConnection`, `writeConnection`,
 `shutdownOutput`, `shutdownInput`, `closeConnection` and `available`. The
@@ -800,21 +800,21 @@ calling package identifies the application namespace; no app ID is supplied by
 the caller, and ports are validated to `1..65535`. Operations that return data
 plus status use the small `MithaqResult` parcelable. Contacts and devices are
 returned as a filtered JSON phonebook containing only approved contacts:
-`{id, name, devices: [{id, name, kind?, available}]}`. Pending, blocked,
+`{id, name, devices: [{id, name, kind?}]}`. Pending, blocked,
 removed, mismatched and unpaired entries and all internal endpoints,
 diagnostics and transport types stay inside Mithaq.
 
 API version 1 is the Mithaq v1 contract; see [`SCOPE.md`](SCOPE.md).
-`getDeviceId()` returns this device's own Mithaq ID; `getContactId(deviceId)`
-returns the approved contact that owns a public device, or empty for a
-non-public device. New binder methods go only at the end of the interface,
-because transaction IDs follow declaration order. Incompatible changes require
-a new API version, not a v1 edit.
+`getDeviceId()` and `getDeviceName()` return this device's own Mithaq identity;
+contacts and devices are read from the filtered `listContacts()` phonebook. New
+binder methods go only at the end of the interface, because transaction IDs
+follow declaration order. Incompatible changes require a new API version, not
+a v1 edit.
 
 `IMithaqCallback` delivers service state, incoming connections (handle, device
 ID and port), connection resets, approved-device reachability changes
-(`onDeviceChanged(deviceId, reachability)`) and public contact-book changes
-(`onContactChanged(contactId)`). Application state is `0` registered,
+(`onDeviceReachabilityChanged(deviceId, reachability)`) and public contact-book
+changes (`onContactChanged(contactId)`). Application state is `0` registered,
 `1` unavailable, `2` pending approval, or `3` suspended by the universal
 shutdown switch. There is deliberately no transport-type callback or public
 stream ID or name: path changes and repacketization are invisible to
@@ -827,9 +827,10 @@ socket-equivalent `Connection`: `deviceId` and `port` metadata, blocking
 (discard inbound direction). `MithaqClient.bind()` automatically registers the
 calling application, including outbound-only and HTTP-only clients; `register()`
 re-registers after `unregister()` while the client stays bound, and `unbind()`
-unregisters and closes ports and live connections. `deviceId()` returns this
-device's own ID, `contactId(deviceId)` maps a public device to its owning
-contact, and `contacts()` lists the approved contact book. `listen(port) { connection -> ... }`
+unregisters and closes ports and live connections. `deviceId()` and
+`deviceName()` return this device's own identity; `contacts()`, `contact(id)`,
+`devices(contactId)`, `device(deviceId)` and `contactForDevice(deviceId)`
+expose the approved contact book, with reachability kept separate. `listen(port) { connection -> ... }`
 returns a `Closeable` for one port; `connect(deviceId, port, timeoutMs)` dials
 one port on an approved device, and a port with no listener yields
 `ConnectException`.

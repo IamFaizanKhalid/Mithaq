@@ -24,7 +24,8 @@ Applications depend only on `io.github.iamfaizankhalid.mithaq:sdk`. They never l
 Requires JDK 21 and Android SDK platform 36.
 
 ```sh
-./gradlew :app:assembleDebug
+./scripts/build-debug.sh      # :app:assembleDebug
+./scripts/build-release.sh    # :app:assembleRelease
 ./gradlew :sdk:publishToMavenLocal
 ```
 

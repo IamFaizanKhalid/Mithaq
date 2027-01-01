@@ -108,12 +108,15 @@ the only supported formats.
   standard Java socket exceptions; no listener on a port refuses the open.
   `protocolVersion`, `discoverable`, `streamId`, `streamName`, raw contact JSON
   and direct/relayed transport hints are not part of the public SDK.
-- `getDeviceId()` returns this device's own Mithaq device ID, while
-  `getContactId(deviceId)` returns the approved contact that owns a public
-  device. `MithaqClient.deviceId()` and `MithaqClient.contactId(deviceId)`
-  expose those separately. Device reachability uses
-  `onDeviceChanged(deviceId, reachability)`; contact-book additions, changes
-  and removals use `onContactChanged(contactId)`.
+- `MithaqClient.deviceId()` and `deviceName()` return this device's own Mithaq
+  identity. Approved contacts and their linked devices are exposed through
+  `contacts()`, `contact(id)`, `devices(contactId)`, `device(deviceId)` and
+  `contactForDevice(deviceId)`. Device reachability is separate:
+  `reachability(deviceId)` is a cached read, `requestReachability(deviceId)`
+  triggers a probe and returns current state, and
+  `onDeviceReachabilityChanged(deviceId, reachability)` pushes changes.
+  Contact-book additions, changes and removals use
+  `onContactChanged(contactId)`.
 - `MithaqClient.bind()` automatically registers the calling application, so
   outbound-only and HTTP-only applications receive state, device and contact
   callbacks without opening a listener. `MithaqClient.register()`

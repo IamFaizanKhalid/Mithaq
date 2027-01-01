@@ -35,11 +35,11 @@ interface IMithaqService {
 
     /** This device's Mithaq device ID and display name. */
     String getDeviceId();
-    String getDisplayName();
+    String getDeviceName();
 
     /**
      * Approved contacts as a JSON array of
-     * {id, name, devices: [{id, name, kind?, available}]}.
+     * {id, name, devices: [{id, name, kind?}]}.
      */
     String listContacts();
 
@@ -64,7 +64,4 @@ interface IMithaqService {
     int shutdownInput(int handle);
     void closeConnection(int handle);
     int available(int handle);
-
-    /** The approved contact that owns [deviceId], or empty if it is not public. */
-    String getContactId(String deviceId);
 }
