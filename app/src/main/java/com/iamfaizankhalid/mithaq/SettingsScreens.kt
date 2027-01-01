@@ -434,7 +434,7 @@ internal fun SettingsScreen(
             SettingsCard {
                 SettingsLinkRow(
                     title = "Import contacts from the phonebook",
-                    subtitle = "Find contacts that already have a Mithaq identity saved.",
+                    subtitle = "Find contacts that already have Mithaq device keys saved.",
                     onClick = onImportPhoneContacts,
                     iconRes = R.drawable.ic_contacts,
                 )

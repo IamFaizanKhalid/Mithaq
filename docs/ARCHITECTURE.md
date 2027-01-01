@@ -638,10 +638,14 @@ responder one DH. Mithaq therefore rejects it cheaply:
   QR codes. After a device is added on either phone, an optional grouping step
   can keep it as its own contact, file it under an existing contact, give it a
   new contact name, or **Link phone contact** to attach a phonebook contact.
-  Linking renames the person to the phone contact name, stores the Mithaq
-  identity on the phone contact and imports its photo immediately. New-contact
-  saving is enabled whenever the name is non-blank, including the prefilled
-  default name.
+  Linking renames the person to the phone contact name, stores the public key
+  of every device in that person on the phone contact as one custom data row
+  per device (like several numbers on one contact), and imports its photo
+  immediately. The device rows use a stable MIME type shared by debug and
+  release builds, so they do not depend on the local app ID or identity, and
+  devices added, moved or removed are mirrored on the linked phone contact.
+  New-contact saving is enabled whenever the name is non-blank, including the
+  prefilled default name.
 - **Contact and device details** show status, traffic, the last connected
   time, and live paths. Traffic is rendered as two muted grey monospace lines,
   `Up:` and `Down:`, with the byte totals right-aligned; when disconnected both
@@ -651,10 +655,13 @@ responder one DH. Mithaq therefore rejects it cheaply:
   or updating the contact's `updatedAt` timestamp; legacy records that only
   kept an endpoint infer the transport name from a Bluetooth MAC or Wi-Fi
   address and never use a generic "Last path" label.
-- **Phonebook sync** can import saved Mithaq identities from phone contacts.
-  The photo sync selector supports Off, Phone to Mithaq, Mithaq to phone and
-  Bi-directional. Unlinking a phone contact keeps both sides separate without
-  deleting the contact.
+- **Phonebook sync** can import saved Mithaq device keys from phone contacts;
+  all devices stored on one phone contact are grouped under that contact.
+  Legacy single-identity rows and notes from older builds are readable and are
+  replaced when their device is saved again. The photo sync selector supports
+  Off, Phone to Mithaq, Mithaq to phone and Bi-directional. Unlinking a phone
+  contact keeps both sides separate without deleting the phone contact, and
+  removes the linked person's saved device keys from it.
 
 ### Updates
 

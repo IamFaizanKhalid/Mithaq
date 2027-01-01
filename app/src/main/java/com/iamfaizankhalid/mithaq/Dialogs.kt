@@ -667,7 +667,8 @@ internal fun PersonDialog(
             title = { Text("Unlink phone contact?") },
             text = {
                 Text(
-                    "The contact keeps its current name and photo, but stops syncing with " +
+                    "The contact keeps its current name and photo, but its saved Mithaq " +
+                        "device keys are removed and it stops syncing with " +
                         "${person.phoneContactName}.",
                 )
             },

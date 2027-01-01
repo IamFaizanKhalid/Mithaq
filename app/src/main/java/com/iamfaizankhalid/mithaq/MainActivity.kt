@@ -508,24 +508,55 @@ internal fun MithaqApp(
         contactNav = contactNav + ContactDestination.Device(contactId)
     }
 
-    // Older builds only wrote the invisible custom MIME row. Re-add the
-    // readable note once so the identity shows up in the system Contacts app.
-    val healedContacts = remember { mutableSetOf<String>() }
-    LaunchedEffect(state.contactGroups) {
-        val linked = state.contactGroups.filter {
-            it.phoneContactId != 0L && healedContacts.add(it.groupId)
+    // Mirror each linked Mithaq person's devices into the phone contact as one
+    // row per device public key. Removed or moved devices are taken off the
+    // phone contact, while other rows already stored there stay untouched.
+    val phoneLinkVersions = state.contactGroups
+        .filter { it.phoneContactId != 0L }
+        .map { person ->
+            person.phoneContactId to person.devices
+                .map { it.contactId to it.displayName }
+                .sortedBy { it.first }
         }
-        if (linked.isNotEmpty()) {
-            withContext(Dispatchers.IO) {
-                linked.forEach { person ->
-                    val device = person.devices.firstOrNull() ?: return@forEach
-                    PhoneContacts.ensureNote(
-                        context,
-                        person.phoneContactId,
-                        device.contactId,
-                        device.displayName,
-                    )
+        .sortedBy { it.first }
+    val syncedPhoneContacts = remember { mutableMapOf<Long, Set<String>>() }
+    LaunchedEffect(phoneLinkVersions) {
+        val current = phoneLinkVersions.toMap()
+        val previous = syncedPhoneContacts.toMap()
+        val failed = withContext(Dispatchers.IO) {
+            val failures = mutableSetOf<Long>()
+            current.forEach { (phoneContactId, entries) ->
+                val devices = entries.mapNotNull { (contactId, displayName) ->
+                    engine.contactPublicKeyBase64(contactId)?.let { key ->
+                        PhoneContacts.Device(contactId, key, displayName)
+                    }
                 }
+                if (devices.isNotEmpty() &&
+                    !PhoneContacts.save(context, phoneContactId, devices)
+                ) {
+                    failures += phoneContactId
+                }
+            }
+            (previous.keys + current.keys).forEach { phoneContactId ->
+                val currentIds: Set<String> =
+                    current[phoneContactId]?.map { it.first }?.toSet() ?: emptySet()
+                val removed = (previous[phoneContactId] ?: emptySet()) - currentIds
+                if (removed.isNotEmpty() &&
+                    !PhoneContacts.remove(context, phoneContactId, removed)
+                ) {
+                    failures += phoneContactId
+                }
+            }
+            failures
+        }
+        (previous.keys + current.keys).forEach { phoneContactId ->
+            if (phoneContactId in failed) return@forEach
+            val currentIds: Set<String>? =
+                current[phoneContactId]?.map { it.first }?.toSet()
+            if (currentIds == null) {
+                syncedPhoneContacts.remove(phoneContactId)
+            } else {
+                syncedPhoneContacts[phoneContactId] = currentIds
             }
         }
     }
@@ -778,62 +809,80 @@ internal fun MithaqApp(
     }
 
     fun importPhoneContacts() {
-        val saved = PhoneContacts.savedIdentities(context)
+        val saved = PhoneContacts.savedDevices(context)
         var added = 0
         var known = 0
         var skipped = 0
         var invalid = 0
-        saved.forEach { entry ->
-            val key = runCatching {
-                android.util.Base64.decode(entry.publicKey, android.util.Base64.NO_WRAP)
-            }.getOrNull()
-            if (key == null || key.size != 32) {
-                invalid++
-                return@forEach
-            }
-            if (!engine.canImportPhonebookContact(entry.mithaqId)) {
-                skipped++
-                return@forEach
-            }
-            when (val result = engine.importContact(entry.mithaqId, entry.displayName, key)) {
-                is AddContactResult.Added -> {
-                    added++
-                    engine.linkPhoneContact(
-                        result.contact.contactId,
-                        entry.phoneContactId,
-                        entry.phoneName,
-                    )
+        saved.groupBy { it.phoneContactId }.values.forEach { entries ->
+            val phoneContactId = entries.first().phoneContactId
+            val phoneName = entries.first().phoneName
+            val importedIds = mutableListOf<String>()
+            entries.forEach { entry ->
+                val key = runCatching {
+                    android.util.Base64.decode(entry.publicKey, android.util.Base64.NO_WRAP)
+                }.getOrNull()
+                if (key == null || key.size != 32) {
+                    invalid++
+                    return@forEach
                 }
-                is AddContactResult.AlreadyExists -> {
-                    known++
-                    engine.linkPhoneContact(
-                        result.contact.contactId,
-                        entry.phoneContactId,
-                        entry.phoneName,
-                    )
+                if (!engine.canImportPhonebookContact(entry.deviceId)) {
+                    skipped++
+                    return@forEach
                 }
-                is AddContactResult.Invalid -> invalid++
+                when (
+                    val result = engine.importContact(
+                        entry.deviceId,
+                        entry.displayName,
+                        key,
+                    )
+                ) {
+                    is AddContactResult.Added -> {
+                        added++
+                        importedIds += result.contact.contactId
+                    }
+                    is AddContactResult.AlreadyExists -> {
+                        known++
+                        importedIds += result.contact.contactId
+                    }
+                    is AddContactResult.Invalid -> invalid++
+                }
+            }
+            if (importedIds.isNotEmpty()) {
+                // Every device saved on the same phone contact belongs to one
+                // Mithaq contact, just like several numbers on one phonebook row.
+                val targetPersonId = engine.personIdOf(importedIds.first())
+                    ?: importedIds.first()
+                importedIds.drop(1).forEach { deviceId ->
+                    if (engine.personIdOf(deviceId) != targetPersonId) {
+                        engine.moveDeviceToPerson(deviceId, targetPersonId)
+                    }
+                }
+                engine.linkPersonPhoneContact(targetPersonId, phoneContactId, phoneName)
             }
         }
         notify(
             when {
-                saved.isEmpty() -> "No Mithaq identities found in your phone contacts"
+                saved.isEmpty() -> "No Mithaq device keys found in your phone contacts"
                 added > 0 && skipped > 0 ->
-                    "Imported $added contact${if (added == 1) "" else "s"}; " +
+                    "Imported $added device key${if (added == 1) "" else "s"}; " +
                         "skipped $skipped not in your restored contacts"
-                added > 0 -> "Imported $added contact${if (added == 1) "" else "s"}"
+                added > 0 ->
+                    "Imported $added device key${if (added == 1) "" else "s"}"
                 known > 0 && skipped > 0 ->
-                    "Linked $known phonebook contact${if (known == 1) "" else "s"}; " +
+                    "Linked $known saved device${if (known == 1) "" else "s"}; " +
                         "skipped $skipped not in your restored contacts"
-                known > 0 -> "All $known phonebook contacts are already here"
+                known > 0 ->
+                    "All $known saved device${if (known == 1) "" else "s"} " +
+                        "are already here"
                 skipped > 0 ->
-                    "Skipped $skipped phonebook contact${if (skipped == 1) "" else "s"} " +
+                    "Skipped $skipped saved device${if (skipped == 1) "" else "s"} " +
                         "not in your restored contacts"
-                else -> "No valid identities found"
+                else -> "No valid device keys found"
             },
         )
         if (invalid > 0 && added == 0 && known == 0) {
-            notify("Some phone contacts have an invalid saved identity")
+            notify("Some phone contacts have an invalid saved Mithaq key")
         }
     }
 
@@ -847,8 +896,16 @@ internal fun MithaqApp(
         if (uri == null) return@rememberLauncherForActivityResult
         if (groupingId != null) {
             val device = state.contacts.firstOrNull { it.contactId == groupingId }
-            val key = device?.let { engine.contactPublicKeyBase64(it.contactId) }
-            if (device == null || key == null) {
+            val groupDevices = state.contactGroups
+                .firstOrNull { it.groupId == groupingId }
+                ?.devices
+                ?: listOfNotNull(device)
+            val devices = groupDevices.mapNotNull { item ->
+                engine.contactPublicKeyBase64(item.contactId)?.let { key ->
+                    PhoneContacts.Device(item.contactId, key, item.displayName)
+                }
+            }
+            if (device == null || devices.isEmpty()) {
                 notify("That contact is no longer available")
                 return@rememberLauncherForActivityResult
             }
@@ -865,27 +922,7 @@ internal fun MithaqApp(
                 notify("$targetName is already linked to ${owner.displayName}")
                 return@rememberLauncherForActivityResult
             }
-            val storedId = PhoneContacts.storedIdentity(context, link.contactId)
-            if (!storedId.isNullOrBlank() && storedId != device.contactId) {
-                val holder = state.contactGroups.firstOrNull { group ->
-                    group.devices.any { it.contactId == storedId }
-                }
-                notify(
-                    if (holder != null) {
-                        "$targetName already holds ${holder.displayName}"
-                    } else {
-                        "$targetName already holds another Mithaq identity"
-                    },
-                )
-                return@rememberLauncherForActivityResult
-            }
-            val saved = PhoneContacts.save(
-                context,
-                link,
-                device.contactId,
-                key,
-                device.displayName,
-            )
+            val saved = PhoneContacts.save(context, link, devices)
             if (!saved) {
                 notify("Could not update that phone contact")
                 return@rememberLauncherForActivityResult
@@ -918,9 +955,12 @@ internal fun MithaqApp(
         }
         if (personId == null) return@rememberLauncherForActivityResult
         val person = state.contactGroups.firstOrNull { it.groupId == personId }
-        val device = person?.devices?.firstOrNull()
-        val key = device?.let { engine.contactPublicKeyBase64(it.contactId) }
-        if (person == null || device == null || key == null) {
+        val devices = person?.devices?.mapNotNull { device ->
+            engine.contactPublicKeyBase64(device.contactId)?.let { key ->
+                PhoneContacts.Device(device.contactId, key, device.displayName)
+            }
+        }.orEmpty()
+        if (person == null || devices.isEmpty()) {
             notify("That contact is no longer available")
             return@rememberLauncherForActivityResult
         }
@@ -936,21 +976,7 @@ internal fun MithaqApp(
             notify("${link.displayName} is already linked to ${owner.displayName}")
             return@rememberLauncherForActivityResult
         }
-        val storedId = PhoneContacts.storedIdentity(context, link.contactId)
-        if (!storedId.isNullOrBlank() && person.devices.none { it.contactId == storedId }) {
-            val holder = state.contactGroups.firstOrNull { group ->
-                group.devices.any { it.contactId == storedId }
-            }
-            notify(
-                if (holder != null) {
-                    "${link.displayName} already holds ${holder.displayName}"
-                } else {
-                    "${link.displayName} already holds another Mithaq identity"
-                },
-            )
-            return@rememberLauncherForActivityResult
-        }
-        val saved = PhoneContacts.save(context, link, device.contactId, key, device.displayName)
+        val saved = PhoneContacts.save(context, link, devices)
         if (saved) {
             engine.linkPersonPhoneContact(personId, link.contactId, link.displayName)
             notify("Saved to ${link.displayName}")

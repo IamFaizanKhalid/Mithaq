@@ -68,7 +68,7 @@ Mithaq tries the available paths in parallel and keeps the strongest one, switch
 - **Nearby discovery** for phones on the same Wi-Fi or Bluetooth, without listing your own device.
 - **MithaqDrop**: hold two phones close to share a contact; both people confirm before anything is shared.
 - **Contact grouping:** keep a newly added device on its own, file it under an existing person, give it a name, or link it to a phone contact.
-- **Phonebook import and contact photo sync** with Off, Phone to Mithaq, Mithaq to phone and Bi-directional options.
+- **Phonebook import and contact photo sync:** linked phone contacts store every device public key of the contact; photo sync supports Off, Phone to Mithaq, Mithaq to phone and Bi-directional options.
 - **Connection test** with plain-language checks for network, routes, radios, pairing, listeners, direct transports, relay paths, STUN/NAT and recent activity.
 - **Share app logs** for support, with seven days of local history and no automatic upload.
 - **Optional update checks** — Hourly, Daily, Weekly or Off. **Auto-download updates** is on by default while checks are enabled: Mithaq fetches the release APK in the background, then asks before opening Android's installer. **Later** asks again in four hours, and **Skip this version** hides that release and removes its download. Without a downloaded APK, **Install** opens the release page in your browser.
