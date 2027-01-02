@@ -143,8 +143,8 @@ the only supported formats.
   `none`/`direct`/`relayed` and is not exposed through the public SDK.
 - The SDK version is `1.0.2`, configured by `mithaqSdkVersion` in the root
   `gradle.properties`, and is published to Maven Central; `1.0.0` is the
-  abandoned pre-release. The app release version is `1.0.1` with
-  `versionCode` 2.
+  abandoned pre-release. The app release version is `1.0.2` with
+  `versionCode` 3.
   Release builds keep the release application ID and service address; debug
   builds use the separate `.debug` application ID, permission and service
   action, and debug builds do not check for GitHub updates.

@@ -43,7 +43,7 @@ Debug builds do not run GitHub update checks. The local `:sdk` debug variant
 targets that debug app; only the release SDK artifact is published, and it keeps
 the release address (`com.iamfaizankhalid.mithaq`).
 
-The app release version is `1.0.1` (`versionCode` 2). The SDK version is set by
+The app release version is `1.0.2` (`versionCode` 3). The SDK version is set by
 `mithaqSdkVersion` in the root `gradle.properties` (currently `1.0.2`), which is
 published to Maven Central. The existing `1.0.0` SDK artifact is an abandoned
 pre-release that predates the numeric-port and socket-equivalent API.
