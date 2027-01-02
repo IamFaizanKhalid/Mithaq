@@ -25,9 +25,16 @@ Requires JDK 21 and Android SDK platform 36.
 
 ```sh
 ./scripts/build-debug.sh      # :app:assembleDebug
-./scripts/build-release.sh    # :app:assembleRelease
+./scripts/build-release.sh    # per-ABI + universal release APKs
 ./gradlew :sdk:publishToMavenLocal
 ```
+
+`scripts/build-release.sh` enables ABI splits and writes signed release APKs
+to `build/release/`: `Mithaq_vX.Y.Z_arm64-v8a.apk`,
+`Mithaq_vX.Y.Z_armeabi-v7a.apk`, `Mithaq_vX.Y.Z_x86_64.apk`, and
+`Mithaq_vX.Y.Z_universal.apk`. The universal APK is used when the release has
+no split matching a device's ABI; `app-release.apk` remains the compatibility
+fallback for older releases.
 
 Debug builds use the `com.iamfaizankhalid.mithaq.debug` application ID,
 permission and service action, and are labelled "Mithaq Debug", so they can be
@@ -46,7 +53,8 @@ and a local SDK publication:
 
 ```sh
 ./gradlew :core:testDebugUnitTest :app:testDebugUnitTest :sdk:testDebugUnitTest \
-  :app:assembleDebug :app:assembleRelease :sdk:publishToMavenLocal
+  :app:assembleDebug :sdk:publishToMavenLocal
+./scripts/build-release.sh
 ```
 
 The published SDK coordinate is:

@@ -35,8 +35,11 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests, assemble app, and verify SDK publication
-        run: ./gradlew :core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :sdk:publishToMavenLocal --console=plain
+      - name: Run unit tests, assemble debug app, and verify SDK publication
+        run: ./gradlew :core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :sdk:publishToMavenLocal --console=plain
+
+      - name: Assemble release APKs
+        run: ./scripts/build-release.sh
 
       - name: Upload app APKs
         uses: actions/upload-artifact@v4
@@ -44,5 +47,5 @@ jobs:
           name: mithaq-apks
           path: |
             app/build/outputs/apk/debug/app-debug.apk
-            app/build/outputs/apk/release/app-release.apk
+            build/release/*.apk
           if-no-files-found: error

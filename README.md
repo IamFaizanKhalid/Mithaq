@@ -101,7 +101,7 @@ Start here:
 
 Mithaq **1.0.1** requires **Android 8.0 or newer**.
 
-Download the signed APK from the [Releases page](https://github.com/IamFaizanKhalid/Mithaq/releases) when published. Remaining release checks are tracked in [`docs/VALIDATION.md`](docs/VALIDATION.md).
+Download the signed APK for your phone's architecture (or the universal APK) from the [Releases page](https://github.com/IamFaizanKhalid/Mithaq/releases) when published. Remaining release checks are tracked in [`docs/VALIDATION.md`](docs/VALIDATION.md).
 
 ## 📚 Documentation
 
