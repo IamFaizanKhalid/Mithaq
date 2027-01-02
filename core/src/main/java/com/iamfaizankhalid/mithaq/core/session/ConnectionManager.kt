@@ -147,6 +147,8 @@ class ConnectionManager(
     private val reachabilityBackoff = ReachabilityBackoff()
     private val reachabilityLock = Any()
     private val maintenanceSignals = ConcurrentHashMap<String, Channel<Unit>>()
+    private val directPath = DirectPathPolicy()
+    private val standbyReviewJobs = ConcurrentHashMap<String, Job>()
     @Volatile
     private var stopped = true
     private val maintenanceLock = Any()
@@ -296,6 +298,9 @@ class ConnectionManager(
         }
         maintenanceSignals.values.forEach { it.close() }
         maintenanceSignals.clear()
+        standbyReviewJobs.values.forEach { it.cancel() }
+        standbyReviewJobs.clear()
+        directPath.clear()
         upgrades.clear()
         reachability.clear()
     }
@@ -2349,6 +2354,7 @@ class ConnectionManager(
         var chosen = session
         var becameActive = false
         var replaced: PeerConnection? = null
+        var deferredDirect: PeerConnection? = null
         val toClose = mutableListOf<PeerConnection>()
         val standbyStarts = mutableListOf<PeerConnection>()
         synchronized(sessionsLock) {
@@ -2359,6 +2365,15 @@ class ConnectionManager(
                 standbyMap.remove(session.transport)
             }
             val existing = sessions[session.contactId]?.takeIf { it.isAlive() }
+            val deferDirect = existing != null && existing !== session &&
+                isBetterTransport(session.transport, existing.transport, session.contactId) &&
+                DirectPathPolicy.shouldDeferPromotion(
+                    candidate = session.transport,
+                    candidateAgeMs = session.ageMs(),
+                    candidateLastInboundAgeMs = session.lastInboundAgeMs(),
+                    current = existing.transport,
+                    streamsActive = hasActiveStreams(session.contactId),
+                )
             when {
                 existing == null -> {
                     sessions[session.contactId] = session
@@ -2366,6 +2381,16 @@ class ConnectionManager(
                     becameActive = true
                 }
                 existing === session -> chosen = existing
+                deferDirect -> {
+                    // Relay is already carrying live streams. Keep the fresh
+                    // direct link warm, but do not move traffic back to it
+                    // until it has stayed healthy for a stability window.
+                    chosen = existing
+                    if (keepAsStandbyLocked(session.contactId, session, toClose)) {
+                        standbyStarts += session
+                        deferredDirect = session
+                    }
+                }
                 isBetterTransport(session.transport, existing.transport, session.contactId) -> {
                     // Promote the better link and keep the old one warm. A
                     // path change then costs a rebind, not a fresh handshake.
@@ -2414,6 +2439,7 @@ class ConnectionManager(
                 "session: ${it.transport.label} ready as backup for ${it.contactId}",
             )
         }
+        deferredDirect?.let { scheduleDirectStandbyReview(it) }
         if (becameActive && chosen === session) {
             replaced?.let { previous ->
                 if (previous.transport != session.transport) {
@@ -2473,6 +2499,9 @@ class ConnectionManager(
                 )
             }
             maintainPaths(session.contactId)
+            if (DirectPathPolicy.isDirect(session.transport)) {
+                scheduleDirectStabilityMark(session)
+            }
             if (approved) maybeUpgrade(session)
         } else if (chosen === session) {
             session.start()
@@ -2531,11 +2560,18 @@ class ConnectionManager(
         return session in keep
     }
 
-    private fun takeBestStandbyLocked(contactId: String): PeerConnection? {
+    private fun takeBestStandbyLocked(
+        contactId: String,
+        preferRelay: Boolean = false,
+    ): PeerConnection? {
         val map = standbys.remove(contactId) ?: return null
         val alive = map.values.filter { it.isAlive() }
         if (alive.isEmpty()) return null
-        val best = alive.reduce { a, b ->
+        val best = if (preferRelay) {
+            alive.firstOrNull { it.transport == PeerTransport.RELAY }
+        } else {
+            null
+        } ?: alive.reduce { a, b ->
             if (isBetterTransport(a.transport, b.transport, contactId)) a else b
         }
         val remaining = alive.filter { it !== best }
@@ -2608,15 +2644,40 @@ class ConnectionManager(
                         // falls back to relay would only create a duplicate
                         // relay session and churn the active link. Retry with
                         // backoff so an away peer is not hammered every loop.
+                        val directCooldownMs = directPath.remainingBlockMs(contactId)
                         val wantsDirect = interactive && options().signaling &&
                             active.transport == PeerTransport.RELAY &&
                             ticket != null &&
                             now >= nextDirectAt &&
+                            directCooldownMs <= 0L &&
                             !hasStandby(contactId) { it.transport == PeerTransport.IROH }
+                        if (active.transport == PeerTransport.RELAY && directCooldownMs > 0L) {
+                            // Retry direct shortly after the failure cooldown
+                            // instead of waiting for a later full maintenance tick.
+                            waitMs = minOf(waitMs, directCooldownMs.coerceAtLeast(1_000L))
+                        }
                         if (wantsInternet || wantsDirect) {
                             val ok = if (wantsDirect && !wantsInternet) {
                                 runCatching {
-                                    dialIroh(device, ticket, requireDirect = true)
+                                    val requireFresh = DirectPathPolicy.needsFreshEndpoint(
+                                        directPath.failureCount(contactId),
+                                    ) && options().endpointRefresh && device.signingKey != null
+                                    if (requireFresh) {
+                                        // Repeated direct failures often mean
+                                        // the peer's saved ticket is stale.
+                                        // Refresh the signed endpoint and use
+                                        // that address instead of hammering
+                                        // the old one.
+                                        val record = resolveEndpointRecord(device)
+                                            ?: throw IOException("no fresh endpoint record")
+                                        dialIroh(
+                                            device,
+                                            record.toTicket(),
+                                            requireDirect = true,
+                                        )
+                                    } else {
+                                        dialIroh(device, ticket, requireDirect = true)
+                                    }
                                 }.isSuccess
                             } else {
                                 runCatching { dialIroh(device, ticket) }.isSuccess
@@ -2716,8 +2777,22 @@ class ConnectionManager(
             // With live streams, pick whichever warm path outranks the
             // active one by the transport hierarchy: LAN over Iroh over
             // Relay over Bluetooth, and routed paths always over Bluetooth.
+            // A fresh direct path does not yet qualify to take streams back
+            // from a working Relay path; it gets its own review once stable.
+            val now = System.currentTimeMillis()
+            val directBlocked = directPath.isBlocked(contactId)
             val best = map.values
-                .filter { it.isAlive() }
+                .filter { candidate ->
+                    candidate.isAlive() &&
+                        !(DirectPathPolicy.isDirect(candidate.transport) && directBlocked) &&
+                        !DirectPathPolicy.shouldDeferPromotion(
+                            candidate = candidate.transport,
+                            candidateAgeMs = candidate.ageMs(now),
+                            candidateLastInboundAgeMs = candidate.lastInboundAgeMs(now),
+                            current = current.transport,
+                            streamsActive = true,
+                        )
+                }
                 .reduceOrNull { a, b ->
                     if (isBetterTransport(a.transport, b.transport, contactId)) a else b
                 } ?: return
@@ -2730,6 +2805,7 @@ class ConnectionManager(
         }
         val from = previous ?: return
         val to = promoted ?: return
+        if (DirectPathPolicy.isDirect(to.transport)) directPath.recordStable(contactId)
         metrics.notePathChange(contactId, from.transport, to.transport)
         host.onLog(
             "session: $contactId moved to ${to.transport.label} for active streams",
@@ -2737,6 +2813,121 @@ class ConnectionManager(
         host.onActiveConnectionChanged(contactId, from, to)
         maintainPaths(contactId)
         maybeUpgrade(to)
+    }
+
+    /**
+     * A fresh direct link shadowed by a working Relay path is only promoted
+     * after it has stayed alive for the stability window and kept receiving
+     * authenticated traffic (keepalive replies count). This prevents a newly
+     * dialled but silently dead direct path from pulling live streams off
+     * Relay immediately after a failover.
+     */
+    private fun scheduleDirectStandbyReview(candidate: PeerConnection) {
+        val contactId = candidate.contactId
+        standbyReviewJobs.remove(contactId)?.cancel()
+        val job = scope.launch(Dispatchers.IO) {
+            try {
+                while (candidate.isAlive()) {
+                    val stillStandby = synchronized(sessionsLock) {
+                        standbys[contactId]?.values?.any { it === candidate } == true
+                    }
+                    if (!stillStandby) return@launch
+                    val now = System.currentTimeMillis()
+                    val age = candidate.ageMs(now)
+                    if (age >= DirectPathPolicy.STABILITY_MS &&
+                        !directPath.isBlocked(contactId) &&
+                        candidate.hasRecentInbound(DirectPathPolicy.RECENT_INBOUND_MS, now)
+                    ) {
+                        if (promoteStandby(contactId, candidate, "after stable direct check")) {
+                            return@launch
+                        }
+                    }
+                    if (age > DirectPathPolicy.STABILITY_MS +
+                        DirectPathPolicy.MAX_BACKOFF_MS + 15_000L
+                    ) {
+                        return@launch
+                    }
+                    delay(DirectPathPolicy.REVIEW_POLL_MS)
+                }
+            } finally {
+                coroutineContext[Job]?.let { standbyReviewJobs.remove(contactId, it) }
+            }
+        }
+        standbyReviewJobs[contactId] = job
+    }
+
+    private fun promoteStandby(
+        contactId: String,
+        candidate: PeerConnection,
+        reason: String,
+    ): Boolean {
+        var previous: PeerConnection? = null
+        var promoted: PeerConnection? = null
+        synchronized(sessionsLock) {
+            val current = sessions[contactId]?.takeIf { it.isAlive() } ?: return false
+            if (candidate === current || !candidate.isAlive()) return false
+            val map = standbys[contactId] ?: return false
+            if (map[candidate.transport] !== candidate) return false
+            if (!isBetterTransport(candidate.transport, current.transport, contactId)) {
+                return false
+            }
+            if (DirectPathPolicy.isDirect(candidate.transport) &&
+                directPath.isBlocked(contactId)
+            ) {
+                return false
+            }
+            val now = System.currentTimeMillis()
+            if (DirectPathPolicy.shouldDeferPromotion(
+                    candidate = candidate.transport,
+                    candidateAgeMs = candidate.ageMs(now),
+                    candidateLastInboundAgeMs = candidate.lastInboundAgeMs(now),
+                    current = current.transport,
+                    streamsActive = hasActiveStreams(contactId),
+                )
+            ) {
+                return false
+            }
+            map.remove(candidate.transport)
+            map[current.transport] = current
+            sessions[contactId] = candidate
+            previous = current
+            promoted = candidate
+        }
+        val from = previous ?: return false
+        val to = promoted ?: return false
+        if (DirectPathPolicy.isDirect(to.transport)) directPath.recordStable(contactId)
+        metrics.notePathChange(contactId, from.transport, to.transport)
+        host.onLog(
+            "session: $contactId moved to ${to.transport.label} $reason",
+        )
+        host.onActiveConnectionChanged(contactId, from, to)
+        maintainPaths(contactId)
+        maybeUpgrade(to)
+        return true
+    }
+
+    /** Clears direct-path failure history once an active link stays healthy. */
+    private fun scheduleDirectStabilityMark(session: PeerConnection) {
+        val contactId = session.contactId
+        scope.launch(Dispatchers.IO) {
+            while (session.isAlive()) {
+                val known = synchronized(sessionsLock) {
+                    sessions[contactId] === session ||
+                        standbys[contactId]?.values?.any { it === session } == true
+                }
+                if (!known) return@launch
+                val now = System.currentTimeMillis()
+                val age = session.ageMs(now)
+                if (age >= DirectPathPolicy.STABILITY_MS &&
+                    session.hasRecentInbound(DirectPathPolicy.RECENT_INBOUND_MS, now)
+                ) {
+                    directPath.recordStable(contactId)
+                    return@launch
+                }
+                if (age > DirectPathPolicy.STABILITY_MS + 15_000L) return@launch
+                delay(DirectPathPolicy.REVIEW_POLL_MS)
+            }
+        }
     }
 
     /**
@@ -3449,9 +3640,18 @@ class ConnectionManager(
             if (sessions[connection.contactId] === connection) {
                 sessions.remove(connection.contactId)
                 wasActive = true
+                // A failed direct path with live streams hands them to the
+                // warm Relay link instead of another unproven direct link.
+                // Relay is slower but keeps the stream alive while direct
+                // retries cool down and prove themselves as standby.
+                val preferRelay = DirectPathPolicy.shouldPromoteRelayAfterFailure(
+                    failedTransport = connection.transport,
+                    reason = reason,
+                    streamsActive = hasActiveStreams(connection.contactId),
+                )
                 // A warm backup is already authenticated, so failover does not
                 // wait for discovery, a handshake, or a new relay dial.
-                promoted = takeBestStandbyLocked(connection.contactId)
+                promoted = takeBestStandbyLocked(connection.contactId, preferRelay)
                 if (promoted != null) {
                     sessions[connection.contactId] = promoted
                 }
@@ -3464,6 +3664,16 @@ class ConnectionManager(
                     if (map.isEmpty()) standbys.remove(connection.contactId)
                 }
             }
+        }
+        if (DirectPathPolicy.isDirect(connection.transport) &&
+            DirectPathPolicy.isFailureReason(reason)
+        ) {
+            val backoff = directPath.recordFailure(connection.contactId)
+            host.onLog(
+                "path: ${connection.transport.label} failed for " +
+                    "${connection.contactId} ($reason); direct retry in " +
+                    "${(backoff / 1_000L).coerceAtLeast(1L)}s",
+            )
         }
         // The stream layer only detaches streams attached to this exact link.
         // A backup that carried no streams is a no-op; a promoted link is
@@ -3585,6 +3795,7 @@ class ConnectionManager(
      */
     private fun resetNetworkHealth() {
         p2pCooldownUntil.clear()
+        directPath.clear()
         reachabilityBackoff.resetAll()
         synchronized(reachabilityLock) {
             val jobs = reachabilityJobs.values.toList()
@@ -3651,6 +3862,7 @@ class ConnectionManager(
 
     override fun onReachability(contactId: String, code: Int) = host.onReachability(contactId, code)
     override fun onLog(message: String) = host.onLog(message)
+    override fun isStreamActive(contactId: String): Boolean = hasActiveStreams(contactId)
 
     private fun readFully(input: InputStream, size: Int): ByteArray {
         val buffer = ByteArray(size)

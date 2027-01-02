@@ -44,6 +44,7 @@ import com.iamfaizankhalid.mithaq.core.net.NatConfidence
 import com.iamfaizankhalid.mithaq.core.net.NatDiagnostics
 import com.iamfaizankhalid.mithaq.core.net.NatDiagnosticsService
 import com.iamfaizankhalid.mithaq.core.net.NatTraversal
+import com.iamfaizankhalid.mithaq.core.net.NetworkRouteTracker
 import com.iamfaizankhalid.mithaq.core.net.StunServer
 import com.iamfaizankhalid.mithaq.core.net.StunStore
 import com.iamfaizankhalid.mithaq.core.net.TcpFallback
@@ -68,6 +69,7 @@ import com.iamfaizankhalid.mithaq.core.transport.TcpTransport
 import com.iamfaizankhalid.mithaq.core.transport.WifiP2pTransport
 import com.iamfaizankhalid.mithaq.core.wake.AppWakeManifest
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -79,6 +81,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -446,6 +450,8 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private var physicalNetworkCallback: android.net.ConnectivityManager.NetworkCallback? = null
     private var bluetoothReceiver: android.content.BroadcastReceiver? = null
     private var networkRecoveryJob: Job? = null
+    private val networkRecoveryMutex = Mutex()
+    private val networkRoutes = NetworkRouteTracker()
     private var rotationSyncJob: Job? = null
     private val rotationSyncAttempts = ConcurrentHashMap<String, Job>()
     private val monitoredNetworks = HashMap<android.net.Network, String>()
@@ -730,6 +736,9 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             ) == true
         } == true
         primeMonitoredNetworks(cm)
+        // The endpoint starts on the route that is already active. The first
+        // callback for that same route must not look like a handover.
+        networkRoutes.prime(currentRouteSignature(cm))
 
         // The default network callback follows the VPN when one is active.
         // Android keeps the same VPN network object while its underlying
@@ -893,6 +902,44 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
         return "$transports|$iface|$addresses"
     }
 
+    /**
+     * Identifies the route iroh is actually using: the default network plus
+     * the physical networks underneath it (important while a VPN is default).
+     * Null means there is no usable internet route right now.
+     */
+    private fun currentRouteSignature(
+        cm: android.net.ConnectivityManager? = appContext.getSystemService(
+            Context.CONNECTIVITY_SERVICE,
+        ) as? android.net.ConnectivityManager,
+    ): String? {
+        if (cm == null || !hasDefaultInternet() || !hasPhysicalInternet()) return null
+        val defaultNetwork = runCatching { cm.activeNetwork }.getOrNull() ?: return null
+        val default = physicalNetworkSignature(cm, defaultNetwork)
+        if (default.isEmpty()) return null
+        // A normal default network's own signature is the route. When a VPN
+        // is the default, its tun interface stays the same while the physical
+        // network underneath changes, so include the physical set as well.
+        // Secondary physical networks do not otherwise matter: losing unused
+        // mobile data while Wi-Fi stays default must not rebuild iroh.
+        val vpn = runCatching {
+            cm.getNetworkCapabilities(defaultNetwork)?.hasTransport(
+                android.net.NetworkCapabilities.TRANSPORT_VPN,
+            ) == true
+        }.getOrDefault(false)
+        val physical = if (vpn) {
+            synchronized(networkLock) {
+                monitoredNetworks.values
+                    .filter { it.isNotEmpty() }
+                    .sorted()
+                    .joinToString(";")
+            }
+        } else {
+            ""
+        }
+        if (vpn && physical.isEmpty()) return null
+        return "default=$default|physical=$physical"
+    }
+
     private fun onPhysicalNetworkChanged(
         cm: android.net.ConnectivityManager,
         network: android.net.Network,
@@ -929,6 +976,7 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     private fun stopTransportMonitor() {
         networkRecoveryJob?.cancel()
         networkRecoveryJob = null
+        networkRoutes.reset()
         currentDefaultNetwork = null
         currentNetworkHasInternet = false
         synchronized(networkLock) { monitoredNetworks.clear() }
@@ -1079,60 +1127,94 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
     /**
      * Android's own network monitor is authoritative for which interface is
      * the default route. iroh's native monitor cannot see Android handovers,
-     * so wait for the burst of callbacks to settle, rebuild the endpoint on
-     * the new route, and only then let the connection layer redial.
+     * so wait for the burst of callbacks to settle, rebuild the endpoint only
+     * when the online route actually changed, and let the connection layer
+     * redial. A loss event or a burst for the same route never rebinds iroh;
+     * pending application streams are woken immediately instead.
      */
     private fun scheduleNetworkRecovery(reason: String) {
         if (connectionsSuspended || identityLocked) return
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager
         scheduleNatAuto("network")
+        // Same online route returning after a transient drop: the existing
+        // endpoint is still bound to the right interface. Wake waiting app
+        // streams now rather than after a debounce or an unnecessary rebuild.
+        val immediate = currentRouteSignature(cm)
+        if (immediate != null &&
+            networkRoutes.decide(immediate) == NetworkRouteTracker.Decision.UNCHANGED
+        ) {
+            rotationSyncWake.trySend(Unit)
+            wakePendingStreams()
+        }
         networkRecoveryJob?.cancel()
         networkRecoveryJob = scope.launch {
             delay(700)
-            // A VPN default network keeps reporting internet while its
-            // underlying Wi-Fi is gone. Wait for a real physical network
-            // before rebinding, or a Wi-Fi handoff tears down and recreates
-            // the endpoint once on loss and again on association.
-            val online = hasDefaultInternet() && hasPhysicalInternet()
-            if (connectionsSuspended || identityLocked || !started) return@launch
-            log("reachability: network changed ($reason), online=$online")
-            var rebound = false
-            if (started && options.iroh && online) {
-                connections.prepareForIrohRebind()
-                try {
-                    rebound = iroh.rebind(reason)
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (error: Throwable) {
-                    log("iroh: rebind failed: ${error.message}")
+            // Keep an already running handover atomic: cancelling midway
+            // through endpoint teardown would strand iroh without a socket.
+            withContext(NonCancellable) {
+                networkRecoveryMutex.withLock {
+                    if (connectionsSuspended || identityLocked || !started) {
+                        return@withLock
+                    }
+                    // A VPN default network keeps reporting internet while its
+                    // underlying Wi-Fi is gone. Wait for a real physical
+                    // network before classifying the route.
+                    val signature = currentRouteSignature(cm)
+                    when (networkRoutes.decide(signature)) {
+                        NetworkRouteTracker.Decision.OFFLINE -> {
+                            log("reachability: network offline ($reason)")
+                            return@withLock
+                        }
+                        NetworkRouteTracker.Decision.UNCHANGED -> {
+                            return@withLock
+                        }
+                        NetworkRouteTracker.Decision.HANDOVER -> {
+                            log("reachability: network handover ($reason)")
+                            var rebound = false
+                            if (options.iroh) {
+                                connections.prepareForIrohRebind()
+                                try {
+                                    rebound = iroh.rebind(reason)
+                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                    throw cancelled
+                                } catch (error: Throwable) {
+                                    log("iroh: rebind failed: ${error.message}")
+                                }
+                            }
+                            networkRoutes.commit(signature)
+                            if (rebound) {
+                                connections.onIrohRebound()
+                            } else {
+                                connections.onNetworkAvailable()
+                            }
+                            // A new interface can produce several addresses over
+                            // the first few seconds. Keep advertising the fresh
+                            // ticket so the peer stops dialling old addresses.
+                            connections.broadcastEndpointInfo()
+                            delay(2_000)
+                            if (connectionsSuspended || identityLocked || !started) {
+                                return@withLock
+                            }
+                            connections.broadcastEndpointInfo()
+                            delay(4_000)
+                            if (connectionsSuspended || identityLocked || !started) {
+                                return@withLock
+                            }
+                            connections.broadcastEndpointInfo()
+                            publishEndpointRecords()
+                        }
+                    }
                 }
-            }
-            if (rebound) {
-                connections.onIrohRebound()
-            } else {
-                connections.onNetworkAvailable()
-            }
-            if (online) {
-                // A new interface can produce several addresses over the first
-                // few seconds. Keep advertising the fresh ticket so the peer
-                // stops dialling addresses that belonged to the old network.
-                connections.broadcastEndpointInfo()
-                delay(2_000)
-                if (connectionsSuspended || identityLocked || !started) return@launch
-                connections.broadcastEndpointInfo()
-                delay(4_000)
-                if (connectionsSuspended || identityLocked || !started) return@launch
-                connections.broadcastEndpointInfo()
-                publishEndpointRecords()
             }
         }
     }
 
-    override fun onNetworkAvailable() {
-        if (connectionsSuspended || identityLocked) return
-        rotationSyncWake.trySend(Unit)
+    private fun wakePendingStreams() {
         val waiting = streams.values
             .filter { it.connection == null }
             .mapTo(HashSet()) { it.contactId }
+        if (waiting.isEmpty()) return
         log("reachability: network available, waiting=$waiting")
         waiting.forEach { contactId ->
             // A network really did appear, so bypass the cooldown — but still
@@ -1140,6 +1222,12 @@ class MithaqEngine private constructor(context: Context) : PeerConnectionHost {
             // dial on top of one that is already running.
             connections.requestReachability(contactId, force = true)
         }
+    }
+
+    override fun onNetworkAvailable() {
+        if (connectionsSuspended || identityLocked) return
+        rotationSyncWake.trySend(Unit)
+        wakePendingStreams()
     }
 
     // ---- Identity and devices -------------------------------------------------

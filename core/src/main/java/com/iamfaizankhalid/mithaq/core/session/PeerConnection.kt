@@ -38,6 +38,9 @@ interface PeerConnectionHost {
     fun onAvailability(contactId: String, apps: List<String>)
     fun onConnectionClosed(connection: PeerConnection, reason: String)
 
+    /** True when a long-lived application stream is open for this contact. */
+    fun isStreamActive(contactId: String): Boolean = false
+
     /**
      * A better path became active while the previous link stayed alive as a
      * warm backup. Streams move to [current] without the old link dying.
@@ -157,9 +160,16 @@ class PeerConnection(
     private var keepaliveJob: Job? = null
     private var started = false
 
+    /** Used to prove a newly promoted path stays healthy before streams move to it. */
+    val createdAtEpochMs: Long = System.currentTimeMillis()
+
     /** Updated on every authenticated frame; its age drives the keepalive. */
     @Volatile
     private var lastInboundAtEpochMs = System.currentTimeMillis()
+
+    /** Last keepalive PING sent, used to give its reply a full window. */
+    @Volatile
+    private var lastPingAtEpochMs = 0L
 
     /** Safe to call more than once: a session may move from backup to active. */
     fun start() {
@@ -170,6 +180,15 @@ class PeerConnection(
     }
 
     fun isAlive(): Boolean = alive
+
+    fun ageMs(now: Long = System.currentTimeMillis()): Long =
+        (now - createdAtEpochMs).coerceAtLeast(0L)
+
+    fun lastInboundAgeMs(now: Long = System.currentTimeMillis()): Long =
+        (now - lastInboundAtEpochMs).coerceAtLeast(0L)
+
+    fun hasRecentInbound(withinMs: Long, now: Long = System.currentTimeMillis()): Boolean =
+        lastInboundAgeMs(now) <= withinMs
 
     /** Snapshot of the path in use, suitable for display. */
     fun connectionPath(): ConnectionPathInfo {
@@ -389,15 +408,29 @@ class PeerConnection(
      */
     private suspend fun keepaliveLoop() {
         while (alive) {
-            delay(KEEPALIVE_CHECK_MS)
+            delay(PeerLivenessPolicy.CHECK_INTERVAL_MS)
             if (!alive) return
-            val idle = System.currentTimeMillis() - lastInboundAtEpochMs
-            if (idle >= KEEPALIVE_TIMEOUT_MS) {
-                close("keepalive timeout")
-                return
-            }
-            if (idle >= KEEPALIVE_PING_AFTER_MS) {
-                write(FrameType.PING, 0, ByteArray(0))
+            val now = System.currentTimeMillis()
+            val timing = PeerLivenessPolicy.timing(
+                transport = transport,
+                streamActive = host.isStreamActive(contactId),
+            )
+            when (PeerLivenessPolicy.action(
+                nowMs = now,
+                timing = timing,
+                lastInboundAtMs = lastInboundAtEpochMs,
+                lastPingAtMs = lastPingAtEpochMs.takeIf { it > 0L },
+            )) {
+                PeerLivenessPolicy.Action.CLOSE -> {
+                    close("keepalive timeout")
+                    return
+                }
+                PeerLivenessPolicy.Action.PING -> {
+                    if (write(FrameType.PING, 0, ByteArray(0))) {
+                        lastPingAtEpochMs = now
+                    }
+                }
+                PeerLivenessPolicy.Action.NONE -> Unit
             }
         }
     }
@@ -453,12 +486,5 @@ class PeerConnection(
 
     companion object {
         private const val MAX_FRAMES_PER_SECOND = 1_000
-        private const val KEEPALIVE_CHECK_MS = 1_000L
-        private const val KEEPALIVE_PING_AFTER_MS = 3_000L
-        // A dead relay or iroh path used to stay "connected" for 12 seconds,
-        // long enough to lose a whole sentence of a call. A missing reply for
-        // six seconds now drops the link so a standby path or a redial can
-        // take over; live audio keeps the inbound timer fresh.
-        private const val KEEPALIVE_TIMEOUT_MS = 6_000L
     }
 }
