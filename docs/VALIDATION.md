@@ -7,10 +7,11 @@ Hardening still required before tagging v1:
 - [x] v1 scope locked and release-blocking future work separated.
 - [x] API version 1 frozen and documented.
 - [x] App, SDK, and documentation release versions finalized and aligned
-      (app 1.0.2, SDK 1.0.2).
+      (app 1.1.0, SDK 1.0.2).
       - On 2026-12-31 the app moved to `1.0.0` with `versionCode` 1, then on
         2027-01-01 to `1.0.1` with `versionCode` 2, then on 2027-01-02 to
-        `1.0.2` with `versionCode` 3; the SDK moved to `1.0.2` in
+        `1.0.2` with `versionCode` 3 and `1.1.0` with `versionCode` 4 for
+        manifest-declared app wake support; the SDK moved to `1.0.2` in
         `gradle.properties` and the README, developer guide, architecture and
         release docs were aligned.
 - [x] Dependent-app settings hidden from the v1 backup/restore UI.
