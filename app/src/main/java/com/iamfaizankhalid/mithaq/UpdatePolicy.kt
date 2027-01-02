@@ -10,6 +10,12 @@ internal data class UpdateRelease(
     val releaseNotes: String = "",
 )
 
+/** One downloadable GitHub release asset. */
+internal data class UpdateAsset(
+    val name: String,
+    val downloadUrl: String,
+)
+
 /** Pure release/version rules for the GitHub update checker. */
 internal object UpdatePolicy {
     const val REPOSITORY = "IamFaizanKhalid/Mithaq"
@@ -98,6 +104,36 @@ internal object UpdatePolicy {
             .replace("\r\n", "\n")
             .replace('\r', '\n')
             .trim()
+
+    /**
+     * Picks the APK for this device: the release asset matching the first
+     * supported ABI (for example `Mithaq_v1.0.1_arm64-v8a.apk`), then a
+     * `_universal.apk` asset, then the legacy `app-release.apk` asset.
+     * Returns null when the release has no usable APK asset so the caller can
+     * still build a direct fallback download URL.
+     */
+    fun selectApkAsset(
+        assets: List<UpdateAsset>,
+        supportedAbis: List<String>,
+        appName: String,
+    ): UpdateAsset? {
+        val apkAssets = assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
+        val preferred = apkAssets.filter {
+            it.name.startsWith("${appName}_", ignoreCase = true)
+        }
+        for (abi in supportedAbis) {
+            val match = preferred.firstOrNull {
+                it.name.endsWith("_${abi}.apk", ignoreCase = true)
+            }
+            if (match != null) return match
+        }
+        preferred.firstOrNull {
+            it.name.endsWith("_universal.apk", ignoreCase = true)
+        }?.let { return it }
+        return assets.firstOrNull {
+            it.name.equals(UPDATE_ASSET_NAME, ignoreCase = true)
+        }
+    }
 
     /**
      * Uses the API's GitHub release page when it is an HTTPS github.com URL;

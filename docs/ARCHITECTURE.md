@@ -725,13 +725,20 @@ responder one DH. Mithaq therefore rejects it cheaply:
   release for `IamFaizanKhalid/Mithaq`, compares the release tag with
   `BuildConfig.VERSION_NAME` using numeric version comparison, and stays
   quiet when the repository has no published release (HTTP 404).
+- Release builds produce per-ABI APKs named
+  `Mithaq_vX.Y.Z_arm64-v8a.apk`, `Mithaq_vX.Y.Z_armeabi-v7a.apk` and
+  `Mithaq_vX.Y.Z_x86_64.apk`, plus `Mithaq_vX.Y.Z_universal.apk`, via
+  `scripts/build-release.sh` (`-PabiSplits=true`) into `build/release/`.
 - When a newer release is available and both auto-download and automatic
-  checks are enabled, Mithaq downloads `app-release.apk` in the background
-  from a validated `https://github.com/` asset URL. A redirecting GitHub
-  download may land on GitHub's asset CDN. The archive is written to a
-  temporary file under `cacheDir/update-downloads/`, capped at 200 MiB,
-  checked as an APK with the expected package/version (release builds), then
-  atomically renamed to `app-release.apk`. It is never installed silently.
+  checks are enabled, Mithaq selects the asset matching the device's first
+  supported ABI, otherwise the `_universal.apk` asset, otherwise the legacy
+  `app-release.apk` asset (and falls back to the tag's `app-release.apk` URL
+  when no matching asset is listed). The download goes through a validated
+  `https://github.com/` asset URL; a redirecting GitHub download may land on
+  GitHub's asset CDN. The archive is written to a temporary file under
+  `cacheDir/update-downloads/`, capped at 200 MiB, checked as an APK with the
+  expected package/version (release builds), then atomically renamed to
+  `app-release.apk`. It is never installed silently.
   `REQUEST_INSTALL_PACKAGES` is declared only so the user's **Install** tap
   can open Android's package-installer confirmation; there is no
   `INSTALL_PACKAGES` permission, package-installer session, or background

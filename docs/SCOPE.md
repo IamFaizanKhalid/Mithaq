@@ -51,9 +51,9 @@ streams. Mithaq never parses, stores, or retains application payloads.
   the running version at the selected interval, and opening Mithaq also
   checks once that interval has elapsed when no update popup is already
   showing; Off disables automatic checks while the manual check remains
-  available. When auto-download is active, Mithaq fetches the release's
-  `app-release.apk` in the background into its app cache, validates and
-  stores it, and then shows an **Update ready to install** popup whenever
+  available. When auto-download is active, Mithaq fetches the release's APK
+  for the device ABI (or its universal APK, or legacy `app-release.apk`) in
+  the background into its app cache, validates and stores it, and then shows an **Update ready to install** popup whenever
   Mithaq is opened or one high-priority notification when Mithaq is in the
   background; if the download fails, the normal **Update available** prompt
   is used. The popup offers **Install** (opens Android's package-installer

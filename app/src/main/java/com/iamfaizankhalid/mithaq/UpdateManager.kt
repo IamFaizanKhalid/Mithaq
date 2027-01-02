@@ -40,7 +40,8 @@ import kotlin.coroutines.coroutineContext
 /**
  * Checks the public GitHub release feed for Mithaq updates.
  *
- * When auto-download is enabled, a newer release's app-release.apk is saved
+ * When auto-download is enabled, a newer release's APK for this device ABI
+ * (or its universal/legacy APK) is saved
  * in the app cache and the prompt offers Android's package-installer
  * confirmation. Mithaq never installs an APK silently. Without a usable
  * download, "Install" opens the GitHub release page, "Later" hides the prompt
@@ -1191,18 +1192,24 @@ internal object UpdateManager {
         val version = UpdatePolicy.versionFromTag(tag)
             ?: return Lookup.Failure("Latest release tag is not a version")
         val releaseUrl = UpdatePolicy.releasePageUrl(json.optString("html_url"), tag)
-        var assetUrl: String? = null
+        val releaseAssets = ArrayList<UpdateAsset>()
         val assets = json.optJSONArray("assets")
         if (assets != null) {
             for (index in 0 until assets.length()) {
                 val asset = assets.optJSONObject(index) ?: continue
-                if (asset.optString("name") == UpdatePolicy.UPDATE_ASSET_NAME) {
-                    assetUrl = asset.optString("browser_download_url")
-                    break
+                val name = asset.optString("name")
+                val url = asset.optString("browser_download_url")
+                if (name.isNotBlank() && url.isNotBlank()) {
+                    releaseAssets += UpdateAsset(name, url)
                 }
             }
         }
-        val apkUrl = UpdatePolicy.apkDownloadUrl(assetUrl, tag)
+        val selected = UpdatePolicy.selectApkAsset(
+            assets = releaseAssets,
+            supportedAbis = Build.SUPPORTED_ABIS.toList(),
+            appName = "Mithaq",
+        )
+        val apkUrl = UpdatePolicy.apkDownloadUrl(selected?.downloadUrl, tag)
         val rawNotes = if (json.isNull("body")) null else json.optString("body")
         val releaseNotes = UpdatePolicy.releaseNotes(rawNotes)
         return Lookup.Found(

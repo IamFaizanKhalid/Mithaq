@@ -124,6 +124,67 @@ class UpdatePolicyTest {
     }
 
     @Test
+    fun apkAssetSelectionPrefersDeviceAbiThenUniversalThenLegacy() {
+        val base = "https://github.com/IamFaizanKhalid/Mithaq/releases/download/v1.0.1/"
+        fun asset(name: String) = UpdateAsset(name, base + name)
+        val assets = listOf(
+            asset("Mithaq_v1.0.1_armeabi-v7a.apk"),
+            asset("Mithaq_v1.0.1_x86_64.apk"),
+            asset("Mithaq_v1.0.1_universal.apk"),
+            asset("Mithaq_v1.0.1_arm64-v8a.apk"),
+            asset("app-release.apk"),
+            asset("notes.txt"),
+        )
+        assertEquals(
+            "Mithaq_v1.0.1_arm64-v8a.apk",
+            UpdatePolicy.selectApkAsset(
+                assets,
+                listOf("arm64-v8a", "armeabi-v7a"),
+                "Mithaq",
+            )?.name,
+        )
+        // The first supported ABI wins when multiple assets match.
+        assertEquals(
+            "Mithaq_v1.0.1_armeabi-v7a.apk",
+            UpdatePolicy.selectApkAsset(
+                assets,
+                listOf("armeabi-v7a", "arm64-v8a"),
+                "Mithaq",
+            )?.name,
+        )
+        // A device with no matching split gets the universal APK.
+        assertEquals(
+            "Mithaq_v1.0.1_universal.apk",
+            UpdatePolicy.selectApkAsset(assets, listOf("riscv64"), "Mithaq")?.name,
+        )
+        // Older releases with only the legacy asset still update.
+        assertEquals(
+            "app-release.apk",
+            UpdatePolicy.selectApkAsset(
+                listOf(asset("app-release.apk")),
+                listOf("arm64-v8a"),
+                "Mithaq",
+            )?.name,
+        )
+        // Unrelated APK assets are not chosen in place of the app's own APK.
+        assertEquals(
+            "app-release.apk",
+            UpdatePolicy.selectApkAsset(
+                listOf(asset("Other_v1.0.1_arm64-v8a.apk"), asset("app-release.apk")),
+                listOf("arm64-v8a"),
+                "Mithaq",
+            )?.name,
+        )
+        assertNull(
+            UpdatePolicy.selectApkAsset(
+                listOf(asset("Mithaq_v1.0.1_arm64-v8a.apk")),
+                listOf("x86_64"),
+                "Mithaq",
+            ),
+        )
+    }
+
+    @Test
     fun apkDownloadPrefersSafeGitHubAssetUrlAndFallsBackToTagDownload() {
         assertEquals(
             "https://github.com/IamFaizanKhalid/Mithaq/releases/download/v1.0.0/app-release.apk",
